@@ -57,6 +57,16 @@ impl ShelfRenderTrace {
         self.sequence.set(None);
     }
 
+    pub(crate) fn interrupt_for_portrait(&self) {
+        // A verified pose change can redraw the loading screen before there
+        // is a Shelf candidate. Keep observing that same uninterrupted startup.
+        match self.sequence.get() {
+            None => {},
+            Some(0) if (self.scene)() == ShelfRenderScene::Booting => {},
+            Some(_) => self.retire(),
+        }
+    }
+
     pub(crate) fn candidate(&self) -> Option<ShelfRenderCandidate> {
         let render_sequence = self.sequence.get()?.checked_add(1)?;
         match (self.scene)() {
@@ -174,6 +184,49 @@ mod tests {
         let sample = candidate.rendered(Some(50), ShelfRenderOrder::WaitFirst);
         trace.retire();
         trace.emit(sample);
+    }
+
+    #[test]
+    fn portrait_interrupt_only_preserves_an_unclaimed_loading_observation() {
+        let scene = Rc::new(Cell::new(ShelfRenderScene::Booting));
+        let current = scene.clone();
+        let output = Rc::new(Cell::new(None));
+        let sink = output.clone();
+        let trace = ShelfRenderTrace::new(move || current.get(), move |sample| sink.set(Some(sample)));
+        for _ in 0..2 {
+            trace.interrupt_for_portrait();
+            assert!(trace.candidate().is_none());
+        }
+        scene.set(ShelfRenderScene::Shelf(ShelfState::Ready));
+        let sample = trace.candidate().unwrap().rendered(Some(50), ShelfRenderOrder::WaitFirst);
+        trace.emit(sample);
+        scene.set(ShelfRenderScene::Booting);
+        trace.interrupt_for_portrait();
+        scene.set(ShelfRenderScene::Shelf(ShelfState::Ready));
+        assert_eq!(output.get(), Some(sample));
+        assert!(trace.candidate().is_none(), "a completed observer cannot be re-armed");
+    }
+
+    #[test]
+    fn portrait_interrupt_rejects_non_loading_scenes_and_in_flight_samples() {
+        for initial in [ShelfRenderScene::Other, ShelfRenderScene::Blocked, ShelfRenderScene::Shelf(ShelfState::Empty)] {
+            let scene = Rc::new(Cell::new(initial));
+            let current = scene.clone();
+            let trace = ShelfRenderTrace::new(move || current.get(), |_| panic!("interrupted startup must not emit"));
+            trace.interrupt_for_portrait();
+            scene.set(ShelfRenderScene::Shelf(ShelfState::Ready));
+            assert!(trace.candidate().is_none());
+        }
+
+        let scene = Rc::new(Cell::new(ShelfRenderScene::Shelf(ShelfState::Ready)));
+        let current = scene.clone();
+        let trace = ShelfRenderTrace::new(move || current.get(), |_| panic!("an invalidated frame must not emit"));
+        let stale = trace.candidate().unwrap().rendered(Some(50), ShelfRenderOrder::WaitFirst);
+        scene.set(ShelfRenderScene::Booting);
+        trace.interrupt_for_portrait();
+        scene.set(ShelfRenderScene::Shelf(ShelfState::Ready));
+        trace.emit(stale);
+        assert!(trace.candidate().is_none());
     }
 
     #[test]

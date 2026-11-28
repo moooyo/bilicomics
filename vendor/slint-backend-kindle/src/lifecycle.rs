@@ -608,7 +608,6 @@ impl DisplayLifecycleHandle {
         if old_holding == holding && self.inner.native_scanout_orientation.get() == Some(scanout) {
             return Ok(false);
         }
-        self.retire_shelf_render_trace();
         // Validate the input borrow before invalidating a live pointer. The
         // transition/full-redraw gate prevents callbacks from polling input.
         let mut input = self.inner.state.input.try_borrow_mut()
@@ -633,7 +632,11 @@ impl DisplayLifecycleHandle {
             Ok(())
         };
         self.inner.state.input_generation.set(self.inner.state.input_generation.get().wrapping_add(1));
-        input_result?;
+        if let Err(error) = input_result {
+            // The input barrier is still active, but no new pose was published.
+            self.retire_shelf_render_trace();
+            return Err(error);
+        }
         self.inner.native_portrait_orientation.set(Some(holding));
         self.inner.native_scanout_orientation.set(Some(scanout));
         self.inner.portrait_calibration.set(Some(PortraitCalibration {
@@ -641,6 +644,9 @@ impl DisplayLifecycleHandle {
             raw_rotation: observed.rotation,
         }));
         drop(input);
+        if let Some(trace) = self.inner.shelf_render_trace.get() {
+            trace.interrupt_for_portrait();
+        }
         self.inner.window.request_redraw();
         crate::wakeup::poke(&self.inner.wake);
         self.trace_live_portrait(old_holding, holding, scanout, observed.rotation);
@@ -999,6 +1005,10 @@ impl DisplayLifecycleHandle {
     /// Pixels are already submitted; wait on input/control instead of redrawing.
     pub(crate) fn live_input_drain_waiting(&self) -> bool {
         self.inner.live_input_drain_waiting.get()
+    }
+
+    pub(crate) fn live_portrait_repaint_pending(&self) -> bool {
+        self.inner.live_portrait_repaint_pending.get()
     }
 
     /// Called only after pixels and their GC16 update have been submitted.

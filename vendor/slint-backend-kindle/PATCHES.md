@@ -4,6 +4,14 @@
 
 An opt-in, one-shot observer associates the application's non-cover Shelf state with the actual software-renderer return. It uses the returned dirty bounds, not a pending refresh request, and retains the first eligible observation even if its display submission later fails. An accepted full-window update and completion of its own nonzero marker are separate, optional observations. No extra panel wait, touch logging, image fingerprint or input injection is requested by this observer. A driver receipt does not measure optical settling. See the [startup measurement contract](../../docs/STARTUP_AND_SLEEP.md#primary-startup-metric-first-shelf-render).
 
+An accepted native portrait correction may redraw the loading screen before any
+Shelf candidate exists. Keep that observer armed for the same launch, including
+when the sensor first disagrees with the pre-takeover calibration or changes
+while loading. An in-flight candidate, a non-loading scene, sleep, suspend,
+manual application rotation, and event-loop teardown retain their existing
+invalidation behavior. The exception changes neither the full-frame redraw nor
+the input-drain, EPDC submission, or matching-marker completion gates.
+
 ## Initial full-frame background signal
 
 The accepted-submission boundary follows the reviewed startup sequence in

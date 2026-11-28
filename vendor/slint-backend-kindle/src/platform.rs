@@ -491,9 +491,14 @@ impl Platform for KindlePlatform {
                 .lifecycle
                 .native_render_offset()
                 .unwrap_or(render_offset);
-            let rotation_changed =
-                app_rotation != applied_rotation || native_render_offset != render_offset;
-            if !initial_fill && (force_full || rotation_changed) {
+            let app_rotation_changed = app_rotation != applied_rotation;
+            let rotation_changed = app_rotation_changed || native_render_offset != render_offset;
+            // Live portrait has already invalidated any pre-change candidate.
+            // Its loading-screen redraw is not a new startup or a resume.
+            let portrait_repaint_only = self.lifecycle.live_portrait_repaint_pending()
+                && !app_rotation_changed
+                && sleep_token.is_none();
+            if !initial_fill && (force_full || rotation_changed) && !portrait_repaint_only {
                 self.lifecycle.retire_shelf_render_trace();
             }
             let (panel_width, panel_height) = geometry.expect("active framebuffer has geometry");

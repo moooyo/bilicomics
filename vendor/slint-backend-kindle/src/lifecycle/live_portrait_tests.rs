@@ -103,6 +103,95 @@ fn live_scanout_uses_fresh_zero_or_half_turn_and_same_values_are_a_noop() {
 }
 
 #[test]
+fn initial_sensor_correction_keeps_the_unclaimed_startup_shelf() {
+    use crate::shelf_render_trace::{ShelfRenderOrder, ShelfRenderScene, ShelfState};
+
+    for (initial, correction, sensor) in [(Up, Down, 16), (Down, Up, 15)] {
+        let (handle, _) = handle();
+        let scene = Rc::new(Cell::new(ShelfRenderScene::Booting));
+        let current = scene.clone();
+        let observed = Rc::new(Cell::new(None));
+        let sink = observed.clone();
+        handle.observe_shelf_render(move || current.get(), move |sample| sink.set(Some(sample)));
+        handle.set_native_framebuffer_portrait_calibration(initial, initial, 3).unwrap();
+        handle.ensure_framebuffer_with(|| Framebuffer::memory_for_test(3, 2, 5, 1, 0x5a)).unwrap();
+        let (observer, _source) = observer_pipe(Some(correction), Rc::new(Cell::new(sensor)));
+        handle.ensure_portrait_observer_with(|| Ok(Some(observer)), |pose| {
+            handle.apply_live_portrait_with(pose, || Ok(observation(3)))
+        }).unwrap();
+
+        assert_eq!(handle.native_render_offset(), Some(180));
+        assert!(handle.needs_full_redraw() && handle.live_portrait_repaint_pending());
+        assert!(handle.shelf_render_candidate().is_none(), "the loading redraw is not a Shelf");
+        handle.complete_full_redraw().unwrap();
+        assert!(!handle.needs_full_redraw() && !handle.live_portrait_repaint_pending());
+
+        scene.set(ShelfRenderScene::Shelf(ShelfState::Ready));
+        let sample = handle.shelf_render_candidate().unwrap().rendered(Some(50), ShelfRenderOrder::WaitFirst);
+        handle.emit_shelf_render(sample);
+        assert_eq!(observed.get(), Some(sample));
+        assert!(handle.shelf_render_candidate().is_none());
+    }
+}
+
+#[test]
+fn live_pose_while_loading_keeps_observation_but_suspend_does_not() {
+    use crate::shelf_render_trace::{ShelfRenderScene, ShelfState};
+
+    for suspend_after_repaint in [false, true] {
+        let (handle, _) = handle();
+        let scene = Rc::new(Cell::new(ShelfRenderScene::Booting));
+        let current = scene.clone();
+        handle.observe_shelf_render(move || current.get(), |_| {});
+        activate(&handle, 3, 2, 5);
+        let value = Rc::new(Cell::new(15));
+        let (observer, mut source) = observer_pipe(Some(Up), value.clone());
+        handle.ensure_portrait_observer_with(|| Ok(Some(observer)), |pose| {
+            handle.apply_live_portrait_with(pose, || Ok(observation(3)))
+        }).unwrap();
+        value.set(16);
+        queue_source_frame(&mut source, 16);
+        let (_, generation) = handle.portrait_poll_snapshot();
+        assert!(handle.poll_portrait_with(generation, |pose| {
+            handle.apply_live_portrait_with(pose, || Ok(observation(3)))
+        }).unwrap());
+        assert!(handle.needs_full_redraw() && handle.live_portrait_repaint_pending());
+        handle.complete_full_redraw().unwrap();
+        if suspend_after_repaint {
+            handle.suspend().unwrap();
+            handle.resume_with_input(|| Ok(None)).unwrap();
+            handle.complete_full_redraw().unwrap();
+        }
+        scene.set(ShelfRenderScene::Shelf(ShelfState::Ready));
+        assert_eq!(handle.shelf_render_candidate().is_some(), !suspend_after_repaint);
+    }
+}
+
+#[test]
+fn failed_live_input_drain_retires_the_startup_shelf_without_publishing_a_pose() {
+    use crate::shelf_render_trace::{ShelfRenderScene, ShelfState};
+    use crate::touch::tests::{portrait_input, portrait_window};
+
+    let (window, component) = portrait_window();
+    let (handle, _) = with_window(window);
+    let scene = Rc::new(Cell::new(ShelfRenderScene::Booting));
+    let current = scene.clone();
+    handle.observe_shelf_render(move || current.get(), |_| panic!("a failed transition must not emit a Shelf sample"));
+    activate(&handle, 200, 200, 205);
+    let (input, writer) = portrait_input();
+    *handle.inner.state.input.borrow_mut() = Some(input);
+    drop(writer);
+
+    let error = handle.apply_live_portrait_with(Down, || Ok(observation(3))).unwrap_err();
+    assert!(error.to_string().contains("failed to drain live portrait input"));
+    assert_eq!(handle.native_render_offset(), Some(0));
+    assert!(handle.needs_full_redraw() && handle.live_portrait_repaint_pending());
+    scene.set(ShelfRenderScene::Shelf(ShelfState::Ready));
+    assert!(handle.shelf_render_candidate().is_none());
+    component.hide().unwrap();
+}
+
+#[test]
 fn rejected_live_rotation_layout_and_borrows_keep_the_previous_presentation() {
     let (handle, _) = handle();
     activate(&handle, 3, 2, 5);
