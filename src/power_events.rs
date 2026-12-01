@@ -16,6 +16,8 @@ use std::io::Read;
 use crate::native_presentation::{NativePresentationContext, PrivateDirectory, single_record};
 
 #[cfg(unix)]
+mod dbus_observer;
+#[cfg(unix)]
 mod native_relay;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,9 +25,8 @@ pub enum PowerEvent { Suspend, Resume, Quit }
 
 const MAX_NATIVE_POWER_RECORD_BYTES: usize = 256;
 
-/// Relay native power records without initializing application state or I/O.
-/// Every emitted record is one short write, so concurrent FIFO writers cannot
-/// splice lifecycle notices into a partial native record.
+/// Subscribe to native power events over the system D-Bus and serialize them
+/// with supervisor barriers through one FIFO writer.
 pub fn relay_native_power_events() -> Result<()> {
     #[cfg(unix)] {
         use std::{fs::File, os::fd::FromRawFd};
@@ -37,7 +38,7 @@ pub fn relay_native_power_events() -> Result<()> {
             // SAFETY: the successful duplication has exactly one File owner.
             Ok(unsafe { File::from_raw_fd(duplicated) })
         }
-        native_relay::run(duplicate(libc::STDIN_FILENO)?, duplicate(3)?, duplicate(libc::STDOUT_FILENO)?)
+        native_relay::run(duplicate(3)?, duplicate(libc::STDOUT_FILENO)?)
     }
     #[cfg(not(unix))] {
         relay_native_power_records(std::io::stdin().lock(), std::io::stdout().lock())

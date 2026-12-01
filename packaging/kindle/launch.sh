@@ -1265,7 +1265,7 @@ finish_recorded_application_exit() {
 }
 
 observe_power() {
-    # Keep the source, bounded relay, and their wrappers in one proven group.
+    # Keep the D-Bus power observer/relay and its wrapper in one proven group.
     # The leader remains alive after EOF or a relay error until supervisor cleanup.
     exec setsid sh -c '
         directory=$1
@@ -1282,49 +1282,14 @@ observe_power() {
         done
         # Retain no FIFO read end after ownership has been proved.
         exec 3>"$directory/power-events"
-        (
-            trap - 0 HUP INT TERM
-            lipc-wait-event -m -s 0 com.lab126.powerd goingToScreenSaver,outOfScreenSaver,exitingScreenSaver,wakeupFromSuspend,usbConfigured &
-            source_pid=$!
-            printf "%s\n" "$source_pid" >"$directory/observer-pid.pending"
-            mv -f "$directory/observer-pid.pending" "$directory/observer-pid"
-            if wait "$source_pid"; then source_status=0; else source_status=$?; fi
-            # Publish the actual source result before the producer closes its
-            # private FIFO writer. A clean relay EOF can then reconcile it.
-            printf "%s:%s:%s\n" "$generation" "$token" "$source_status" >"$directory/observer-status.pending"
-            mv -f "$directory/observer-status.pending" "$directory/observer-status"
-        ) >"$directory/power-source" 2>/dev/null 3>&- &
-        source_runner=$!
-        printf "%s\n" "$source_runner" >"$directory/observer-runner-pid.pending"
-        mv -f "$directory/observer-runner-pid.pending" "$directory/observer-runner-pid"
-        # Each stream is opened independently. Setting relay O_NONBLOCK must
-        # never change the master or wrapper open-file-description flags.
-        BILICOMICS_POWER_RELAY_GENERATION=$generation BILICOMICS_POWER_RELAY_TOKEN=$token "$application" --relay-power-events <"$directory/power-source" >"$directory/power-events" 2>/dev/null 3<"$directory/power-control" 4>&- &
+        cd -P "$directory" || exit 97
+        # Subscribe directly over the system D-Bus, wait for all five AddMatch
+        # replies, publish observer-settled.*.ok in cwd, and relay signals.
+        BILICOMICS_POWER_RELAY_GENERATION=$generation BILICOMICS_POWER_RELAY_TOKEN=$token BILICOMICS_POWER_OBSERVER_LEADER=$wrapper_pid "$application" --relay-power-events </dev/null >"$directory/power-events" 2>/dev/null 3<"$directory/power-control" 4>&- &
         relay_pid=$!
         printf "%s\n" "$relay_pid" >"$directory/observer-relay-pid.pending"
         mv -f "$directory/observer-relay-pid.pending" "$directory/observer-relay-pid"
-        # This timer shares the owned observer group, but holds no event FIFO.
-        # Its receipt proves only the full delay, not native subscription readiness.
-        (
-            cd -P "$directory" || exit 1
-            IFS= read -r settle_go <observer-go && [ "$settle_go" = "$generation:$token:$wrapper_pid" ] || exit 1
-            if sleep 2; then result=ok; else result=failed; fi
-            # The cwd pins this lock even if its pathname is later reused.
-            mkdir "observer-settled.$generation.$token.$wrapper_pid.$result"
-        ) </dev/null >/dev/null 2>&1 3>&- &
-        if wait "$relay_pid"; then relay_status=0; else relay_status=$?; fi
-        observer_status=$relay_status
-        if [ "$relay_status" -eq 0 ]; then
-            source_record=$(cat "$directory/observer-status" 2>/dev/null || :)
-            case "$source_record" in
-                "$generation:$token:"*)
-                    source_status=${source_record#"$generation:$token:"}
-                    case "$source_status" in *[!0-9]*|"") observer_status=97 ;; *) observer_status=$source_status ;; esac
-                    ;;
-                *) observer_status=97 ;;
-            esac
-            wait "$source_runner" 2>/dev/null || :
-        fi
+        if wait "$relay_pid"; then observer_status=0; else observer_status=$?; fi
         printf "_bilicomics_observer_exit %s\n" "$observer_status" >&3
         while :; do sleep 1; done
     ' sh "$LOCK_DIR" "$APP_GENERATION" "$LAUNCH_TOKEN" "$APP_DIR/bilicomics" </dev/null >/dev/null 2>&1 4>&- 5>&- 6>&-
@@ -1366,7 +1331,7 @@ start_observer() {
 
 wait_for_observer_settle() {
     settle_prefix=$LOCK_DIR/observer-settled.$APP_GENERATION.$LAUNCH_TOKEN.$EVENT_SOURCE_PID
-    settle_checks=100
+    settle_checks=300
     while [ "$settle_checks" -gt 0 ] && observer_group_is_owned; do
         case "$PROCESS_STATE" in Z|X) return 1 ;; esac
         [ ! -e "$settle_prefix.failed" ] && [ ! -L "$settle_prefix.failed" ] || return 1
@@ -1375,7 +1340,7 @@ wait_for_observer_settle() {
             return $?
         fi
         settle_checks=$((settle_checks - 1))
-        usleep 50000 || return 1
+        usleep 10000 || return 1
     done
     return 1
 }
@@ -1408,7 +1373,7 @@ stop_observer() {
         EVENT_SOURCE_PID=''
         EVENT_SOURCE_BIRTH=''
     fi
-    rm -f "$LOCK_DIR/observer-pid" "$LOCK_DIR/observer-pid.pending" "$LOCK_DIR/observer-runner-pid" "$LOCK_DIR/observer-runner-pid.pending" "$LOCK_DIR/observer-relay-pid" "$LOCK_DIR/observer-relay-pid.pending" "$LOCK_DIR/observer-status" "$LOCK_DIR/observer-status.pending" "$LOCK_DIR/observer-go" "$LOCK_DIR/observer-go.pending" "$LOCK_DIR/observer-owned" "$LOCK_DIR/observer-owned.pending" "$LOCK_DIR/power-source"
+    rm -f "$LOCK_DIR/observer-relay-pid" "$LOCK_DIR/observer-relay-pid.pending" "$LOCK_DIR/observer-go" "$LOCK_DIR/observer-go.pending" "$LOCK_DIR/observer-owned" "$LOCK_DIR/observer-owned.pending"
 }
 
 wait_for_lifecycle() {
@@ -1736,7 +1701,6 @@ trap 'interrupt_launcher 129' HUP
 trap 'interrupt_launcher 130' INT
 trap 'interrupt_launcher 143' TERM
 
-command -v lipc-wait-event >/dev/null 2>&1 || fail 'Power event observation is required.'
 command -v lipc-get-prop >/dev/null 2>&1 || fail 'Native display mode observation is required.'
 command -v setsid >/dev/null 2>&1 || fail 'Private native display observation requires setsid.'
 command -v usleep >/dev/null 2>&1 || fail 'Bounded native display observation requires usleep.'
@@ -1747,7 +1711,6 @@ LAUNCH_TOKEN=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 printf '%s\n' "$LAUNCH_TOKEN" >"$LOCK_DIR/nonce"
 printf '%s:%s\n' "$APP_GENERATION" "$LAUNCH_TOKEN" >"$LOCK_DIR/generation"
 mkfifo "$LOCK_DIR/power-events"
-mkfifo "$LOCK_DIR/power-source"
 mkfifo "$LOCK_DIR/power-control"
 # Keep one descriptor open so application exits and power events remain queued
 # while independent acknowledgement or native unlock observers are pending.
@@ -1761,9 +1724,9 @@ start_logging || fail 'Production log preparation or bounded output setup failed
 [ "$observer_started" -eq 1 ] || fail 'Power event observer ownership could not be established.'
 launch_trace startup_logging_ready
 # The loaded blanket modules determine sleep-cover eligibility, not display
-# admission. Read them while the owned observer's timer is still running.
+# admission. Read them while the D-Bus power observer completes subscription.
 configure_cover_sleep
-wait_for_observer_settle || fail 'The native startup settling delay did not complete.'
+wait_for_observer_settle || fail 'Power event subscription did not complete.'
 # Do not start the required capture while the optional reader may still
 # be active. Later lifecycle readers still use the separate legacy records.
 if [ "$NATIVE_READ_REAPED" -ne 1 ]; then

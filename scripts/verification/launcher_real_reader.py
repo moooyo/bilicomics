@@ -229,9 +229,6 @@ def install_stubs(directory):
            '  *) exit 92 ;;\nesac')
     script(directory / "usleep", '[ "$#" -eq 1 ] || exit 92\n'
            'exec /usr/bin/python3 -c \'import sys,time; time.sleep(int(sys.argv[1])/1000000)\' "$1"')
-    script(directory / "lipc-wait-event",
-           '[ "$*" = "-m -s 0 com.lab126.powerd goingToScreenSaver,outOfScreenSaver,exitingScreenSaver,wakeupFromSuspend,usbConfigured" ] || exit 92\n'
-           'printf "%s\\n" "$*" >"$HARNESS_OBSERVER_ARGS"\nexec /bin/cat "$HARNESS_POWER_FIFO"')
 
 
 def install_wrapper(path):
@@ -331,8 +328,9 @@ def run(arguments, result):
     firmware.write_text("Kindle 5.20.1 (isolated launcher fixture)\n")
     (output / "statusbar-state").write_text("start/running, process 123\n")
     (output / "power-state").write_text("active\n")
-    input_fifo = output / "power-input.fifo"
-    os.mkfifo(input_fifo, 0o600)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from mock_dbus_power import MockDbusPowerServer
+    dbus_server = MockDbusPowerServer(output / "system_bus_socket")
     launcher_text = source.read_text()
     replacements = {"/etc/prettyversion.txt": str(firmware), "/dev/fb0": "/dev/null",
                     "/tmp/bilicomics-launcher.lock": str(lock)}
@@ -340,15 +338,16 @@ def run(arguments, result):
         require(original in launcher_text, f"Missing explicit launcher fixture boundary: {original}")
         launcher_text = launcher_text.replace(original, replacement)
     observer = launcher_text.partition("\nobserve_power() {\n")[2].partition("\nobserver_is_owned() {\n")[0]
-    require("if sleep 2; then result=ok; else result=failed; fi" in observer
+    require("--relay-power-events" in observer
+            and "BILICOMICS_POWER_OBSERVER_LEADER=" in observer
             and "\nwait_for_observer_settle || fail " in launcher_text,
-            "The production observer's full startup delay and launcher gate must remain intact")
+            "The production D-Bus power observer and readiness gate must remain intact")
     launcher_file = output / "launch.sh"
     launcher_file.write_text(launcher_text)
     launcher_file.chmod(0o700)
     require(launcher_file.read_bytes() == launcher_text.encode(), "The launcher fixture differs from its selected source transform")
     result["launcher_transform"] = {"replacements": replacements, "line_endings": "LF",
-                                  "production_startup_delay_retained": True, "copy_byte_verified": True}
+                                  "dbus_observer_readiness_retained": True, "copy_byte_verified": True}
     install_stubs(bin_dir)
     install_wrapper(home / "app/bilicomics")
     actions, capture, startup = output / "actions.json", output / "reader-after-next.png", output / "startup.png"
@@ -364,17 +363,17 @@ def run(arguments, result):
     for key in ("BILICOMICS_LIFECYCLE_DIR", "BILICOMICS_LAUNCH_GENERATION", "BILICOMICS_LAUNCH_TOKEN"):
         environment.pop(key, None)
     environment.update({"BILICOMICS_HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin",
+                        "DBUS_SYSTEM_BUS_ADDRESS": dbus_server.address,
                         "HARNESS_BINARY": str(binary), "HARNESS_DATA": str(data), "HARNESS_LOCK": str(lock),
                         "HARNESS_STARTUP_FIXTURE": str(Path(__file__).with_name("startup_snapshot_fixture.py").resolve(strict=True)),
                         "HARNESS_ACTIONS": str(actions), "HARNESS_CAPTURE": str(capture), "HARNESS_STARTUP": str(startup),
                         "HARNESS_TRACE": str(trace), "HARNESS_STARTS": str(starts), "HARNESS_CONTEXTS": str(contexts),
                         "HARNESS_LAUNCH_ARGS": str(output / "launch-args"), "HARNESS_SERVICES": str(services),
-                        "HARNESS_STATUSBAR": str(output / "statusbar-state"), "HARNESS_POWER_FIFO": str(input_fifo),
+                        "HARNESS_STATUSBAR": str(output / "statusbar-state"),
                         "HARNESS_POWER_STATE": str(output / "power-state"), "HARNESS_POWER_QUERIES": str(output / "power-queries"),
                         "HARNESS_PORTRAIT_HELPERS": str(output / "portrait-helpers"),
-                        "HARNESS_PORTRAIT_PUBLISHERS": str(output / "portrait-publishers"),
-                        "HARNESS_OBSERVER_ARGS": str(output / "observer-args")})
-    launcher = pointer = fifo_fd = original_identity = captured_observer = None
+                        "HARNESS_PORTRAIT_PUBLISHERS": str(output / "portrait-publishers")})
+    launcher = pointer = original_identity = captured_observer = None
     wm_running = wm_stopped = None
     result["transitions"], result["power_event_injections"] = [], []
 
@@ -397,8 +396,8 @@ def run(arguments, result):
         require((lock / "application-pid").read_text().strip() == str(pid), "The production launcher child record changed")
 
     def emit(*events):
-        payload = ("\n".join(events) + "\n").encode()
-        require(len(payload) < 4096 and os.write(fifo_fd, payload) == len(payload), "The power event FIFO write failed")
+        for event in events:
+            dbus_server.emit_signal(event)
         result["power_event_injections"].append({"events": list(events), "monotonic_seconds": time.monotonic()})
 
     def loaded(page):
@@ -442,7 +441,6 @@ def run(arguments, result):
         wait("the initially stopped fixture window manager", lambda: stopped(wm_stopped.pid))
         environment.update({"HARNESS_WM_RUNNING": str(wm_running.pid), "HARNESS_WM_STOPPED": str(wm_stopped.pid)})
         result["owned_window_managers"] = {"running_pid": wm_running.pid, "previously_stopped_pid": wm_stopped.pid}
-        fifo_fd = os.open(input_fifo, os.O_RDWR | os.O_NONBLOCK)
         with (output / "launcher.log").open("w") as log:
             launcher = subprocess.Popen(["/bin/sh", str(launcher_file), "--detached"], env=environment,
                                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -538,7 +536,7 @@ def run(arguments, result):
                 "The real loading activity did not visibly change")
         result.update({"passed": True, "launcher_exit_code": launcher.returncode, "final_capture": str(capture),
                        "final_metadata": metadata, "final_durable_state": final_store, "service_trace": lines(services),
-                       "startup_frames": startup_frames, "observer_arguments": lines(output / "observer-args"),
+                       "startup_frames": startup_frames, "observer_rules": sorted(dbus_server.rules),
                        "portrait_calibration_fixture": {"kind": "fixed", "rotation": 0,
                            "helper_records": lines(output / "portrait-helpers"),
                            "publisher_records": lines(output / "portrait-publishers"),
@@ -571,10 +569,8 @@ def run(arguments, result):
         except (OSError, AssertionError, ValueError, IndexError) as error:
             result["passed"] = False
             result.setdefault("observer_process_group", {}).update({"cleaned": False, "cleanup_gap": str(error)})
-        if fifo_fd is not None:
-            os.close(fifo_fd)
-        input_fifo.unlink(missing_ok=True)
-        result["fixture_fifo_removed"] = True
+        dbus_server.close()
+        result["fixture_dbus_removed"] = True
         for process in (wm_running, wm_stopped):
             if process is not None and process.poll() is None:
                 process.kill()

@@ -48,8 +48,8 @@ DISPLAY_QUERIES = {
     ("-s", "com.lab126.winmgr", "epdcMode"): ("mode", "Y8"),
     ("com.lab126.winmgr", "accelerometer"): ("holding", "U"),
 }
-EVENT_ARGUMENTS = ["-m", "-s", "0", "com.lab126.powerd",
-                   "goingToScreenSaver,outOfScreenSaver,exitingScreenSaver,wakeupFromSuspend,usbConfigured"]
+sys.path.insert(0, str(APP / "scripts/verification"))
+from mock_dbus_power import MockDbusPowerServer
 LIBC = ctypes.CDLL(None, use_errno=True)
 LIBC.tee.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_size_t, ctypes.c_uint]
 LIBC.tee.restype = ctypes.c_ssize_t
@@ -287,25 +287,6 @@ def getter():
     print(output)
 
 
-def power_source():
-    require(sys.argv[1:] == EVENT_ARGUMENTS, "Unexpected native source subscription")
-    case = Path(os.environ["BILI_STARTUP_FIXTURE_CASE"])
-    deadline = clock() + 14
-    event = case / "source-event"
-    while clock() < deadline:
-        if event.is_file():
-            data = file_record(event)
-            require(data in (b"goingToScreenSaver 2\n", b"usbConfigured 1\n"), "Unexpected fixture event")
-            require(os.write(1, data) == len(data), "Short native source write")
-            (case / "source-sent").touch(exist_ok=False)
-            break
-        time.sleep(0.005)
-    # Keep the hardware source open through barrier reconciliation. The driver
-    # checks observer cleanup; this is just the hard cap on its fixture peer.
-    while clock() < deadline:
-        time.sleep(0.02)
-
-
 def mount(stack, *options, target):
     subprocess.run(["/usr/bin/mount", *options, str(target)], check=True, timeout=5)
     stack.callback(subprocess.run, ["/usr/bin/umount", str(target)], check=True, timeout=5)
@@ -368,9 +349,9 @@ def prepare(stack):
                       "exec /bin/sleep \"$(($1 / 1000000)).$(printf '%06d' \"$(($1 % 1000000))\")\"\n",
                       encoding="ascii")
     usleep.chmod(0o700)
-    for role in (Path("/usr/sbin/lipc-get-prop"), tools / "lipc-wait-event"):
-        role.write_bytes(Path(__file__).read_bytes())
-        role.chmod(0o700)
+    role = Path("/usr/sbin/lipc-get-prop")
+    role.write_bytes(Path(__file__).read_bytes())
+    role.chmod(0o700)
     # Never run live service commands even if Ubuntu supplies an identically
     # named tool. Reaching take_display at all is a failure in this fixture.
     for name in ("status", "stop", "start", "pidof", "xrefresh"):
@@ -422,6 +403,7 @@ class Trial:
         require(absent(LOCK), "A preceding fixture launch did not release the lock")
         self.case.mkdir(mode=0o700)
         self.data.mkdir(mode=0o700)
+        self.dbus = MockDbusPowerServer(self.case / "system_bus_socket")
         (self.data / "device-profile").write_text(self.profile + "\n", encoding="ascii")
         (self.data / "device-allowlist").write_text(f"{self.profile} {FIRMWARE}\n", encoding="ascii")
         inventory = self.case.parent / "inventory"
@@ -432,6 +414,7 @@ class Trial:
         env = {
             "PATH": f"{tools}:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "HOME": str(self.home),
             "BILICOMICS_HOME": str(self.home), "BILICOMICS_LAUNCH_TRACE": "1",
+            "DBUS_SYSTEM_BUS_ADDRESS": self.dbus.address,
             "DISPLAY_FIXTURE_FB_AUDIT": str(self.audit), "BILI_STARTUP_FIXTURE_CASE": str(self.case),
             "LD_PRELOAD": str(tools / "fb-read.so"),
         }
@@ -595,23 +578,16 @@ class Trial:
         relay = process(int(file_record(relay_pid)))
         require(relay and relay.live and inode(relay.root / "exe") == inode(self.binary)
                 and arguments(relay)[1:] == [b"--relay-power-events"], "Power relay is not the product ELF")
-        source_pid = LOCK / "observer-pid"
-        until(source_pid.is_file, 0.5, "native event producer identity")
-        source = process(int(file_record(source_pid)))
         observer = process(relay.parent)
-        source_runner = process(int(file_record(LOCK / "observer-runner-pid")))
-        require(source and observer and source_runner and observer.parent == self.master.pid
-                and source.parent == source_runner.pid and source_runner.parent == observer.pid
-                and relay.group == relay.session == source.group == source.session == observer.pid,
-                "Unexpected source and relay group")
-        source_fds = descriptor_links(source)
-        require(source_fds.get(1) == str(LOCK / "power-source") and str(LOCK / "power-events") not in source_fds.values(),
-                "Synthetic hardware source can bypass the real relay")
+        require(observer and observer.parent == self.master.pid
+                and relay.group == relay.session == observer.pid,
+                "Unexpected D-Bus observer and relay group")
+        require(self.dbus.subscribed.wait(timeout=2.0), "Real Rust D-Bus observer did not complete AddMatch")
+        event_member = event.decode("ascii").strip().split(" ", 1)[0]
+        expected_wire = (event_member + "\n").encode("ascii")
         stop(relay)
         try:
-            mark(self.case / "source-event", event)
-            until((self.case / "source-sent").exists, 0.5, "synthetic source write")
-            require(peek_fifo(LOCK / "power-source") == event, "Event was not queued at the real relay input")
+            self.dbus.emit_signal(event_member)
             if park:
                 self.park_master_across_success(grant_fd)
                 # The original sampler must already have returned; only the
@@ -637,7 +613,7 @@ class Trial:
                     and self.audit.read_bytes() == b"VVFVVF", "Incomplete read-only framebuffer/getter transaction")
             self.assert_no_app()
             continue_if_live(relay)
-            until(lambda: peek_fifo(LOCK / "power-events") == event + barrier,
+            until(lambda: peek_fifo(LOCK / "power-events") == expected_wire + barrier,
                   0.8, "real relay output to order the native event before startup")
         finally:
             continue_if_live(self.master)
@@ -758,6 +734,9 @@ def reap_adopted():
 
 
 def clean_trial(trial, failed):
+    dbus = getattr(trial, "dbus", None)
+    if dbus is not None:
+        dbus.close()
     # This controller is a child subreaper in its own PID namespace. Cleanup
     # is restricted to actual descendants, including reparented orphans, and
     # always targets a pinned birth. Never trust a PID alone from a lock file.
@@ -847,7 +826,5 @@ if __name__ == "__main__":
     role = Path(sys.argv[0]).name
     if role == "lipc-get-prop":
         getter()
-    elif role == "lipc-wait-event":
-        power_source()
     else:
         main()

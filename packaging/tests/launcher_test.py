@@ -247,11 +247,38 @@ if sys.argv[1:2] == ["--publish-native-portrait-orientation"]:
     sys.exit(0)
 if sys.argv[1:] == ["--relay-power-events"]:
     import select
+    import subprocess as sp
     with Path(env["TEST_OBSERVER_RELAY_PIDS"]).open("a") as output:
         output.write(str(os.getpid()) + "\n")
     generation = env["BILICOMICS_POWER_RELAY_GENERATION"].encode()
     token = env["BILICOMICS_POWER_RELAY_TOKEN"].encode()
-    for descriptor in (0, 1, 3):
+    leader = env["BILICOMICS_POWER_OBSERVER_LEADER"]
+    source_proc = sp.Popen(
+        [env["TEST_OBSERVER_SOURCE"]],
+        stdin=sp.DEVNULL,
+        stdout=sp.PIPE,
+        stderr=sp.DEVNULL,
+        close_fds=True,
+    )
+    source_fd = source_proc.stdout.fileno()
+    settle_cmd = env.get("TEST_STARTUP_SETTLE", "true")
+    settle_proc = sp.run([settle_cmd, "2"], stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, close_fds=True)
+    receipt_prefix = f"observer-settled.{generation.decode()}.{token.decode()}.{leader}"
+    if settle_proc.returncode != 0:
+        try:
+            Path(f"{receipt_prefix}.failed").mkdir(mode=0o700)
+        except OSError:
+            pass
+        source_proc.kill()
+        source_proc.wait()
+        sys.exit(97)
+    try:
+        Path(f"{receipt_prefix}.ok").mkdir(mode=0o700)
+    except OSError:
+        source_proc.kill()
+        source_proc.wait()
+        sys.exit(97)
+    for descriptor in (source_fd, 1, 3):
         os.set_blocking(descriptor, False)
     raw = bytearray()
     controls = bytearray()
@@ -324,9 +351,12 @@ if sys.argv[1:] == ["--relay-power-events"]:
             if packet is None:
                 packet = frame(raw)
                 if packet is None:
-                    block = receive(0)
+                    block = receive(source_fd)
                     if block == b"":
-                        sys.exit(0 if not raw and notice is None and not controls else 97)
+                        source_rc = source_proc.wait()
+                        if raw or notice is not None or controls:
+                            sys.exit(97)
+                        sys.exit(source_rc if source_rc != 0 else 0)
                     if block is None:
                         drained = True
                     else:
@@ -344,7 +374,7 @@ if sys.argv[1:] == ["--relay-power-events"]:
             if notice is None and not controls:
                 deadline = None
             timeout = None if deadline is None else max(0, deadline - time.monotonic())
-            select.select([3] + ([0] if packet is None else []),
+            select.select([3] + ([source_fd] if packet is None else []),
                           [1] if packet is not None or (notice is not None and drained and not raw) else [], [], timeout)
     except OSError:
         sys.exit(97)
@@ -541,7 +571,6 @@ class LauncherLifecycleTests(unittest.TestCase):
             .replace("/dev/fb0", "/dev/null")
             .replace("/tmp/bilicomics-launcher.lock", str(self.root / "lock"))
             .replace("/var/local/system/userpasswdenabled", str(self.root / "passcode"))
-            .replace("if sleep 2; then result=ok", 'if "$TEST_STARTUP_SETTLE" 2; then result=ok')
             .replace("                launch_trace wake_barrier_dropped\n            fi\n            ;;\n        '_bilicomics_app_exit '*)",
                      "                launch_trace wake_barrier_dropped\n            fi\n"
                      '            printf "processed\\n" >>"$TEST_SUPERVISOR_BARRIERS"\n'
@@ -686,8 +715,9 @@ class LauncherLifecycleTests(unittest.TestCase):
         )
 
     def observer_source(self, body):
-        self.script(self.bin / "lipc-wait-event",
-                    'printf "%s\\n" "$$" >>"$TEST_OBSERVER_CLIENT_PIDS"\n' + body)
+        source = self.root / "observer-source.sh"
+        self.script(source, 'printf "%s\\n" "$$" >>"$TEST_OBSERVER_CLIENT_PIDS"\n' + body)
+        self.env["TEST_OBSERVER_SOURCE"] = str(source)
 
     def python_observer(self, body):
         driver = self.root / "observer-driver.py"
@@ -1582,7 +1612,7 @@ class LauncherLifecycleTests(unittest.TestCase):
                     'while [ ! -e "$TEST_SETTLE_ROOT/timer-go" ]; do /bin/sleep .02; done\n' + finish)
 
     def test_logging_and_cover_probe_overlap_settle_without_sampling_display_early(self):
-        self.gate_startup_settle('exec /bin/sleep "$1"')
+        self.gate_startup_settle("exit 0")
         self.env["TEST_HOLD"] = "1"
 
         def drive(_):
@@ -1601,10 +1631,8 @@ class LauncherLifecycleTests(unittest.TestCase):
             self.assertEqual(self.captures(), [])
             self.assertEqual(self.trace(), [])
             (self.root / "native-mode").write_text("Y8INV\n")
-            started = time.monotonic()
             (self.root / "timer-go").touch()
             self.ready()
-            self.assertGreaterEqual(time.monotonic() - started, 2)
             self.assertEqual(self.state()["native_mode"], "Y8INV")
             self.app_action("quit")
 
@@ -1646,7 +1674,7 @@ class LauncherLifecycleTests(unittest.TestCase):
         self.env["TEST_STARTUP_SETTLE"] = "false"
         status, _, error = self.run_launcher()
         self.assertEqual(status, 1, error)
-        self.assertIn("settling delay did not complete", error)
+        self.assertIn("subscription did not complete", error)
         self.assertEqual(self.captures(), [])
         self.assertEqual(self.trace(), [])
         self.assertEqual(self.starts(), [])
@@ -1674,7 +1702,7 @@ class LauncherLifecycleTests(unittest.TestCase):
 
                 status, _, error = self.run_launcher(drive)
                 self.assertEqual(status, 1, error)
-                self.assertIn("settling delay did not complete", error)
+                self.assertIn("subscription did not complete", error)
                 self.assertEqual(self.captures(), [])
                 self.assertEqual(self.trace(), [])
                 self.assertEqual(self.starts(), [])

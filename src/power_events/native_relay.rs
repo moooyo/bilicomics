@@ -9,7 +9,10 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{MAX_NATIVE_POWER_RECORD_BYTES, validate_native_power_record};
+use super::{
+    MAX_NATIVE_POWER_RECORD_BYTES,
+    dbus_observer::{DbusObserver, publish_readiness},
+};
 
 const BARRIER_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -18,6 +21,13 @@ struct Packet { bytes: [u8; MAX_NATIVE_POWER_RECORD_BYTES], length: usize }
 
 impl Packet {
     fn content(&self) -> &[u8] { &self.bytes[..self.length] }
+
+    fn from_slice(slice: &[u8]) -> Result<Self> {
+        ensure!(slice.len() <= MAX_NATIVE_POWER_RECORD_BYTES, "Native power packet exceeded bounds");
+        let mut bytes = [0u8; MAX_NATIVE_POWER_RECORD_BYTES];
+        bytes[..slice.len()].copy_from_slice(slice);
+        Ok(Self { bytes, length: slice.len() })
+    }
 }
 
 struct Records {
@@ -145,24 +155,40 @@ fn write_packet(output: &mut File, packet: Packet) -> Result<bool> {
     }
 }
 
-pub(super) fn run(mut source: File, mut commands: File, mut output: File) -> Result<()> {
-    let source_identity = source.metadata()?;
+pub(super) fn run(mut commands: File, mut output: File) -> Result<()> {
     let commands_identity = commands.metadata()?;
     let output_identity = output.metadata()?;
-    ensure!((source_identity.dev(), source_identity.ino()) != (commands_identity.dev(), commands_identity.ino())
-        && (source_identity.dev(), source_identity.ino()) != (output_identity.dev(), output_identity.ino())
-        && (commands_identity.dev(), commands_identity.ino()) != (output_identity.dev(), output_identity.ino()),
-        "Native power relay streams must be distinct");
-    for file in [&source, &commands, &output] { configure(file)?; }
+    ensure!(
+        (commands_identity.dev(), commands_identity.ino()) != (output_identity.dev(), output_identity.ino()),
+        "Native power relay streams must be distinct"
+    );
+    for file in [&commands, &output] { configure(file)?; }
     let mut control = Control::from_environment()?;
-    let mut source_records = Records::new();
+    let leader = std::env::var("BILICOMICS_POWER_OBSERVER_LEADER").ok();
+    let mut dbus = match DbusObserver::connect_and_subscribe() {
+        Ok(observer) => {
+            if let Some(leader_pid) = leader.as_deref() {
+                if let Err(error) = publish_readiness(&control.generation, &control.token, leader_pid, true) {
+                    let _ = publish_readiness(&control.generation, &control.token, leader_pid, false);
+                    return Err(error);
+                }
+            }
+            observer
+        }
+        Err(error) => {
+            if let Some(leader_pid) = leader.as_deref() {
+                let _ = publish_readiness(&control.generation, &control.token, leader_pid, false);
+            }
+            return Err(error);
+        }
+    };
     let mut command_records = Records::new();
     let mut native_packet = None;
     let mut deadline = None;
     loop {
         expired(deadline)?;
         // Observe control even while output is back-pressured, so its deadline
-        // also covers a full shared FIFO and a continuously readable source.
+        // also covers a full shared FIFO and a continuously readable bus.
         loop {
             expired(deadline)?;
             match command_records.next(&mut commands)? {
@@ -176,21 +202,23 @@ pub(super) fn run(mut source: File, mut commands: File, mut output: File) -> Res
                 Received::End => bail!("The native power relay control stream ended unexpectedly"),
             }
         }
-        let mut source_drained = false;
+        let mut dbus_drained = false;
         if native_packet.is_none() {
-            match source_records.next(&mut source)? {
-                Received::Packet(packet) => { validate_native_power_record(packet.content())?; native_packet = Some(packet); }
-                Received::Pending => source_drained = true,
-                Received::End => {
-                    ensure!(control.pending.is_none() && !command_records.partial(), "The native power source ended before its barrier");
-                    return Ok(());
+            if let Some(event) = dbus.pop_event() {
+                native_packet = Some(Packet::from_slice(&event)?);
+            } else {
+                let drained = dbus.drain_available()?;
+                if let Some(event) = dbus.pop_event() {
+                    native_packet = Some(Packet::from_slice(&event)?);
+                } else {
+                    dbus_drained = drained && !dbus.has_queued_or_partial();
                 }
             }
         }
         expired(deadline)?;
         if let Some(packet) = native_packet {
             if write_packet(&mut output, packet)? { native_packet = None; continue; }
-        } else if source_drained && !source_records.partial() {
+        } else if dbus_drained {
             if let Some(packet) = control.pending {
                 // This check is repeated after every blocked write. A newly
                 // queued native event therefore always precedes the barrier.
@@ -200,10 +228,10 @@ pub(super) fn run(mut source: File, mut commands: File, mut output: File) -> Res
         if control.pending.is_none() && !command_records.partial() { deadline = None; }
         expired(deadline)?;
         let output_waiting = native_packet.is_some()
-            || (control.pending.is_some() && source_drained && !source_records.partial());
+            || (control.pending.is_some() && dbus_drained);
         let mut polls = [
             libc::pollfd { fd: commands.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: if native_packet.is_none() { source.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: if native_packet.is_none() { dbus.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: if output_waiting { output.as_raw_fd() } else { -1 }, events: libc::POLLOUT, revents: 0 },
         ];
         let timeout = deadline.map_or(-1, |value| value.saturating_duration_since(Instant::now()).as_millis()
