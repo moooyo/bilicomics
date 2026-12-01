@@ -518,7 +518,7 @@ def run(arguments, result):
         require(lines(starts) == [str(pid)], "More than one real Rust application was started")
         require(lines(output / "portrait-helpers") == ["FIXED:0"] * 4,
                 "Portrait metadata helpers entered the UI branch or duplicate wakes repeated a capture")
-        require(lines(output / "portrait-publishers") == ["FIXED:0", "CALIBRATED:2"],
+        require(lines(output / "portrait-publishers") == ["CALIBRATED:2"],
                 "The real Rust portrait writer was bypassed or duplicated across the reader lifecycle")
         final_store = stored(database, comic)
         require(final_store["anchor"]["page_index"] == 8 and final_store["anchor"]["episode_id"] == episode

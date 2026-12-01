@@ -110,6 +110,63 @@ def owner(master, control_frame, until, command):
     return status
 
 
+def publish_startup_portrait(lock, generation, nonce, body_hex):
+    try:
+        text = bytes.fromhex(body_hex.decode("ascii")).decode("ascii")
+    except (ValueError, UnicodeDecodeError):
+        return True
+    if not text.endswith("\n") or not text.startswith("ready:"):
+        return True
+    parts = text[:-1].split(":", 2)
+    if len(parts) != 3 or parts[1] not in ("Y8", "Y8INV"):
+        return True
+    calibration = parts[2]
+    if re.fullmatch(r"(?:U|D|FIXED):[0-3]", calibration) is None:
+        return True
+    payload = f"{generation}:{nonce}:{calibration}\n".encode("ascii")
+    try:
+        dir_fd = os.open(lock, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        # Reject any pre-existing final target (directory, symlink, fifo, or regular file).
+        try:
+            os.lstat("native-portrait-orientation", dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+        pending_fd = os.open(
+            "native-portrait-orientation.pending",
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        try:
+            if os.write(pending_fd, payload) != len(payload):
+                return False
+        finally:
+            os.close(pending_fd)
+        # Re-verify final target does not exist before no-replace commit.
+        try:
+            os.lstat("native-portrait-orientation", dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            try:
+                os.unlink("native-portrait-orientation.pending", dir_fd=dir_fd)
+            except OSError:
+                pass
+            return False
+        os.rename("native-portrait-orientation.pending", "native-portrait-orientation",
+                  src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(dir_fd)
+
+
 def run(wrapper, flag, role, profile, master, birth, sequence, begin, *peer):
     require(flag == "--native-startup-snapshot" and profile == os.environ["BILICOMICS_APPROVED_PROFILE"]
             and os.environ["BILICOMICS_APPROVED_FIRMWARE"] == "5.20.1"
@@ -133,6 +190,10 @@ def run(wrapper, flag, role, profile, master, birth, sequence, begin, *peer):
     terminal = read_pipe(0, 262)
     require(terminal and re.fullmatch(rb"(?:0 [0-9a-f]{2,256}|2[12] -)\n", terminal)
             and read_pipe(0, 1) == b"")
+    status_tok, body_tok = terminal[:-1].split(b" ", 1)
+    if status_tok == b"0":
+        if not publish_startup_portrait(lock, generation, nonce, body_tok):
+            terminal = b"0 706f7274726169742d6661696c65640a\n"
     require(os.write(1, terminal) == len(terminal))
     return 0
 

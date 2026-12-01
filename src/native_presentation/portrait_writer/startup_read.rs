@@ -489,6 +489,35 @@ fn hex(bytes: &[u8]) -> String {
     result
 }
 
+fn decode_hex_bytes(encoded: &str) -> Result<Vec<u8>> {
+    ensure!(encoded.len() % 2 == 0, "Odd-length hex startup body");
+    let mut out = Vec::with_capacity(encoded.len() / 2);
+    let raw = encoded.as_bytes();
+    for pair in raw.chunks_exact(2) {
+        let nibble = |b: u8| -> Result<u8> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                _ => bail!("Invalid hex byte in startup body"),
+            }
+        };
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Ok(out)
+}
+
+fn parse_startup_portrait_calibration(body_hex: &str) -> Option<super::super::NativePortraitCalibration> {
+    let bytes = decode_hex_bytes(body_hex).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let line = text.strip_suffix('\n')?;
+    let rest = line.strip_prefix("ready:")?;
+    let (mode, calibration) = rest.split_once(':')?;
+    if !matches!(mode, "Y8" | "Y8INV") {
+        return None;
+    }
+    super::super::NativePortraitCalibration::parse(calibration).ok()
+}
+
 fn exited_owner(master: &ProcessIdentity, owner: Member) -> Result<()> {
     let pinned = PathBuf::from(format!("/proc/self/fd/{OWNER_PROC}"));
     let expected = format!("/proc/{}", owner.pid);
@@ -577,7 +606,29 @@ fn receive(writer: &Writer, scope: Scope, owner: Member) -> Result<()> {
     }
     check_startup_base(writer, scope)?;
     fresh(scope)?;
-    write_frame(libc::STDOUT_FILENO, format!("{status} {body}\n").as_bytes())
+    let emitted_body = if *status == "0" {
+        if let Some(calibration) = parse_startup_portrait_calibration(body) {
+            if writer
+                .publish_startup_portrait_checked(calibration, || {
+                    check_startup_base(writer, scope)?;
+                    fresh(scope)
+                })
+                .is_err()
+            {
+                // The startup owner has already exited and its grant is revoked.
+                // Return a clean non-ready sentinel body so the launcher reaps the
+                // owner, releases the lock directory, and fails closed before takeover.
+                "706f7274726169742d6661696c65640a"
+            } else {
+                *body
+            }
+        } else {
+            *body
+        }
+    } else {
+        *body
+    };
+    write_frame(libc::STDOUT_FILENO, format!("{status} {emitted_body}\n").as_bytes())
 }
 
 #[cfg(test)]

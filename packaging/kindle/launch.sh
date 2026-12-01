@@ -573,7 +573,7 @@ native_read_command() {
     NATIVE_READ_PID=$!
     NATIVE_READ_BIRTH=''
     # Preserve the two-second sleep budget while observing completion sooner.
-    native_read_checks=100
+    native_read_checks=400
     native_read_status=1
     native_read_released=0
     while [ "$native_read_checks" -gt 0 ]; do
@@ -603,7 +603,7 @@ native_read_command() {
             fi
         fi
         native_read_checks=$((native_read_checks - 1))
-        usleep 20000
+        usleep 5000
     done
     stop_native_read
     if [ "$NATIVE_READ_REAPED" -eq 1 ]; then
@@ -652,7 +652,7 @@ startup_snapshot_pause() {
     # from O even while M retains them in its internal redirection stack.
     (
         exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
-        exec usleep 20000 </dev/null >/dev/null 2>&1
+        exec usleep 5000 </dev/null >/dev/null 2>&1
     )
 }
 
@@ -727,9 +727,9 @@ native_startup_snapshot() {
     startup_owner_birth=''
     startup_attached=0
     startup_receipt_attempted=0
-    startup_retire_checks=50
+    startup_retire_checks=200
     startup_retire_cs=''
-    startup_checks=100
+    startup_checks=400
     startup_snapshot_clock || return 1
     startup_begin_seconds=$startup_now_seconds
     startup_begin_fraction=$startup_now_cs
@@ -1311,7 +1311,7 @@ start_observer() {
     EVENT_SOURCE_PID=$!
     EVENT_SOURCE_BIRTH=''
     # Preserve the two-second sleep budget while admitting ownership sooner.
-    observer_checks=100
+    observer_checks=400
     while [ "$observer_checks" -gt 0 ]; do
         if [ -z "$EVENT_SOURCE_BIRTH" ] && read_process "$EVENT_SOURCE_PID" 2>/dev/null && [ "$PROCESS_PARENT" = "$$" ]; then
             EVENT_SOURCE_BIRTH=$PROCESS_BIRTH
@@ -1324,7 +1324,7 @@ start_observer() {
             return 0
         fi
         observer_checks=$((observer_checks - 1))
-        usleep 20000 || return 1
+        usleep 5000 || return 1
     done
     return 1
 }
@@ -1740,7 +1740,8 @@ if ! capture_native_epdc_mode startup || [ "$NATIVE_CAPTURE_STATUS" != known ]; 
 fi
 launch_trace startup_sample_ready
 publish_native_epdc_mode native-epdc-mode || fail 'The startup display snapshot is unavailable.'
-publish_native_portrait_orientation native-portrait-orientation || fail 'The startup portrait calibration is unavailable.'
+# The startup snapshot receiver already published and verified the portrait sidecar.
+[ -f "$LOCK_DIR/native-portrait-orientation" ] && [ ! -L "$LOCK_DIR/native-portrait-orientation" ] || fail 'The startup portrait calibration is unavailable.'
 queue_native_notice "_bilicomics_start_ready $APP_GENERATION $LAUNCH_TOKEN"
 
 while IFS= read -r power_event <&3; do

@@ -10,7 +10,7 @@ use std::{
 
 pub(super) const SECOND: u64 = 1_000_000_000;
 pub(super) const CENTISECOND: u64 = SECOND / 100;
-const POLL: Duration = Duration::from_millis(10);
+const POLL: Duration = Duration::from_millis(2);
 
 pub(super) fn clock(clock_id: libc::clockid_t) -> Result<u64> {
     let mut stamp = libc::timespec { tv_sec: 0, tv_nsec: 0 };

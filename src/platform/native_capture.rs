@@ -145,7 +145,7 @@ mod system {
         time::Instant,
     };
 
-    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+    const POLL_INTERVAL: Duration = Duration::from_millis(2);
     const CONTEXT_INTERVAL: Duration = Duration::from_millis(100);
 
     fn context_error(error: anyhow::Error) -> PlatformError {

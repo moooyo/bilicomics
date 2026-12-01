@@ -505,14 +505,61 @@ impl App {
 }
 
 fn prepare_covers(data_dir: &Path, comics: &[Comic], demo: Option<&DemoData>) -> (VecDeque<PreparedCover>, BTreeSet<String>) {
+    let entries: Vec<(&Comic, PathBuf)> = comics
+        .iter()
+        .take(covers::COVER_METADATA_LIMIT)
+        .map(|comic| {
+            let path = demo
+                .and_then(|demo| demo.covers.get(&comic.id))
+                .cloned()
+                .unwrap_or_else(|| covers::cached_cover_path(data_dir, &comic.cover_url));
+            (comic, path)
+        })
+        .collect();
+    if entries.is_empty() {
+        return (VecDeque::new(), BTreeSet::new());
+    }
+    let decode_one = |comic: &Comic, path: &Path| {
+        if demo.is_some() {
+            decode_cover(path)
+        } else {
+            covers::read_cached_cover(data_dir, &comic.cover_url)
+        }
+    };
+    let workers = if entries.len() >= 4 { 2 } else { 1 };
+    let decoded_slots: Vec<Result<Option<(Vec<u8>, u32, u32)>>> = if workers == 1 {
+        entries.iter().map(|(comic, path)| decode_one(comic, path)).collect()
+    } else {
+        use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
+        let next = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<Result<Option<(Vec<u8>, u32, u32)>>>>> =
+            (0..entries.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let entries = &entries;
+                let next = &next;
+                let slots = &slots;
+                let decode_one = &decode_one;
+                scope.spawn(move || loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((comic, path)) = entries.get(index) else { break; };
+                    let outcome = decode_one(comic, path);
+                    if let Ok(mut slot) = slots[index].lock() {
+                        *slot = Some(outcome);
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|slot| slot.into_inner().ok().flatten().unwrap_or(Ok(None)))
+            .collect()
+    };
+
     let mut prepared = VecDeque::new();
     let mut failed = BTreeSet::new();
     let mut retained_bytes = 0;
-    for comic in comics.iter().take(covers::COVER_METADATA_LIMIT) {
-        let path = demo.and_then(|demo| demo.covers.get(&comic.id)).cloned()
-            .unwrap_or_else(|| covers::cached_cover_path(data_dir, &comic.cover_url));
-        let decoded = if demo.is_some() { decode_cover(&path) }
-            else { covers::read_cached_cover(data_dir, &comic.cover_url) };
+    for ((comic, path), decoded) in entries.into_iter().zip(decoded_slots) {
         match decoded {
             Ok(Some((rgba, width, height))) => {
                 if retained_bytes + rgba.len() > STARTUP_COVER_MEMORY { break; }

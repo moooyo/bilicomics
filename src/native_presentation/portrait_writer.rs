@@ -158,6 +158,26 @@ impl Writer {
         format!("{}:{}", self.generation, self.nonce)
     }
 
+    #[cfg(feature = "kindle")]
+    pub(super) fn publish_startup_portrait_checked(
+        &self,
+        calibration: NativePortraitCalibration,
+        recheck: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        let publication = Publication::Startup(calibration);
+        let (target, pending) = publication.names();
+        let content = publication.content(&self.header());
+        self.records
+            .publish_private_marker(target, pending, &content, true, &recheck)?;
+        ensure!(
+            self.records.read(target)? == content,
+            "The portrait sidecar changed after publication"
+        );
+        recheck()?;
+        self.records.ensure_current()?;
+        Ok(())
+    }
+
     fn publish(&self, publication: Publication) -> Result<()> {
         let ownership = self.ownership(publication)?;
         let (target, pending) = publication.names();

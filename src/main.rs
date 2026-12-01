@@ -906,7 +906,6 @@ fn run(arguments: Arguments) -> Result<()> {
                     }
                 }
                 if !startup_ui_turn.has_yielded() {
-                    update_startup_activity(&ui, &tick_platform, &mut frame, &mut last_animation);
                     if rendering_notifier && !first_rendered.load(Ordering::Acquire) {
                         record_performance_gate(&mut performance_gate, "first_scene");
                         return;
@@ -914,6 +913,10 @@ fn run(arguments: Arguments) -> Result<()> {
                     record_performance_gate(&mut performance_gate, "prepare");
                     let admitted = startup_workers.start();
                     startup_ui_turn.yield_now();
+                    // Start the 400 ms activity interval after the first loading frame
+                    // has been presented so normal startup does not immediately draw a
+                    // redundant second loading frame while prepared state is arriving.
+                    last_animation = Instant::now();
                     startup_profile::mark("cover_gate_open");
                     if bilicomics::performance::enabled() {
                         bilicomics::performance::startup("ui_worker_gate", &serde_json::json!({
@@ -922,7 +925,10 @@ fn run(arguments: Arguments) -> Result<()> {
                             "first_scene_rendered": first_rendered.load(Ordering::Acquire),
                         }));
                     }
-                    // Yield this bootstrap turn before consuming even a very fast result.
+                    // Yield this bootstrap turn before consuming even a very fast result,
+                    // and schedule an immediate follow-up turn in case workers already
+                    // published before this yield.
+                    startup_continue.schedule();
                     return;
                 }
                 while let Ok(event) = startup_receiver.try_recv() {
@@ -964,7 +970,7 @@ fn run(arguments: Arguments) -> Result<()> {
                 }
                 if !fonts_registered {
                     record_performance_gate(&mut performance_gate, "fonts");
-                    if fonts.can_register_next() {
+                    while !fonts_registered && fonts.can_register_next() && failed_at.is_none() {
                         let measured = bilicomics::performance::enabled().then(bilicomics::performance::Span::start);
                         let phase = startup_profile::span("font_registration");
                         let registration = fonts.register_next();
@@ -1011,7 +1017,6 @@ fn run(arguments: Arguments) -> Result<()> {
                     if failed_at.is_some() { return; }
                     if !fonts_registered {
                         update_startup_activity(&ui, &tick_platform, &mut frame, &mut last_animation);
-                        if fonts.can_register_next() { startup_continue.schedule(); }
                         // A pending prepared face will notify this driver.
                         return;
                     }
@@ -1401,6 +1406,15 @@ fn start_overlapped_startup_workers(
     covers: CoverPreparationGate,
 ) {
     start_startup_font_worker(handle, cancelled.clone(), sender.clone(), wake.clone(), trace_enabled);
+    // Probe native JPEG capability concurrently with metadata and cover decode so
+    // it stays off the Shelf critical chain while still ready before attachment.
+    let jpeg_cancelled = cancelled.clone();
+    let jpeg_worker = handle.spawn_blocking(move || {
+        if jpeg_cancelled.load(Ordering::Acquire) { return; }
+        let probe = startup_profile::span("jpeg_capability");
+        let availability = bilicomics::native_media::initialize(native);
+        startup_profile::finish(probe, availability.reason());
+    });
     let metadata_sender = sender.clone();
     let metadata_wake = wake.clone();
     let metadata_cancelled = cancelled.clone();
@@ -1418,10 +1432,6 @@ fn start_overlapped_startup_workers(
                 publish_startup(&metadata_sender, &metadata_wake,
                     StartupEvent::Stage("state_prepare_begin", trace_moment()))?;
             }
-            let probe = startup_profile::span("jpeg_capability");
-            let availability = bilicomics::native_media::initialize(native);
-            startup_profile::finish(probe, availability.reason());
-            if metadata_cancelled.load(Ordering::Acquire) { return Ok(None); }
             let phase = startup_profile::span("metadata");
             let metadata = App::prepare_metadata(options);
             startup_profile::finish(phase, if metadata.is_ok() { "ok" } else { "error" });
@@ -1459,6 +1469,8 @@ fn start_overlapped_startup_workers(
                 result
             }).await?;
         let Some(prepared) = prepared else { return Ok(()); };
+        if cancelled.load(Ordering::Acquire) { return Ok(()); }
+        let _ = jpeg_worker.await;
         if cancelled.load(Ordering::Acquire) { return Ok(()); }
         let produced = trace_moment();
         startup_profile::mark_at("state_produced", produced.monotonic_ns);

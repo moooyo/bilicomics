@@ -234,6 +234,7 @@ impl DbusObserver {
                 _ => {}
             }
         }
+        self.extract_signals()?;
         Ok(())
     }
 
