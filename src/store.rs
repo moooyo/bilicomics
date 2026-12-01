@@ -1323,28 +1323,36 @@ fn catalog_string_set(connection: &Connection, sql: &str, account: &str) -> Resu
 }
 
 fn catalog_durable_comic_ids(connection: &Connection, account: &str) -> Result<HashSet<String>> {
+    // Materialize direct durable owners first so SQLite skips expanding
+    // comic_details.payload episodes for comics already protected elsewhere.
     catalog_string_set(connection,
-        "SELECT comic_id FROM comics WHERE account_key=?1
-           AND (json_extract(payload,'$.favorite')=1 OR last_read_at>0)
-         UNION SELECT comic_id FROM catalog_members WHERE account_key=?1
-           AND scope NOT GLOB 'search:*' AND scope NOT GLOB 'store:*'
-         UNION SELECT comic_id FROM reading_anchors WHERE account_key=?1
-         UNION SELECT json_extract(payload,'$.comic_id') FROM downloads WHERE account_key=?1
-           AND json_type(payload,'$.comic_id')='text'
-         UNION SELECT d.comic_id FROM comic_details d,json_each(d.payload,'$.episodes') e
-           WHERE d.account_key=?1 AND (
-             EXISTS(SELECT 1 FROM image_indices i WHERE i.account_key=?1 AND i.episode_id=json_extract(e.value,'$.id'))
-             OR EXISTS(SELECT 1 FROM page_receipts p WHERE p.account_key=?1 AND p.episode_id=json_extract(e.value,'$.id'))
-             OR EXISTS(SELECT 1 FROM page_identity_history h WHERE h.account_key=?1 AND h.episode_id=json_extract(e.value,'$.id'))
-             OR EXISTS(SELECT 1 FROM page_commit_journal j WHERE j.account_key=?1 AND json_extract(j.payload,'$.episode_id')=json_extract(e.value,'$.id')))
-         UNION SELECT json_extract(j.value,'$.quote.comic_id') FROM preferences p,json_each(p.payload) j
-           WHERE p.account_key=?1 AND p.key='purchase_journal'
-             AND json_type(j.value,'$.quote.comic_id')='text'
-         UNION SELECT json_extract(j.value,'$.comic_id') FROM preferences p,json_each(p.payload) j
-           WHERE p.account_key=?1 AND p.key='queued_download_intents'
-             AND json_type(j.value,'$.comic_id')='text'
-         UNION SELECT substr(key,20) FROM preferences WHERE account_key=?1
-           AND substr(key,1,19)='reader_preferences_' AND length(key)>19",
+        "WITH direct(comic_id) AS MATERIALIZED (
+           SELECT comic_id FROM comics WHERE account_key=?1
+             AND (json_extract(payload,'$.favorite')=1 OR last_read_at>0)
+           UNION SELECT comic_id FROM catalog_members WHERE account_key=?1
+             AND scope NOT GLOB 'search:*' AND scope NOT GLOB 'store:*'
+           UNION SELECT comic_id FROM reading_anchors WHERE account_key=?1
+           UNION SELECT json_extract(payload,'$.comic_id') FROM downloads WHERE account_key=?1
+             AND json_type(payload,'$.comic_id')='text'
+           UNION SELECT json_extract(j.value,'$.quote.comic_id') FROM preferences p,json_each(p.payload) j
+             WHERE p.account_key=?1 AND p.key='purchase_journal'
+               AND json_type(j.value,'$.quote.comic_id')='text'
+           UNION SELECT json_extract(j.value,'$.comic_id') FROM preferences p,json_each(p.payload) j
+             WHERE p.account_key=?1 AND p.key='queued_download_intents'
+               AND json_type(j.value,'$.comic_id')='text'
+           UNION SELECT substr(key,20) FROM preferences WHERE account_key=?1
+             AND substr(key,1,19)='reader_preferences_' AND length(key)>19
+         )
+         SELECT comic_id FROM direct
+         UNION SELECT d.comic_id FROM comic_details d
+           WHERE d.account_key=?1
+             AND d.comic_id NOT IN (SELECT comic_id FROM direct WHERE comic_id IS NOT NULL)
+             AND EXISTS (
+               SELECT 1 FROM json_each(d.payload,'$.episodes') e
+               WHERE EXISTS(SELECT 1 FROM image_indices i WHERE i.account_key=?1 AND i.episode_id=json_extract(e.value,'$.id'))
+                  OR EXISTS(SELECT 1 FROM page_receipts p WHERE p.account_key=?1 AND p.episode_id=json_extract(e.value,'$.id'))
+                  OR EXISTS(SELECT 1 FROM page_identity_history h WHERE h.account_key=?1 AND h.episode_id=json_extract(e.value,'$.id'))
+                  OR EXISTS(SELECT 1 FROM page_commit_journal j WHERE j.account_key=?1 AND json_extract(j.payload,'$.episode_id')=json_extract(e.value,'$.id')))",
         account)
 }
 

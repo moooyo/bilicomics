@@ -415,3 +415,116 @@ fn optional_cache_maintenance_never_waits_for_a_writer_and_restores_connection_p
     assert_eq!(store.connection.pragma_query_value::<i64, _>(None, "synchronous", |row| row.get(0))?, synchronous);
     Ok(())
 }
+
+#[test]
+fn durable_owner_query_protects_late_chapter_resources_across_empty_direct_and_foreign_accounts() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path().join("state.sqlite3"))?;
+    let target = "chapter-retention-target";
+    let foreign = "chapter-retention-foreign";
+    let chapter_only = "chapter-retention-empty-direct";
+
+    let multi_episode = |cid: &str, prefix: &str, count: usize| ComicDetail {
+        comic: comic(cid),
+        episodes: (1..=count).map(|n| Episode {
+            id: format!("{prefix}-{cid}-ep-{n:02}"),
+            comic_id: cid.into(),
+            title: format!("Chapter {n}"),
+            order: n as f64,
+            ..Default::default()
+        }).collect(),
+        ..Default::default()
+    };
+
+    for id in ["favorite", "index-late", "receipt-late", "identity-late", "journal-late", "evict-plain"] {
+        store.save_detail(target, &multi_episode(id, "t", 72))?;
+    }
+    store.save_detail(target, &ComicDetail { comic: comic("evict-empty"), episodes: Vec::new(), ..Default::default() })?;
+    store.save_detail(target, &ComicDetail {
+        comic: comic("evict-foreign"),
+        episodes: ["shared-idx", "shared-rcpt", "shared-hist", "shared-jrnl"].into_iter().enumerate()
+            .map(|(i, eid)| Episode { id: eid.into(), comic_id: "evict-foreign".into(), order: (i + 1) as f64, ..Default::default() })
+            .collect(),
+        ..Default::default()
+    })?;
+    store.save_comic(target, &Comic { favorite: true, ..comic("favorite") })?;
+    store.save_index(target, &manifest("t-index-late-ep-72"))?;
+    let receipt = legacy_page("t-receipt-late-ep-72");
+    store.connection.execute(
+        "INSERT INTO page_receipts(account_key,episode_id,revision,page_id,page_index,payload) VALUES(?1,?2,?3,?4,0,?5)",
+        params![target, receipt.episode_id, receipt.revision, receipt.page_id, to_json(&receipt)?])?;
+    store.connection.execute(
+        "INSERT INTO page_identity_history(account_key,episode_id,revision,page_id,sha256,bytes) VALUES(?1,'t-identity-late-ep-72','revision','page',?2,1)",
+        params![target, "a".repeat(64)])?;
+    let journal = legacy_page("t-journal-late-ep-72");
+    store.connection.execute(
+        "INSERT INTO page_commit_journal(account_key,task_id,page_id,generation,payload) VALUES(?1,'task-j','page',1,?2)",
+        params![target, to_json(&journal)?])?;
+    store.set_preference(target, "purchase_journal", &serde_json::json!([{"quote": {"comic_id": null}}]))?;
+    store.set_preference(target, "queued_download_intents", &serde_json::json!([{"comic_id": 123}]))?;
+    store.set_preference(target, "reader_preferences_", &serde_json::json!({"mode": "page"}))?;
+
+    // Overlapping foreign account owns evict-foreign and all four shared episode IDs.
+    store.save_detail(foreign, &ComicDetail {
+        comic: Comic { favorite: true, ..comic("evict-foreign") },
+        episodes: ["shared-idx", "shared-rcpt", "shared-hist", "shared-jrnl"].into_iter().enumerate()
+            .map(|(i, eid)| Episode { id: eid.into(), comic_id: "evict-foreign".into(), order: (i + 1) as f64, ..Default::default() })
+            .collect(),
+        ..Default::default()
+    })?;
+    store.save_index(foreign, &manifest("shared-idx"))?;
+    let foreign_rcpt = legacy_page("shared-rcpt");
+    store.connection.execute(
+        "INSERT INTO page_receipts(account_key,episode_id,revision,page_id,page_index,payload) VALUES(?1,?2,?3,?4,0,?5)",
+        params![foreign, foreign_rcpt.episode_id, foreign_rcpt.revision, foreign_rcpt.page_id, to_json(&foreign_rcpt)?])?;
+    store.connection.execute(
+        "INSERT INTO page_identity_history(account_key,episode_id,revision,page_id,sha256,bytes) VALUES(?1,'shared-hist','revision','page',?2,1)",
+        params![foreign, "b".repeat(64)])?;
+    let foreign_jrnl = legacy_page("shared-jrnl");
+    store.connection.execute(
+        "INSERT INTO page_commit_journal(account_key,task_id,page_id,generation,payload) VALUES(?1,'task-f','page',1,?2)",
+        params![foreign, to_json(&foreign_jrnl)?])?;
+
+    // Account with an empty direct-owner set: protected solely by chapter resources.
+    for id in ["co-idx", "co-rcpt", "co-hist", "co-jrnl", "co-evict"] {
+        store.save_detail(chapter_only, &multi_episode(id, "co", 20))?;
+    }
+    store.save_index(chapter_only, &manifest("co-co-idx-ep-20"))?;
+    let co_rcpt = legacy_page("co-co-rcpt-ep-20");
+    store.connection.execute(
+        "INSERT INTO page_receipts(account_key,episode_id,revision,page_id,page_index,payload) VALUES(?1,?2,?3,?4,0,?5)",
+        params![chapter_only, co_rcpt.episode_id, co_rcpt.revision, co_rcpt.page_id, to_json(&co_rcpt)?])?;
+    store.connection.execute(
+        "INSERT INTO page_identity_history(account_key,episode_id,revision,page_id,sha256,bytes) VALUES(?1,'co-co-hist-ep-20','revision','page',?2,1)",
+        params![chapter_only, "c".repeat(64)])?;
+    let co_jrnl = legacy_page("co-co-jrnl-ep-20");
+    store.connection.execute(
+        "INSERT INTO page_commit_journal(account_key,task_id,page_id,generation,payload) VALUES(?1,'task-co','page',1,?2)",
+        params![chapter_only, to_json(&co_jrnl)?])?;
+
+    for account in [target, chapter_only] {
+        let newer: Vec<_> = (0..CATALOG_COMIC_CACHE_LIMIT)
+            .map(|i| comic(&format!("recent-{i:04}"))).collect();
+        store.save_catalog(account, "search:recent", &newer)?;
+        let mut recent = catalog_cache_recency(&store.connection, account)?;
+        recent.details.clear();
+        save_catalog_cache_recency(&store.connection, account, &recent)?;
+    }
+
+    let mut trace = CatalogMaintenanceTrace::default();
+    let evicted = store.try_prune_catalog_cache_observed(target, &[], &mut trace)?.unwrap();
+    assert_eq!(evicted, vec!["evict-empty", "evict-foreign", "evict-plain"]);
+    assert_eq!(trace.phases.iter().find(|p| p.stage == "durable").unwrap().rows, Some(5));
+    for id in ["favorite", "index-late", "receipt-late", "identity-late", "journal-late"] {
+        assert!(store.load_detail(target, id)?.is_some(), "Protected detail {id} was removed");
+    }
+    assert!(store.load_detail(foreign, "evict-foreign")?.is_some());
+
+    let co_evicted = store.try_prune_catalog_cache_observed(chapter_only, &[], &mut trace)?.unwrap();
+    assert_eq!(co_evicted, vec!["co-evict"]);
+    assert_eq!(trace.phases.iter().find(|p| p.stage == "durable").unwrap().rows, Some(4));
+    for id in ["co-idx", "co-rcpt", "co-hist", "co-jrnl"] {
+        assert!(store.load_detail(chapter_only, id)?.is_some(), "Chapter-only protected detail {id} was removed");
+    }
+    Ok(())
+}
