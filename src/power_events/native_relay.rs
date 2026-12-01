@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{
     MAX_NATIVE_POWER_RECORD_BYTES,
-    dbus_observer::{DbusObserver, publish_readiness},
+    dbus_observer::{DbusObserver, Readiness, publish_readiness},
 };
 
 const BARRIER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -168,8 +168,9 @@ pub(super) fn run(mut commands: File, mut output: File) -> Result<()> {
     let mut dbus = match DbusObserver::connect_and_subscribe() {
         Ok(observer) => {
             if let Some(leader_pid) = leader.as_deref() {
-                if let Err(error) = publish_readiness(&control.generation, &control.token, leader_pid, true) {
-                    let _ = publish_readiness(&control.generation, &control.token, leader_pid, false);
+                let readiness = Readiness::Ok { cover_sleep: observer.cover_sleep_supported() };
+                if let Err(error) = publish_readiness(&control.generation, &control.token, leader_pid, readiness) {
+                    let _ = publish_readiness(&control.generation, &control.token, leader_pid, Readiness::Failed);
                     return Err(error);
                 }
             }
@@ -177,7 +178,7 @@ pub(super) fn run(mut commands: File, mut output: File) -> Result<()> {
         }
         Err(error) => {
             if let Some(leader_pid) = leader.as_deref() {
-                let _ = publish_readiness(&control.generation, &control.token, leader_pid, false);
+                let _ = publish_readiness(&control.generation, &control.token, leader_pid, Readiness::Failed);
             }
             return Err(error);
         }

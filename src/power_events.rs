@@ -16,7 +16,7 @@ use std::io::Read;
 use crate::native_presentation::{NativePresentationContext, PrivateDirectory, single_record};
 
 #[cfg(unix)]
-mod dbus_observer;
+pub(crate) mod dbus_observer;
 #[cfg(unix)]
 mod native_relay;
 

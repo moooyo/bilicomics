@@ -1033,27 +1033,6 @@ signal_recorded_child() {
     kill "-$child_signal" "$recorded_pid" 2>/dev/null
 }
 
-configure_cover_sleep() {
-    # Observe the existing framework while it is running. This does not alter
-    # advertisements, native locks, powerd policy, or the system sleep image.
-    COVER_SLEEP_SUPPORTED=0
-    native_read_command lipc-get-prop -s com.lab126.blanket load || return 0
-    cover_configuration_size=$(LC_ALL=C stat -c %s "$LOCK_DIR/native-read-output") || return 0
-    [ "$cover_configuration_size" -gt 0 ] && [ "$cover_configuration_size" -le 128 ] || return 0
-    # Validate raw bytes before shell substitution, which cannot retain NUL.
-    cover_configuration_bytes=$(od -An -v -tu1 "$LOCK_DIR/native-read-output") || return 0
-    for cover_byte in $cover_configuration_bytes; do
-        case "$cover_byte" in 9|10|13) continue ;; esac
-        [ "$cover_byte" -ge 32 ] && [ "$cover_byte" -le 126 ] || return 0
-    done
-    cover_configuration=$(cat "$LOCK_DIR/native-read-output") || return 0
-    case "$cover_configuration" in ''|*ad_screensaver*) return 0 ;; esac
-    case "$cover_configuration" in *[![:space:]]*) ;; *) return 0 ;; esac
-    case "$cover_configuration" in *[![:print:][:space:]]*) return 0 ;; esac
-    COVER_SLEEP_SUPPORTED=1
-    return 0
-}
-
 cover_sleep_can_own_display() {
     [ "$COVER_SLEEP_SUPPORTED" -eq 1 ] && [ "$DISPLAY_OWNED" -eq 1 ] &&
         [ "$STATUSBAR_QUIESCED" -eq 1 ] && [ -n "$PAUSED_WM_PIDS" ] || return 1
@@ -1331,16 +1310,22 @@ start_observer() {
 
 wait_for_observer_settle() {
     settle_prefix=$LOCK_DIR/observer-settled.$APP_GENERATION.$LAUNCH_TOKEN.$EVENT_SOURCE_PID
-    settle_checks=300
+    settle_checks=600
     while [ "$settle_checks" -gt 0 ] && observer_group_is_owned; do
         case "$PROCESS_STATE" in Z|X) return 1 ;; esac
         [ ! -e "$settle_prefix.failed" ] && [ ! -L "$settle_prefix.failed" ] || return 1
+        if [ -e "$settle_prefix.ok-cover" ] || [ -L "$settle_prefix.ok-cover" ]; then
+            [ -d "$settle_prefix.ok-cover" ] && [ ! -L "$settle_prefix.ok-cover" ] && rmdir "$settle_prefix.ok-cover" 2>/dev/null || return 1
+            COVER_SLEEP_SUPPORTED=1
+            return 0
+        fi
         if [ -e "$settle_prefix.ok" ] || [ -L "$settle_prefix.ok" ]; then
-            [ -d "$settle_prefix.ok" ] && [ ! -L "$settle_prefix.ok" ] && rmdir "$settle_prefix.ok" 2>/dev/null
-            return $?
+            [ -d "$settle_prefix.ok" ] && [ ! -L "$settle_prefix.ok" ] && rmdir "$settle_prefix.ok" 2>/dev/null || return 1
+            COVER_SLEEP_SUPPORTED=0
+            return 0
         fi
         settle_checks=$((settle_checks - 1))
-        usleep 10000 || return 1
+        usleep 5000 || return 1
     done
     return 1
 }
@@ -1362,7 +1347,7 @@ stop_observer() {
             usleep 100000
             observer_reap=$((observer_reap - 1))
         done
-        for settle_result in ok failed; do
+        for settle_result in ok ok-cover failed; do
             settle_leaf=$LOCK_DIR/observer-settled.$APP_GENERATION.$LAUNCH_TOKEN.$EVENT_SOURCE_PID.$settle_result
             if [ -d "$settle_leaf" ] && [ ! -L "$settle_leaf" ]; then
                 rmdir "$settle_leaf" 2>/dev/null || :
@@ -1723,16 +1708,10 @@ if start_observer; then observer_started=1; fi
 start_logging || fail 'Production log preparation or bounded output setup failed.'
 [ "$observer_started" -eq 1 ] || fail 'Power event observer ownership could not be established.'
 launch_trace startup_logging_ready
-# The loaded blanket modules determine sleep-cover eligibility, not display
-# admission. Read them while the D-Bus power observer completes subscription.
-configure_cover_sleep
+# The pure-Rust D-Bus power observer completes AddMatch subscription and probes
+# com.lab126.blanket load over the same system bus connection before publishing
+# observer-settled.<gen>.<token>.<leader>.ok[-cover].
 wait_for_observer_settle || fail 'Power event subscription did not complete.'
-# Do not start the required capture while the optional reader may still
-# be active. Later lifecycle readers still use the separate legacy records.
-if [ "$NATIVE_READ_REAPED" -ne 1 ]; then
-    stop_native_read
-    [ "$NATIVE_READ_REAPED" -eq 1 ] || fail 'The startup sleep-cover reader did not retire.'
-fi
 export BILICOMICS_HOME
 launch_trace startup_sample_begin
 if ! capture_native_epdc_mode startup || [ "$NATIVE_CAPTURE_STATUS" != known ]; then

@@ -272,8 +272,38 @@ if sys.argv[1:] == ["--relay-power-events"]:
         source_proc.kill()
         source_proc.wait()
         sys.exit(97)
+    cover_supported = False
+    cover_proc = None
     try:
-        Path(f"{receipt_prefix}.ok").mkdir(mode=0o700)
+        cover_proc = sp.Popen(
+            ["lipc-get-prop", "-s", "com.lab126.blanket", "load"],
+            stdin=sp.DEVNULL,
+            stdout=sp.PIPE,
+            stderr=sp.DEVNULL,
+            close_fds=True,
+        )
+        try:
+            cover_out, _ = cover_proc.communicate(timeout=0.5)
+        except sp.TimeoutExpired:
+            cover_proc.kill()
+            cover_proc.wait()
+            cover_out = b""
+        else:
+            if (
+                cover_proc.returncode == 0
+                and 0 < len(cover_out) <= 128
+                and all(b in (9, 10, 13) or 32 <= b <= 126 for b in cover_out)
+                and cover_out.strip()
+                and b"ad_screensaver" not in cover_out
+            ):
+                cover_supported = True
+    except OSError:
+        if cover_proc is not None and cover_proc.poll() is None:
+            cover_proc.kill()
+            cover_proc.wait()
+    receipt_suffix = "ok-cover" if cover_supported else "ok"
+    try:
+        Path(f"{receipt_prefix}.{receipt_suffix}").mkdir(mode=0o700)
     except OSError:
         source_proc.kill()
         source_proc.wait()
@@ -1617,10 +1647,8 @@ class LauncherLifecycleTests(unittest.TestCase):
 
         def drive(_):
             lock = self.root / "lock"
-            self.wait_until(lambda: self.lines("timer-started") and self.lines("cover-queries")
+            self.wait_until(lambda: self.lines("timer-started")
                             and (lock / "log-application-owned").exists())
-            self.wait_until(lambda: not (lock / "native-read-go").exists())
-            self.assertEqual(self.lines("cover-queries"), ["-s com.lab126.blanket load"])
             timer = self.lines("timer-started")[0]
             group = int((lock / "observer-owned").read_text().split(":")[2])
             self.assertEqual(self.process_identity(timer)["group"], group)
@@ -1633,6 +1661,7 @@ class LauncherLifecycleTests(unittest.TestCase):
             (self.root / "native-mode").write_text("Y8INV\n")
             (self.root / "timer-go").touch()
             self.ready()
+            self.assertEqual(self.lines("cover-queries"), ["-s com.lab126.blanket load"])
             self.assertEqual(self.state()["native_mode"], "Y8INV")
             self.app_action("quit")
 
@@ -1648,27 +1677,36 @@ class LauncherLifecycleTests(unittest.TestCase):
         self.assertEqual(len(self.captures()), 1)
         self.assertEqual(len(self.starts()), 1)
 
-    def test_unreaped_cover_reader_keeps_the_required_display_reader_out_of_its_slot(self):
-        source = self.launcher.read_text()
-        stop = "stop_native_read() {\n"
-        self.assertEqual(source.count(stop), 1)
-        # Simulate the existing helper exhausting its reap budget through the
-        # retry, then let the exit trap run the normal verified cleanup.
-        fixture = '''    if [ "$NATIVE_READ_SEQUENCE" -eq 1 ] && [ "${cover_reap_attempts:-0}" -lt 2 ]; then
-        cover_reap_attempts=$((${cover_reap_attempts:-0} + 1))
-        NATIVE_READ_REAPED=0
-        return 0
-    fi
-'''
-        self.launcher.write_text(source.replace(stop, stop + fixture, 1))
-        status, stdout, error = self.run_launcher()
-        self.assertEqual(status, 1, error)
-        self.assertIn("The startup sleep-cover reader did not retire", stdout + error)
-        self.assertEqual(self.lines("cover-queries"), ["-s com.lab126.blanket load"])
-        self.assertEqual(self.captures(), [])
-        self.assertEqual(self.trace(), [])
-        self.assertEqual(self.starts(), [])
-        self.assertFalse((self.root / "lock").exists())
+    def test_non_directory_cover_settle_receipt_cannot_start_the_app(self):
+        self.gate_startup_settle()
+        external = self.root / "foreign-cover-receipt"
+        external.mkdir()
+        for kind in ("regular", "symlink", "fifo"):
+            with self.subTest(kind=kind):
+                (self.root / "timer-started").unlink(missing_ok=True)
+                (self.root / "timer-go").unlink(missing_ok=True)
+
+                def drive(_):
+                    lock = self.root / "lock"
+                    self.wait_until(lambda: self.lines("timer-started") and (lock / "observer-owned").exists())
+                    generation, token, leader, _ = (lock / "observer-owned").read_text().strip().split(":")
+                    receipt = lock / f"observer-settled.{generation}.{token}.{leader}.ok-cover"
+                    if kind == "regular":
+                        receipt.write_text("forged\n")
+                    elif kind == "symlink":
+                        receipt.symlink_to(external)
+                    else:
+                        os.mkfifo(receipt, 0o600)
+                    (self.root / "timer-go").touch()
+
+                status, _, error = self.run_launcher(drive)
+                self.assertEqual(status, 1, error)
+                self.assertIn("subscription did not complete", error)
+                self.assertEqual(self.captures(), [])
+                self.assertEqual(self.trace(), [])
+                self.assertEqual(self.starts(), [])
+                self.assertTrue(external.is_dir())
+                self.assertFalse((self.root / "lock").exists())
 
     def test_settle_failure_precedes_native_sampling_and_display_takeover(self):
         self.env["TEST_STARTUP_SETTLE"] = "false"

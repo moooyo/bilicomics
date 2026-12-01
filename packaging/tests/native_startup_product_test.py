@@ -403,7 +403,10 @@ class Trial:
         require(absent(LOCK), "A preceding fixture launch did not release the lock")
         self.case.mkdir(mode=0o700)
         self.data.mkdir(mode=0o700)
-        self.dbus = MockDbusPowerServer(self.case / "system_bus_socket")
+        self.dbus = MockDbusPowerServer(
+            self.case / "system_bus_socket",
+            property_handler=self._handle_dbus_property,
+        )
         (self.data / "device-profile").write_text(self.profile + "\n", encoding="ascii")
         (self.data / "device-allowlist").write_text(f"{self.profile} {FIRMWARE}\n", encoding="ascii")
         inventory = self.case.parent / "inventory"
@@ -427,6 +430,42 @@ class Trial:
                 and self.master.group == self.master.session == self.master.pid,
                 "Not the direct detached launcher")
 
+    def _handle_dbus_property(self, service, member, peer_pid):
+        mapping = {
+            ("com.lab126.blanket", "getloadStr"): ("blanket", "screensaver"),
+            ("com.lab126.powerd", "getstateStr"): ("power", "active"),
+            ("com.lab126.winmgr", "getepdcModeStr"): ("mode", "Y8"),
+            ("com.lab126.winmgr", "getaccelerometerStr"): ("holding", "L"),
+        }
+        entry = mapping.get((service, member))
+        if entry is None:
+            return None
+        name, output = entry
+        me = process(peer_pid)
+        if me is None:
+            return None
+        row = {"name": name, "process": me.__dict__, "entered": clock(),
+               "pipes": list(descriptor_links(me).values())}
+        with (self.case / "getters").open("ab", buffering=0) as stream:
+            stream.write(json.dumps(row).encode() + b"\n")
+        first_power = self.case / "first-power"
+        if name == "power" and absent(first_power):
+            mark(first_power, json.dumps(row).encode())
+            # Wait for the test driver to release this gated query (or exit on cancellation/timeout).
+            deadline = clock() + 5.0
+            while clock() < deadline and not self.dbus._stop.is_set():
+                if (self.case / "release-getter").exists():
+                    break
+                if same_process(me) is None:
+                    return None
+                time.sleep(0.005)
+            if not (self.case / "release-getter").exists():
+                return None
+            if self.case.name.endswith("-dbus-error"):
+                return (2, None)
+            (self.case / "getter-returning").touch(exist_ok=False)
+        return (0, output)
+
     def getters(self):
         return [json.loads(line) for line in (self.case / "getters").read_bytes().splitlines()]
 
@@ -441,19 +480,19 @@ class Trial:
         until(lambda: self.child.poll() is not None or first_path.is_file(), 7, "first gated startup getter")
         require(first_path.is_file() and self.child.poll() is None, "Launcher did not reach its first display getter")
         first = json.loads(first_path.read_bytes())
-        self.getter = Process(**first["process"])
-        self.sampler = process(self.getter.parent)
-        self.leader = process(self.getter.group)
-        require(self.leader and self.sampler and self.getter.session == self.leader.session == self.leader.pid
+        self.sampler = Process(**first["process"])
+        self.getter = self.sampler
+        self.leader = process(self.sampler.parent)
+        require(self.leader and self.sampler and self.sampler.session == self.leader.session == self.leader.pid
                 and self.leader.group == self.leader.pid and self.sampler.parent == self.leader.pid
                 and self.sampler.group == self.sampler.session == self.leader.pid
-                and self.sampler.pid != self.leader.pid, "Getter and sampler do not descend from the private leader")
+                and self.sampler.pid != self.leader.pid, "Sampler does not descend from the private leader")
         self.owner = process(self.leader.parent)
         require(self.owner and self.owner.parent == self.master.pid
                 and (self.owner.group, self.owner.session) == (self.master.group, self.master.session)
                 and self.owner.session != self.leader.session
-                and self.master.birth <= self.owner.birth <= self.leader.birth <= self.sampler.birth <= self.getter.birth,
-                "Unexpected M/O/L/sampler/getter ancestry")
+                and self.master.birth <= self.owner.birth <= self.leader.birth <= self.sampler.birth,
+                "Unexpected M/O/L/sampler ancestry")
         executable = inode(self.binary)
         for member in (self.owner, self.leader, self.sampler):
             require(member.live and inode(member.root / "exe") == executable, "Not the full product executable")
@@ -490,19 +529,19 @@ class Trial:
             require({fd for fd, target in descriptor_links(member).items() if target in self.pipes} == expected,
                     "Owner or master holds an extra startup pipe end")
         self.tree = descendants(self.owner.pid, process_table())
-        chain = {self.leader.pid, self.sampler.pid, self.getter.pid}
+        chain = {self.leader.pid, self.sampler.pid}
         watchdogs = [p for p in self.tree.values() if p.live and p.pid not in chain and p.parent == self.leader.pid]
         require(chain <= self.tree.keys() and len(watchdogs) == 1, "No exact in-group watchdog during the gated read")
         watchdog = watchdogs[0]
         require(watchdog.group == watchdog.session == self.leader.pid
                 and self.leader.birth <= watchdog.birth <= self.sampler.birth
                 and inode(watchdog.root / "exe") == executable, "Unexpected watchdog birth or topology")
-        require(same_process(self.getter) is not None, "The gated getter changed birth before inspection")
+        require(same_process(self.sampler) is not None, "The gated sampler changed birth before inspection")
         for member in self.tree.values():
             if member.live:
                 require(not self.pipes.intersection(descriptor_links(member).values()),
                         "A native descendant inherited a control/result pipe inode")
-        require(not self.pipes.intersection(first["pipes"]), "First getter inherited a control/result pipe inode")
+        require(not self.pipes.intersection(first["pipes"]), "Sampler inherited a control/result pipe inode")
 
     def assert_retired(self, *, strict):
         def no_survivors():
@@ -524,10 +563,10 @@ class Trial:
         rows = self.getters()
         require([r["name"] for r in rows] == ["blanket", *expected_display],
                 "Wrong native getter sequence or reused read scope")
-        require(not any(self.pipes.intersection(r["pipes"]) for r in rows), "A getter retained a startup pipe inode")
+        require(not any(self.pipes.intersection(r["pipes"]) for r in rows), "A D-Bus query peer retained a startup pipe inode")
         display = [Process(**r["process"]) for r in rows[1:]]
-        require(all(g.parent == self.sampler.pid and g.session == g.group == self.leader.pid
-                    and self.sampler.birth <= g.birth for g in display), "A query escaped the witnessed sampler")
+        require(all(g.key == self.sampler.key and g.session == g.group == self.leader.pid
+                    for g in display), "A display query did not originate from the witnessed sampler")
         return display
 
     def park_master_across_success(self, grant_fd):
@@ -653,50 +692,40 @@ class Trial:
                 self.park_master_across_success(grant_fd)
                 until(lambda: clock() >= self.begin + 3.08, 3.2, "owner result to lose absolute freshness")
                 continue_if_live(self.master)
-            elif mode == "escaped-member":
-                outsider = Process(**json.loads((self.case / "escaped").read_bytes()))
-                require(outsider.parent == self.getter.pid and outsider.group == outsider.session == outsider.pid,
-                        "Missing a real descendant outside the original group")
+            elif mode == "dbus-error":
                 (self.case / "release-getter").touch(exist_ok=False)
             else:
                 require(mode == "getter-timeout", "Unknown refusal case")
-                with pin(self.getter) as fd:
-                    wait_for_exit(fd, self.begin + 2.65, "Getter survived its bounded read timeout")
-                    require(clock() >= self.begin + 1.8, "Getter refused before the timeout could matter")
+                with pin(self.sampler) as fd:
+                    wait_for_exit(fd, self.begin + 2.65, "Sampler survived its bounded read timeout")
+                    require(clock() >= self.begin + 1.8, "Sampler refused before the timeout could matter")
             code = self.child.wait(timeout=7)
             require(code == (143 if mode.startswith("term") else 1), "Refusal did not return the expected launcher status")
             self.assert_no_app()
             require("startup_sample_ready" not in self.trace_names()
                     and all(absent(LOCK / leaf) for leaf in ("native-epdc-mode", "native-portrait-orientation")),
                     "A refused or stale native terminal was accepted")
-            if mode in ("late-after-deadline", "escaped-member", "term-after-seal"):
+            if mode in ("late-after-deadline", "term-after-seal"):
                 require(self.audit.read_bytes() == b"VVFVVF", "Refusal did not first complete the real capture")
                 self.assert_read(PROFILES[self.profile][1])
             else:
                 require(absent(self.case / "getter-returning") and self.audit.read_bytes() == b"",
-                        "A cancelled or unauthorized getter advanced to framebuffer I/O")
+                        "A cancelled or unauthorized query advanced to framebuffer I/O")
                 self.assert_read(["power"])
-            if mode in ("owner-death", "same-bytes-grant", "late-after-deadline", "escaped-member"):
+            if mode in ("owner-death", "same-bytes-grant", "late-after-deadline"):
                 expected_inode = identity(os.fstat(replacement_fd)) if replacement_fd is not None else old_inode
                 require(inode(LOCK) == self.lock_identity and inode(GRANT) == expected_inode
                         and all(file_record(LOCK / leaf) == value for leaf, value in self.binding.items()),
                         "Unproven owner closure discarded the protected launch slot")
             else:
-                require(absent(LOCK), "Proven cancellation or timeout refusal did not release the lock")
+                require(absent(LOCK), "Proven cancellation, error, or timeout refusal did not release the lock")
             if mode != "owner-death":
                 require(os.pread(grant_fd, 512, 0) == b"", "Owner did not invalidate the exact grant inode")
             if mode == "owner-death":
                 require(os.pread(grant_fd, 512, 0) == original, "Hard-death slot no longer has its grant evidence")
             if replacement_fd is not None:
                 require(os.pread(replacement_fd, 512, 0) == original, "Owner modified the unowned replacement grant")
-            if mode == "escaped-member":
-                table = process_table()
-                require(not any(p.group == self.leader.pid for p in table.values())
-                        and (p := same_process(outsider)) and p.live and "native_read_cleanup_pending" in self.trace_names(),
-                        "An empty original group concealed a live adopted descendant")
-                send(p, signal.SIGTERM)
-            else:
-                self.assert_retired(strict=mode != "owner-death")
+            self.assert_retired(strict=mode != "owner-death")
         finally:
             if replacement_fd is not None:
                 os.close(replacement_fd)
@@ -799,7 +828,7 @@ def main():
         cases = [("scribe", "sleep"), ("pw6", "usb"), ("pw6", "late-before-deadline"),
                  ("scribe", "term"), ("pw6", "owner-death"), ("scribe", "same-bytes-grant"),
                  ("pw6", "getter-timeout"), ("scribe", "late-after-deadline"),
-                 ("pw6", "escaped-member"), ("pw6", "term-after-seal")]
+                 ("pw6", "dbus-error"), ("pw6", "term-after-seal")]
         for profile, mode in cases:
             trial = Trial(work / f"{profile}-{mode}", binary, profile)
             failed = True

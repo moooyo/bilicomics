@@ -136,17 +136,8 @@ mod system {
     use super::*;
     use crate::native_presentation::{NativeReadPermit, StartupReadPermit};
     use crate::platform::{DeviceControl, native::NativeControl, validate_native_launch_approval};
-    use std::{
-        io::{self, Read},
-        os::fd::AsRawFd,
-        path::{Path, PathBuf},
-        process::{Child, Command, ExitStatus, Stdio},
-        sync::mpsc::{self, Sender},
-        time::Instant,
-    };
-
-    const POLL_INTERVAL: Duration = Duration::from_millis(2);
-    const CONTEXT_INTERVAL: Duration = Duration::from_millis(100);
+    use crate::power_events::dbus_observer::DbusLipcClient;
+    use std::time::Instant;
 
     fn context_error(error: anyhow::Error) -> PlatformError {
         PlatformError::Operation(format!("Invalid native-read context: {error:#}"))
@@ -176,17 +167,22 @@ mod system {
         cutoff: Option<Instant>,
         recheck: impl Fn() -> anyhow::Result<()>,
     ) -> Result<String, PlatformError> {
-        let lipc = super::super::native::find_command("lipc-get-prop")
-            .ok_or(PlatformError::Unsupported("lipc"))?;
+        let deadline = effective_deadline(started, cutoff)?;
+        let dbus = DbusLipcClient::connect_with_recheck(deadline, || recheck())
+            .map_err(|error| PlatformError::Operation(format!("Connect native D-Bus LIPC client: {error:#}")))?;
         let mut source = NativeSource {
             profile,
             started,
             cutoff,
             recheck,
-            lipc,
-            commands: Commands::new()?,
+            dbus,
         };
         capture_with(profile, &mut source)
+    }
+
+    fn effective_deadline(started: Instant, cutoff: Option<Instant>) -> Result<Instant, PlatformError> {
+        let deadline = started.checked_add(CAPTURE_TIMEOUT).ok_or_else(timeout)?;
+        Ok(cutoff.map_or(deadline, |cutoff| deadline.min(cutoff)))
     }
 
     struct NativeSource<F> {
@@ -194,8 +190,7 @@ mod system {
         started: Instant,
         cutoff: Option<Instant>,
         recheck: F,
-        lipc: PathBuf,
-        commands: Commands,
+        dbus: DbusLipcClient,
     }
 
     impl<F: Fn() -> anyhow::Result<()>> CaptureSource for NativeSource<F> {
@@ -208,16 +203,15 @@ mod system {
         }
 
         fn query(&mut self, query: Query, _: Duration) -> Result<String, PlatformError> {
-            let arguments: &[&str] = match query {
-                Query::Power => &["-s", "com.lab126.powerd", "state"],
-                Query::Mode => &["-s", "com.lab126.winmgr", "epdcMode"],
-                Query::Holding => &["com.lab126.winmgr", "accelerometer"],
+            let (service, property) = match query {
+                Query::Power => ("com.lab126.powerd", "state"),
+                Query::Mode => ("com.lab126.winmgr", "epdcMode"),
+                Query::Holding => ("com.lab126.winmgr", "accelerometer"),
             };
-            let deadline = self.started.checked_add(CAPTURE_TIMEOUT).ok_or_else(timeout)?;
-            let deadline = self.cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
-            self.commands.run(&self.lipc, arguments, deadline, || {
-                (self.recheck)().map_err(context_error)
-            })
+            let deadline = effective_deadline(self.started, self.cutoff)?;
+            self.dbus
+                .get_string_property(service, property, deadline, || (self.recheck)())
+                .map_err(|error| PlatformError::Operation(format!("Native D-Bus LIPC query failed: {error:#}")))
         }
 
         fn metadata(&mut self, _: Duration) -> Result<PortraitMetadata, PlatformError> {
@@ -236,278 +230,77 @@ mod system {
         }
     }
 
-    /// There is only one foreground command. An error stops the transaction;
-    /// at most one killed, unreaped child can be handed to this owned worker.
-    struct Commands {
-        reaper: Sender<Child>,
-    }
-
-    impl Commands {
-        fn new() -> Result<Self, PlatformError> {
-            let (reaper, receiver) = mpsc::channel::<Child>();
-            std::thread::Builder::new()
-                .name("bilicomics-capture-reaper".into())
-                .spawn(move || {
-                    while let Ok(mut child) = receiver.recv() {
-                        loop {
-                            match child.wait() {
-                                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                                _ => break,
-                            }
-                        }
-                    }
-                })?;
-            Ok(Self { reaper })
-        }
-
-        fn run(
-            &self,
-            program: &Path,
-            arguments: &[&str],
-            deadline: Instant,
-            mut check_context: impl FnMut() -> Result<(), PlatformError>,
-        ) -> Result<String, PlatformError> {
-            ensure_deadline(deadline)?;
-            check_context()?;
-            ensure_deadline(deadline)?;
-            // Do not create a new group or session: the launcher's original
-            // two-second watchdog must also own every command descendant.
-            let child = Command::new(program)
-                .args(arguments)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()?;
-            let mut owned = OwnedChild {
-                child: Some(child),
-                reaper: &self.reaper,
-            };
-            let mut stdout = owned
-                .child
-                .as_mut()
-                .and_then(|child| child.stdout.take())
-                .ok_or_else(|| failure("Native command stdout is unavailable"))?;
-            let descriptor = stdout.as_raw_fd();
-            // SAFETY: this is the owned stdout pipe; fcntl only updates its flags.
-            let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
-            if flags == -1
-                || unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
-            {
-                return Err(io::Error::last_os_error().into());
-            }
-            let mut output = Vec::with_capacity(RECORD_LIMIT);
-            let mut buffer = [0; RECORD_LIMIT + 1];
-            let mut closed = false;
-            let mut exited = false;
-            let mut next_context_check = Instant::now() + CONTEXT_INTERVAL;
-            loop {
-                ensure_current(deadline, &mut next_context_check, &mut check_context)?;
-                while !closed {
-                    ensure_current(deadline, &mut next_context_check, &mut check_context)?;
-                    let allowance = RECORD_LIMIT - output.len();
-                    match stdout.read(&mut buffer[..allowance + 1]) {
-                        Ok(0) => closed = true,
-                        Ok(count) if count > allowance => {
-                            return Err(failure("Native command output exceeded 128 bytes"));
-                        }
-                        Ok(count) => output.extend_from_slice(&buffer[..count]),
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                if !exited {
-                    if let Some(status) = owned.try_wait()? {
-                        if !status.success() {
-                            return Err(failure("Native display getter was rejected"));
-                        }
-                        exited = true;
-                    }
-                }
-                if closed && exited {
-                    check_context()?;
-                    ensure_deadline(deadline)?;
-                    return String::from_utf8(output)
-                        .map_err(|_| failure("Native command output is not valid UTF-8"));
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(timeout());
-                }
-                let mut descriptor = libc::pollfd {
-                    fd: if closed { -1 } else { descriptor },
-                    events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-                    revents: 0,
-                };
-                // SAFETY: poll borrows this single initialized descriptor.
-                let result = unsafe {
-                    libc::poll(
-                        &mut descriptor,
-                        1,
-                        remaining.min(POLL_INTERVAL).as_millis().max(1) as libc::c_int,
-                    )
-                };
-                if result == -1 {
-                    let error = io::Error::last_os_error();
-                    if error.kind() != io::ErrorKind::Interrupted {
-                        return Err(error.into());
-                    }
-                } else if descriptor.revents & libc::POLLNVAL != 0 {
-                    return Err(failure("Native command stdout became invalid"));
-                }
-            }
-        }
-    }
-
-    fn ensure_deadline(deadline: Instant) -> Result<(), PlatformError> {
-        if Instant::now() >= deadline {
-            Err(timeout())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn ensure_current(
-        deadline: Instant,
-        next_check: &mut Instant,
-        check_context: &mut impl FnMut() -> Result<(), PlatformError>,
-    ) -> Result<(), PlatformError> {
-        ensure_deadline(deadline)?;
-        if Instant::now() >= *next_check {
-            check_context()?;
-            *next_check = Instant::now() + CONTEXT_INTERVAL;
-        }
-        ensure_deadline(deadline)
-    }
-
-    struct OwnedChild<'a> {
-        child: Option<Child>,
-        reaper: &'a Sender<Child>,
-    }
-
-    impl OwnedChild<'_> {
-        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-            let status = self.child.as_mut().expect("The native getter is still owned").try_wait()?;
-            if status.is_some() {
-                self.child.take();
-            }
-            Ok(status)
-        }
-    }
-
-    impl Drop for OwnedChild<'_> {
-        fn drop(&mut self) {
-            let Some(mut child) = self.child.take() else { return };
-            child.stdout.take();
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return,
-                _ => {}
-            }
-            // Only the unreaped Child is signalled here. The launcher retains
-            // the enclosing group's identity and cleans all its descendants.
-            let _ = child.kill();
-            match child.try_wait() {
-                Ok(Some(_)) => {}
-                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {}
-                _ => {
-                    let _ = self.reaper.send(child);
-                }
-            }
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::{cell::Cell, fs};
+        use std::{
+            cell::Cell,
+            io::Read,
+            os::unix::net::UnixListener,
+            thread,
+        };
 
-        fn run(script: &str) -> Result<String, PlatformError> {
-            Commands::new()?.run(
-                Path::new("/bin/sh"),
-                &["-c", script],
+        #[test]
+        fn dbus_lipc_connect_and_query_enforce_context_and_deadline_cancellation() {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("stall_bus");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            // Context failure precedes socket connect
+            let err = DbusLipcClient::connect_path_with_recheck(
+                &dir.path().join("nonexistent"),
                 Instant::now() + Duration::from_secs(1),
-                || Ok(()),
+                &mut || anyhow::bail!("Injected context failure before connect"),
             )
-        }
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("context failure before connect"));
 
-        fn wait_for_reaping(pid: u32) {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Path::new(&format!("/proc/{pid}/stat")).exists() {
-                assert!(Instant::now() < deadline, "The owned getter was not reaped");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-
-        #[test]
-        fn capture_commands_keep_the_watchdog_group_and_require_successful_exit() {
-            let group = run(
-                "IFS= read -r record </proc/$$/stat; tail=${record##*) }; set -- $tail; printf '%s' \"$3\"",
-            ).unwrap();
-            // SAFETY: getpgrp reads this process's existing group identity.
-            assert_eq!(group, unsafe { libc::getpgrp() }.to_string());
-            assert_eq!(run("printf 'Y8\\n'").unwrap(), "Y8\n");
-            assert!(run("printf 'Y8\\n'; exit 7").unwrap_err().to_string().contains("rejected"));
-        }
-
-        #[test]
-        fn capture_commands_reject_overflow_and_invalid_utf8() {
-            assert_eq!(run("printf '%128s' ''").unwrap().len(), RECORD_LIMIT);
-            assert!(run("printf '%129s' ''").unwrap_err().to_string().contains("128 bytes"));
-            assert!(run(r"printf '\377'").unwrap_err().to_string().contains("UTF-8"));
-        }
-
-        #[test]
-        fn context_and_deadline_failures_precede_command_creation() {
-            let commands = Commands::new().unwrap();
-            let error = commands.run(
-                Path::new("/nonexistent-capture-before-context-fixture"),
-                &[],
-                Instant::now() + Duration::from_secs(1),
-                || Err(failure("Injected context failure before spawn")),
-            ).unwrap_err();
-            assert!(error.to_string().contains("context failure before spawn"));
-            let error = commands.run(
-                Path::new("/nonexistent-capture-before-deadline-fixture"),
-                &[],
+            // Expired deadline fails immediately
+            let err = DbusLipcClient::connect_path_with_recheck(
+                &sock,
                 Instant::now(),
-                || panic!("An expired command must not enter the context callback"),
-            ).unwrap_err();
-            assert!(error.to_string().contains("timed out"));
-        }
+                &mut || Ok(()),
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("deadline"));
 
-        #[test]
-        fn cancellation_and_timeout_kill_and_reap_only_the_owned_getter() {
-            for cancelled in [false, true] {
-                let temporary = tempfile::tempdir().unwrap();
-                let pid_path = temporary.path().join("getter-pid");
-                let checks = Cell::new(0);
-                let commands = Commands::new().unwrap();
-                let mut sentinel = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-                let started = Instant::now();
-                let result = commands.run(
-                    Path::new("/bin/sh"),
-                    &["-c", "printf '%s' \"$$\" >\"$1\"; exec sleep 60", "sh", pid_path.to_str().unwrap()],
-                    started + if cancelled { Duration::from_secs(1) } else { Duration::from_millis(150) },
-                    || {
-                        checks.set(checks.get() + 1);
-                        if cancelled && checks.get() > 1 {
-                            Err(failure("Injected active-command cancellation"))
-                        } else {
-                            Ok(())
-                        }
-                    },
-                );
-                let sentinel_live = sentinel.try_wait().unwrap().is_none();
-                let _ = sentinel.kill();
-                let _ = sentinel.wait();
-                let error = result.unwrap_err();
-                assert!(error.to_string().contains(if cancelled { "cancellation" } else { "timed out" }));
-                assert!(started.elapsed() < Duration::from_secs(2));
-                assert!(sentinel_live);
-                let pid = fs::read_to_string(pid_path).unwrap().parse().unwrap();
-                wait_for_reaping(pid);
-            }
+            // Active cancellation & timeout during stalled D-Bus reply
+            let server = thread::spawn(move || {
+                for _ in 0..2 {
+                    let (mut conn, _) = listener.accept().unwrap();
+                    let mut buf = [0u8; 256];
+                    let _ = conn.read(&mut buf);
+                    thread::sleep(Duration::from_millis(250));
+                }
+            });
+
+            let checks = Cell::new(0);
+            let started = Instant::now();
+            let err = DbusLipcClient::connect_path_with_recheck(
+                &sock,
+                started + Duration::from_secs(1),
+                &mut || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() > 2 {
+                        anyhow::bail!("Injected active-query cancellation");
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("cancellation"));
+            assert!(started.elapsed() < Duration::from_millis(200));
+
+            let started = Instant::now();
+            let err = DbusLipcClient::connect_path_with_recheck(
+                &sock,
+                started + Duration::from_millis(90),
+                &mut || Ok(()),
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("timed out") || format!("{err:#}").contains("expired"));
+            assert!(started.elapsed() < Duration::from_millis(250));
+            server.join().unwrap();
         }
     }
 }
