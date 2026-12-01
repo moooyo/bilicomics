@@ -41,6 +41,7 @@ case "$BILICOMICS_HOME" in
 esac
 
 [ -x "$APP_DIR/bilicomics" ] || fail 'The application executable is missing.'
+[ -x "$APP_DIR/kindle-launcher-helper" ] || fail 'The launcher helper executable is missing.'
 [ -r "$PROFILE_FILE" ] || fail 'Configure data/device-profile before launching.'
 [ -r "$ALLOWLIST_FILE" ] || fail 'Configure data/device-allowlist before launching.'
 
@@ -674,7 +675,7 @@ startup_snapshot_receive() {
         BILICOMICS_LIFECYCLE_DIR=$LOCK_DIR \
         BILICOMICS_LAUNCH_GENERATION=$APP_GENERATION \
         BILICOMICS_LAUNCH_TOKEN=$LAUNCH_TOKEN \
-        exec "$APP_DIR/bilicomics" --native-startup-snapshot receive "$PROFILE" "$$" \
+        exec "$APP_DIR/kindle-launcher-helper" --native-startup-snapshot receive "$PROFILE" "$$" \
             "$startup_master_birth" "$NATIVE_READ_SEQUENCE" "$startup_begin_cs" \
             "$startup_owner_pid" "$startup_owner_birth" 0<&8 2>/dev/null 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-
     ) || return 1
@@ -743,7 +744,7 @@ native_startup_snapshot() {
     BILICOMICS_LIFECYCLE_DIR=$LOCK_DIR \
     BILICOMICS_LAUNCH_GENERATION=$APP_GENERATION \
     BILICOMICS_LAUNCH_TOKEN=$LAUNCH_TOKEN \
-        "$APP_DIR/bilicomics" --native-startup-snapshot owner "$PROFILE" "$$" \
+        "$APP_DIR/kindle-launcher-helper" --native-startup-snapshot owner "$PROFILE" "$$" \
         "$startup_master_birth" "$NATIVE_READ_SEQUENCE" "$startup_begin_cs" \
         </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
     startup_owner_pid=$!
@@ -925,7 +926,7 @@ capture_native_epdc_mode() {
             if ! BILICOMICS_LIFECYCLE_DIR="$LOCK_DIR" \
                 BILICOMICS_LAUNCH_GENERATION="$APP_GENERATION" \
                 BILICOMICS_LAUNCH_TOKEN="$LAUNCH_TOKEN" \
-                native_read_command "$APP_DIR/bilicomics" --capture-native-display --kindle --device "$PROFILE"; then
+                native_read_command "$APP_DIR/kindle-launcher-helper" --capture-native-display --kindle --device "$PROFILE"; then
                 return 1
             fi
             native_capture_hex=$(native_read_hex) || return 1
@@ -977,7 +978,7 @@ publish_native_portrait_orientation() {
         BILICOMICS_LAUNCH_TOKEN=$3
         export BILICOMICS_LIFECYCLE_DIR BILICOMICS_LAUNCH_GENERATION BILICOMICS_LAUNCH_TOKEN
         exec "$4" --publish-native-portrait-orientation "$5" --kindle --device "$6"
-    ' sh "$LOCK_DIR" "$APP_GENERATION" "$LAUNCH_TOKEN" "$APP_DIR/bilicomics" "$native_portrait_payload" "$PROFILE"; then
+    ' sh "$LOCK_DIR" "$APP_GENERATION" "$LAUNCH_TOKEN" "$APP_DIR/kindle-launcher-helper" "$native_portrait_payload" "$PROFILE"; then
         return 1
     fi
     [ "$(native_read_hex)" = 5055424c49534845440a ]
@@ -1253,11 +1254,11 @@ observe_power() {
         application=$4
         wrapper_pid=$$
         trap - 0 HUP INT TERM
-        gate_checks=200
+        gate_checks=1000
         while [ "$(cat "$directory/observer-go" 2>/dev/null || :)" != "$generation:$token:$wrapper_pid" ]; do
             [ "$gate_checks" -gt 0 ] || exit 97
             gate_checks=$((gate_checks - 1))
-            usleep 10000
+            usleep 2000
         done
         # Retain no FIFO read end after ownership has been proved.
         exec 3>"$directory/power-events"
@@ -1271,7 +1272,7 @@ observe_power() {
         if wait "$relay_pid"; then observer_status=0; else observer_status=$?; fi
         printf "_bilicomics_observer_exit %s\n" "$observer_status" >&3
         while :; do sleep 1; done
-    ' sh "$LOCK_DIR" "$APP_GENERATION" "$LAUNCH_TOKEN" "$APP_DIR/bilicomics" </dev/null >/dev/null 2>&1 4>&- 5>&- 6>&-
+    ' sh "$LOCK_DIR" "$APP_GENERATION" "$LAUNCH_TOKEN" "$APP_DIR/kindle-launcher-helper" </dev/null >/dev/null 2>&1 4>&- 5>&- 6>&-
 }
 
 observer_is_owned() {

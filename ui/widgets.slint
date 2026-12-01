@@ -535,18 +535,19 @@ export component BookCover inherits Rectangle {
     in property <bool> badge-right: true;
     in property <string> secondary-badge;
     in property <float> progress: 0;
-    background: Theme.fill;
+    property <bool> has-cover: root.cover.width > 0 && root.cover.height > 0;
+    background: root.has-cover ? transparent : Theme.fill;
     border-width: 1px;
     border-color: Theme.ink;
     clip: true;
-    Text {
+    if !root.has-cover && root.title != "": Text {
         x: 10px; y: 12px; width: parent.width - 20px; height: parent.height - 24px;
         text: root.title; font-family: Theme.serif-font;
         font-size: Theme.scribe ? 20px : 17px; font-weight: 700;
         color: Theme.ink; wrap: word-wrap;
         horizontal-alignment: center; vertical-alignment: center;
     }
-    if root.cover.width > 0 && root.cover.height > 0: Image {
+    if root.has-cover: Image {
         x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
         source: root.cover; image-fit: ImageFit.cover;
     }
@@ -593,7 +594,6 @@ export component StatusBar inherits Rectangle {
     in property <bool> online: false;
     in property <length> edge: Theme.scribe ? Theme.margin : 16px;
     height: Theme.status-height;
-    background: Theme.paper;
     HorizontalLayout {
         x: 0px; y: 0px; width: root.width; height: root.height;
         padding-left: root.edge;

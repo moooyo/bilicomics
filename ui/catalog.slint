@@ -274,7 +274,6 @@ component ComicGrid inherits Flickable {
         }
         Rectangle {
             x: 0px; y: root.cover-height; width: parent.width; height: root.caption-height;
-            background: Theme.paper;
             CatalogText {
                 x: 0px; y: Theme.scribe ? 7px : 6px; width: parent.width; height: Theme.scribe ? 25px : 23px;
                 text: comic.title; font-size: Theme.scribe ? 18px : 16px; font-weight: 700;
@@ -600,7 +599,6 @@ component CatalogNotice inherits Rectangle {
 }
 
 export component ShelfScreen inherits Rectangle {
-    background: Theme.paper;
     clip: true;
     property <length> edge: Theme.scribe ? Theme.margin : 16px;
     property <bool> show-resume: CatalogModel.has-resume && (Theme.scribe || CatalogModel.shelf-filter == "all");

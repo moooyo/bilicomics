@@ -1,16 +1,49 @@
 //! Complete scene rendering for explicit framebuffer replacements.
 
-use slint::Rgb8Pixel;
 use slint::platform::software_renderer::{
-    PhysicalRegion, RepaintBufferType, SoftwareRenderer,
+    PhysicalRegion, PremultipliedRgbaColor, RepaintBufferType, SoftwareRenderer, TargetPixel,
 };
+
+/// 8-bit grayscale target pixel matching Kindle's 8bpp framebuffer luma weights.
+/// Rendering directly into 1-byte pixels avoids a 3x larger RGB8 buffer, lets
+/// opaque fills lower to memset, blends anti-aliased glyphs in one channel, and
+/// streams scanlines straight into the framebuffer without a second pass.
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Gray8Pixel(pub(crate) u8);
+
+impl Gray8Pixel {
+    pub(crate) fn as_bytes(slice: &[Self]) -> &[u8] {
+        // SAFETY: Gray8Pixel is #[repr(transparent)] over u8.
+        unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), slice.len()) }
+    }
+}
+
+impl TargetPixel for Gray8Pixel {
+    #[inline(always)]
+    fn blend(&mut self, color: PremultipliedRgbaColor) {
+        let a = (u8::MAX - color.alpha) as u32;
+        let luma = ((77 * color.red as u32 + 150 * color.green as u32 + 29 * color.blue as u32) >> 8) as u8;
+        self.0 = (((self.0 as u32 * a) / 255) as u8).saturating_add(luma);
+    }
+
+    #[inline(always)]
+    fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+        Self(((77 * r as u32 + 150 * g as u32 + 29 * b as u32) >> 8) as u8)
+    }
+
+    #[inline(always)]
+    fn background() -> Self {
+        Self(0)
+    }
+}
 
 /// A replacement keeps `NewBuffer` active through the actual render, so a
 /// cached scene or an unchanged property tree still rebuilds every scene pixel.
 /// Ordinary frames retain the renderer's existing dirty-region behavior.
-pub(crate) fn render_scene(
+pub(crate) fn render_scene<P: TargetPixel>(
     renderer: &SoftwareRenderer,
-    buffer: &mut [Rgb8Pixel],
+    buffer: &mut [P],
     pixel_stride: usize,
     full_repaint: bool,
 ) -> PhysicalRegion {
@@ -27,6 +60,7 @@ pub(crate) fn render_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slint::Rgb8Pixel;
     use slint::platform::software_renderer::MinimalSoftwareWindow;
     use slint::{Color, ComponentHandle, PhysicalPosition, PhysicalSize};
     use std::rc::Rc;
@@ -170,5 +204,21 @@ mod tests {
         let patch = pixels[5 * STRIDE + 4];
         assert_eq!((patch.r, patch.g, patch.b), (0x77, 0x77, 0x77));
         component.hide().unwrap();
+    }
+
+    #[test]
+    fn gray8_target_pixel_matches_luma_formula_for_opaque_and_blended_pixels() {
+        let white = Gray8Pixel::from_rgb(255, 255, 255);
+        assert_eq!(white, Gray8Pixel(255));
+        let red = Gray8Pixel::from_rgb(255, 0, 0);
+        assert_eq!(red, Gray8Pixel(((77 * 255) >> 8) as u8));
+        let mut blended = white;
+        blended.blend(PremultipliedRgbaColor { red: 0, green: 0, blue: 0, alpha: 128 });
+        assert_eq!(blended, Gray8Pixel(127));
+        let mut solid = Gray8Pixel(12);
+        solid.blend(PremultipliedRgbaColor { red: 0x80, green: 0x80, blue: 0x80, alpha: 255 });
+        assert_eq!(solid, Gray8Pixel(0x80));
+        let row = [Gray8Pixel(10), Gray8Pixel(200), Gray8Pixel(255)];
+        assert_eq!(Gray8Pixel::as_bytes(&row), &[10, 200, 255]);
     }
 }

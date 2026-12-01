@@ -39,6 +39,7 @@ from verify_package import (ALLOWED_FILES, EXECUTABLE_FILES, FIXED_TIMESTAMP,
 
 APPLICATION = "bilicomics/app/bilicomics"
 JPEG_WORKER = "bilicomics/app/kindle-jpeg-worker"
+LAUNCHER_HELPER = "bilicomics/app/kindle-launcher-helper"
 LAUNCHER = "bilicomics/launch.sh"
 LIBRARY_COMMAND = b"exec sh /mnt/us/bilicomics/launch.sh --library"
 LIBRARY_ICON = b"# Icon: /mnt/us/bilicomics/assets/bilicomics-library-cover.png"
@@ -108,6 +109,7 @@ class LibraryPackageFixture(unittest.TestCase):
                         for name in LIBRARY_ENTRY_NOTICES}
         self.application_bytes = arm_header_fixture(b"Selected application fixture.\n")
         self.worker_bytes = arm_header_fixture(b"Selected JPEG worker fixture.\n")
+        self.helper_bytes = arm_header_fixture(b"Selected launcher helper fixture.\n")
 
     def write_source(self, relative, content):
         path = self.source / relative
@@ -345,19 +347,24 @@ class LibraryFullPackageGuardTests(LibraryPackageFixture):
             members.update({prefix + name: (self.source / reference / name).read_bytes() for name in notices})
         members[APPLICATION] = self.application_bytes
         members[JPEG_WORKER] = self.worker_bytes
+        members[LAUNCHER_HELPER] = self.helper_bytes
         members["bilicomics/data/device-allowlist"] = b"# No approved runtime pair.\n"
         return members
 
     def assert_full_checker_rejects(self, members, reason):
         application = self.root / "selected-application"
         worker = self.root / "selected-worker"
+        helper = self.root / "selected-helper"
         application.write_bytes(self.application_bytes)
         worker.write_bytes(self.worker_bytes)
+        helper.write_bytes(self.helper_bytes)
         self.write_archive(members, with_manifest=True)
-        arguments = SimpleNamespace(archive=self.archive, binary=application, worker=worker,
+        arguments = SimpleNamespace(archive=self.archive, binary=application, worker=worker, helper=helper,
                                     app_root=self.source, output=self.root / "verification.json",
                                     expected_binary_sha256=digest(self.application_bytes),
-                                    expected_worker_sha256=digest(self.worker_bytes), expected_archive_sha256=None)
+                                    expected_worker_sha256=digest(self.worker_bytes),
+                                    expected_helper_sha256=digest(self.helper_bytes),
+                                    expected_archive_sha256=None)
         with patch("verify_package.subprocess.run", side_effect=AssertionError("Unexpected ELF-tool invocation")):
             with self.assertRaisesRegex(ValueError, reason):
                 check_package(arguments, {"checks": []})
@@ -392,14 +399,14 @@ class LibraryBytePackageLauncherTests(LibraryPackageFixture):
     startup_helpers = rb'''    BILICOMICS_LIFECYCLE_DIR=$LOCK_DIR \
     BILICOMICS_LAUNCH_GENERATION=$APP_GENERATION \
     BILICOMICS_LAUNCH_TOKEN=$LAUNCH_TOKEN \
-        "$APP_DIR/bilicomics" --native-startup-snapshot owner "$PROFILE" "$$" \
+        "$APP_DIR/kindle-launcher-helper" --native-startup-snapshot owner "$PROFILE" "$$" \
         "$startup_master_birth" "$NATIVE_READ_SEQUENCE" "$startup_begin_cs" \
         </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
     startup_terminal=$(
         BILICOMICS_LIFECYCLE_DIR=$LOCK_DIR \
         BILICOMICS_LAUNCH_GENERATION=$APP_GENERATION \
         BILICOMICS_LAUNCH_TOKEN=$LAUNCH_TOKEN \
-        exec "$APP_DIR/bilicomics" --native-startup-snapshot receive "$PROFILE" "$$" \
+        exec "$APP_DIR/kindle-launcher-helper" --native-startup-snapshot receive "$PROFILE" "$$" \
             "$startup_master_birth" "$NATIVE_READ_SEQUENCE" "$startup_begin_cs" \
             "$startup_owner_pid" "$startup_owner_birth" 0<&8 2>/dev/null 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-
     ) || return 1
@@ -455,6 +462,7 @@ class LibraryEntryRebundleTests(LibraryPackageFixture):
         members = {name: ("Retained fixture: " + name + "\n").encode("utf-8") for name in names}
         members[APPLICATION] = self.application_bytes
         members[JPEG_WORKER] = self.worker_bytes
+        members[LAUNCHER_HELPER] = self.helper_bytes
         members["bilicomics/data/device-profile"] = b"scribe\n"
         members["bilicomics/data/device-allowlist"] = b"# No accepted firmware in a development bundle.\n"
         return members

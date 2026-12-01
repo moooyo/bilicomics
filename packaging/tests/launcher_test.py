@@ -691,6 +691,9 @@ class LauncherLifecycleTests(unittest.TestCase):
         application = self.home / "app" / "bilicomics"
         application.write_text(APPLICATION)
         application.chmod(0o755)
+        helper = self.home / "app" / "kindle-launcher-helper"
+        helper.write_text(APPLICATION)
+        helper.chmod(0o755)
         self.script(
             self.bin / "setsid",
             self.entry_worker_recorder() +

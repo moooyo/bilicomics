@@ -90,8 +90,13 @@ fn regular_metadata(metadata: &Metadata) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn read_cover(data_dir: &Path, name: &str) -> Result<Option<(Vec<u8>, u32, u32)>> {
     read_cover_bytes(data_dir, name)?.map(super::super::startup::decode_cover_bytes).transpose()
+}
+
+pub(super) fn read_cover_rgb(data_dir: &Path, name: &str) -> Result<Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>>> {
+    read_cover_bytes(data_dir, name)?.map(super::super::startup::decode_cover_bytes_rgb).transpose()
 }
 
 /// Read a managed object without imposing the thumbnail decoder's geometry.

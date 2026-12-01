@@ -1231,8 +1231,8 @@ fn run(arguments: Arguments) -> Result<()> {
     if !arguments.kindle {
         ui.window()
             .set_size(slint::LogicalSize::new(width as f32, height as f32));
+        let _ = platform.request_refresh(RefreshReason::EnterScreen);
     }
-    let _ = platform.request_refresh(RefreshReason::EnterScreen);
     let shown = trace_moment();
     startup_profile::mark_at("window_shown", shown.monotonic_ns);
     record_startup_stage(arguments.lifecycle_trace.as_deref(), "window_shown", shown, None);

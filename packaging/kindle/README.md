@@ -11,6 +11,7 @@ documents/bilicomics.sh
 bilicomics/launch.sh
 bilicomics/app/bilicomics
 bilicomics/app/kindle-jpeg-worker
+bilicomics/app/kindle-launcher-helper
 bilicomics/assets/bilicomics-library-cover.png
 bilicomics/data/device-profile
 bilicomics/data/device-allowlist

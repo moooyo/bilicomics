@@ -99,6 +99,7 @@ struct State {
 #[derive(Default)]
 struct Inner {
     enabled: AtomicBool,
+    rgb_fingerprints: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -115,6 +116,7 @@ impl PerformanceTraceHandle {
             let mut state = self.inner.state.lock().unwrap_or_else(|error| error.into_inner());
             state.callback_generation = state.callback_generation.wrapping_add(1);
             state.rgb_fingerprints_enabled = false;
+            self.inner.rgb_fingerprints.store(false, Ordering::Release);
             let previous = state.callback.replace(callback);
             self.inner.enabled.store(true, Ordering::Release);
             previous
@@ -128,6 +130,7 @@ impl PerformanceTraceHandle {
         let previous = {
             let mut state = self.inner.state.lock().unwrap_or_else(|error| error.into_inner());
             self.inner.enabled.store(false, Ordering::Release);
+            self.inner.rgb_fingerprints.store(false, Ordering::Release);
             state.callback_generation = state.callback_generation.wrapping_add(1);
             state.reader_operation_id = None;
             state.rgb_fingerprints_enabled = false;
@@ -152,7 +155,13 @@ impl PerformanceTraceHandle {
     /// Replacing or clearing the callback revokes this separate authorization.
     pub fn set_rgb_fingerprints_enabled(&self, enabled: bool) {
         let mut state = self.inner.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.rgb_fingerprints_enabled = enabled && state.callback.is_some();
+        let active = enabled && state.callback.is_some();
+        state.rgb_fingerprints_enabled = active;
+        self.inner.rgb_fingerprints.store(active, Ordering::Release);
+    }
+
+    pub(crate) fn rgb_fingerprints_enabled(&self) -> bool {
+        self.inner.rgb_fingerprints.load(Ordering::Acquire)
     }
 
     pub(crate) fn begin(&self, kind: PerformanceSampleKind) -> Option<Recording> {

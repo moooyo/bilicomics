@@ -24,7 +24,7 @@ from verify_package import (
 LAUNCHER = "bilicomics/launch.sh"
 ALLOWLIST = "bilicomics/data/device-allowlist"
 PROFILE = "bilicomics/data/device-profile"
-BINARIES = {"bilicomics/app/bilicomics", "bilicomics/app/kindle-jpeg-worker"}
+BINARIES = {"bilicomics/app/bilicomics", "bilicomics/app/kindle-jpeg-worker", "bilicomics/app/kindle-launcher-helper"}
 SCRIPTS = {LAUNCHER, LIBRARY_DOCUMENT}
 TEMPLATES = SCRIPTS | {ALLOWLIST, PROFILE, LIBRARY_COVER}
 CHUNK_SIZE = 1024 * 1024
@@ -38,10 +38,10 @@ ORDINARY_INVOCATION = (
     b'>&6 2>&1 3>&- 4>&- 5>&- 6>&- &'
 )
 STARTUP_SNAPSHOT_INVOCATIONS = {
-    LIFECYCLE_ENV + b'"$APP_DIR/bilicomics" --native-startup-snapshot owner "$PROFILE" "$$" '
+    LIFECYCLE_ENV + b'"$APP_DIR/kindle-launcher-helper" --native-startup-snapshot owner "$PROFILE" "$$" '
     b'"$startup_master_birth" "$NATIVE_READ_SEQUENCE" "$startup_begin_cs" '
     b'</dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &',
-    LIFECYCLE_ENV + b'exec "$APP_DIR/bilicomics" --native-startup-snapshot receive "$PROFILE" "$$" '
+    LIFECYCLE_ENV + b'exec "$APP_DIR/kindle-launcher-helper" --native-startup-snapshot receive "$PROFILE" "$$" '
     b'"$startup_master_birth" "$NATIVE_READ_SEQUENCE" "$startup_begin_cs" '
     b'"$startup_owner_pid" "$startup_owner_birth" 0<&8 2>/dev/null 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-',
 }

@@ -71,7 +71,6 @@ export component AppWindow inherits Window {
         y: root.top-inset;
         width: root.width;
         height: root.height - root.top-inset - root.bottom-inset;
-        background: Theme.paper;
         clip: true;
         if ShellModel.route == "shelf": ShelfScreen { width: parent.width; height: parent.height; }
         if ShellModel.route == "store": StoreScreen { width: parent.width; height: parent.height; }

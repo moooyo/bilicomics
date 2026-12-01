@@ -251,8 +251,10 @@ impl Platform for KindlePlatform {
         // Opening native devices is deferred. An initially sleeping process
         // must not grab touch, fill the framebuffer, or flash the system UI.
         let mut geometry = None;
-        let mut rgb_buffer = Vec::new();
+        let mut gray_frame_buffer: Vec<crate::frame_render::Gray8Pixel> = Vec::new();
+        let mut rgb_buffer: Vec<Rgb8Pixel> = Vec::new();
         let mut gray_buffer = Vec::new();
+        let mut last_render_was_rgb = false;
         let mut render_offset = 0;
         let mut initial_fill = true;
         let mut applied_rotation = self.rotation.load(Ordering::Relaxed);
@@ -277,7 +279,10 @@ impl Platform for KindlePlatform {
                 if geometry.is_none() {
                     geometry = Some(size);
                     let buffers_started = setup_trace.as_ref().map(|_| ClockSample::now());
-                    rgb_buffer = vec![Rgb8Pixel::default(); size.0 as usize * size.1 as usize];
+                    gray_frame_buffer = vec![
+                        crate::frame_render::Gray8Pixel::default();
+                        size.0 as usize * size.1 as usize
+                    ];
                     gray_buffer = vec![0u8; size.0 as usize];
                     if let Some(trace) = setup_trace.as_mut() {
                         trace.sample.framebuffer_size = Some(size);
@@ -521,9 +526,17 @@ impl Platform for KindlePlatform {
                 .expect("refresh queue poisoned")
                 .take();
             let complete_frame_replacement = pending.requires_complete_frame();
-            let full_repaint = rotation_changed || force_full || dithering_changed || complete_frame_replacement;
-            if !pending.is_empty() || force_full || dithering_changed {
+            let use_rgb = self.performance_trace.rgb_fingerprints_enabled()
+                || pending.is_nonflashing_du_repaint();
+            let buffer_kind_changed = !initial_fill && use_rgb != last_render_was_rgb;
+            let full_repaint = rotation_changed || force_full || dithering_changed
+                || complete_frame_replacement || buffer_kind_changed;
+            if !pending.is_empty() || force_full || dithering_changed || buffer_kind_changed {
                 self.window.request_redraw();
+            }
+            let pixel_count = panel_width as usize * panel_height as usize;
+            if use_rgb && rgb_buffer.len() != pixel_count {
+                rgb_buffer.resize(pixel_count, Rgb8Pixel::default());
             }
             let mut dirty_region = None;
             let mut did_draw = false;
@@ -556,73 +569,137 @@ impl Platform for KindlePlatform {
                     initial_draw = initial_fill;
                     let width = panel_width as usize;
                     let order = startup_draw.order(&pending, frame_buffer);
-                    draw_error = render_with_settled_mapping(order, frame_buffer, &mut rgb_buffer, &mut frame_trace, |pixels, frame_trace| {
-                        renderer.set_rendering_rotation(
-                            match (applied_rotation + render_offset) % 360 {
-                                90 => RenderingRotation::Rotate90,
-                                180 => RenderingRotation::Rotate180,
-                                270 => RenderingRotation::Rotate270,
-                                _ => RenderingRotation::NoRotation,
-                            },
-                        );
-                        let render_started = frame_trace.as_ref().map(|_| ClockSample::now());
-                        let dirty = crate::frame_render::render_scene(renderer, pixels, width, full_repaint);
-                        if let Some(candidate) = shelf_candidate {
-                            let rendered_ns = monotonic_ns();
+                    let rotation = match (applied_rotation + render_offset) % 360 {
+                        90 => RenderingRotation::Rotate90,
+                        180 => RenderingRotation::Rotate180,
+                        270 => RenderingRotation::Rotate270,
+                        _ => RenderingRotation::NoRotation,
+                    };
+                    if use_rgb {
+                        draw_error = render_with_settled_mapping(order, frame_buffer, &mut rgb_buffer, &mut frame_trace, |pixels, frame_trace| {
+                            renderer.set_rendering_rotation(rotation);
+                            let render_started = frame_trace.as_ref().map(|_| ClockSample::now());
+                            let dirty = crate::frame_render::render_scene(renderer, pixels, width, full_repaint);
+                            if let Some(candidate) = shelf_candidate {
+                                let rendered_ns = monotonic_ns();
+                                let origin = dirty.bounding_box_origin();
+                                let size = dirty.bounding_box_size();
+                                let rendered = PhysicalRect { x: origin.x, y: origin.y, width: size.width, height: size.height };
+                                if covers_window(Some(rendered), panel_width, panel_height) {
+                                    shelf_sample = Some(candidate.rendered(rendered_ns, order));
+                                } else {
+                                    self.lifecycle.retire_shelf_render_trace();
+                                }
+                            }
+                            if let Some(trace) = frame_trace.as_mut() {
+                                trace.sample.rendered = true;
+                                trace.sample.initial_frame = initial_draw;
+                                trace.sample.stages.slint_render = render_started.map(ClockSample::finish);
+                            }
+                            observe_rgb_frame(frame_trace.as_mut(), pixels);
+                            dirty
+                        }, |frame_buffer, pixels, dirty, frame_trace| {
                             let origin = dirty.bounding_box_origin();
                             let size = dirty.bounding_box_size();
-                            let rendered = PhysicalRect { x: origin.x, y: origin.y, width: size.width, height: size.height };
-                            if covers_window(Some(rendered), panel_width, panel_height) {
-                                shelf_sample = Some(candidate.rendered(rendered_ns, order));
-                            } else {
-                                self.lifecycle.retire_shelf_render_trace();
-                            }
-                        }
-                        if let Some(trace) = frame_trace.as_mut() {
-                            trace.sample.rendered = true;
-                            trace.sample.initial_frame = initial_draw;
-                            trace.sample.stages.slint_render = render_started.map(ClockSample::finish);
-                        }
-                        observe_rgb_frame(frame_trace.as_mut(), pixels);
-                        dirty
-                    }, |frame_buffer, pixels, dirty, frame_trace| {
-                        let origin = dirty.bounding_box_origin();
-                        let size = dirty.bounding_box_size();
-                        let (x0, y0) = (origin.x as usize, origin.y as usize);
-                        let (w, h) = (size.width as usize, size.height as usize);
+                            let (x0, y0) = (origin.x as usize, origin.y as usize);
+                            let (w, h) = (size.width as usize, size.height as usize);
 
-                        let write_started = frame_trace.as_ref().map(|_| ClockSample::now());
-                        let gray = &mut gray_buffer[..w];
-                        for row in 0..h {
-                            let start = (y0 + row) * width + x0;
-                            let rgb = &pixels[start..start + w];
-                            for (g, p) in gray.iter_mut().zip(rgb.iter()) {
-                                let value =
-                                    ((77 * p.r as u32 + 150 * p.g as u32 + 29 * p.b as u32) >> 8) as u8;
-                                // Black-and-white mode forces pure black/white based on threshold.
-                                *g = if black_and_white {
-                                    if value < 128 { 0x00 } else { 0xff }
+                            let write_started = frame_trace.as_ref().map(|_| ClockSample::now());
+                            let gray = &mut gray_buffer[..w];
+                            for row in 0..h {
+                                let start = (y0 + row) * width + x0;
+                                let rgb = &pixels[start..start + w];
+                                if black_and_white {
+                                    for (g, p) in gray.iter_mut().zip(rgb.iter()) {
+                                        let value = ((77 * p.r as u32 + 150 * p.g as u32 + 29 * p.b as u32) >> 8) as u8;
+                                        *g = if value < 128 { 0x00 } else { 0xff };
+                                    }
                                 } else {
-                                    value
-                                };
+                                    for (g, p) in gray.iter_mut().zip(rgb.iter()) {
+                                        *g = ((77 * p.r as u32 + 150 * p.g as u32 + 29 * p.b as u32) >> 8) as u8;
+                                    }
+                                }
+                                frame_buffer.write_line(y0 + row, x0..x0 + w, gray);
                             }
-                            frame_buffer.write_line(y0 + row, x0..x0 + w, gray);
-                        }
-                        if let Some(trace) = frame_trace.as_mut() {
-                            trace.sample.stages.framebuffer_write = write_started.map(ClockSample::finish);
-                        }
+                            if let Some(trace) = frame_trace.as_mut() {
+                                trace.sample.stages.framebuffer_write = write_started.map(ClockSample::finish);
+                            }
 
-                        dirty_region = Some(PhysicalRect {
-                            x: origin.x,
-                            y: origin.y,
-                            width: size.width,
-                            height: size.height,
-                        });
-                        if let Some(trace) = frame_trace.as_mut() {
-                            trace.sample.dirty_region = dirty_region;
-                        }
-                    }).err();
-                    if draw_error.is_none() { initial_fill = false; }
+                            dirty_region = Some(PhysicalRect {
+                                x: origin.x,
+                                y: origin.y,
+                                width: size.width,
+                                height: size.height,
+                            });
+                            if let Some(trace) = frame_trace.as_mut() {
+                                trace.sample.dirty_region = dirty_region;
+                            }
+                        }).err();
+                    } else {
+                        draw_error = render_with_settled_mapping(order, frame_buffer, &mut gray_frame_buffer, &mut frame_trace, |pixels, frame_trace| {
+                            renderer.set_rendering_rotation(rotation);
+                            let render_started = frame_trace.as_ref().map(|_| ClockSample::now());
+                            let dirty = crate::frame_render::render_scene(renderer, pixels, width, full_repaint);
+                            if let Some(candidate) = shelf_candidate {
+                                let rendered_ns = monotonic_ns();
+                                let origin = dirty.bounding_box_origin();
+                                let size = dirty.bounding_box_size();
+                                let rendered = PhysicalRect { x: origin.x, y: origin.y, width: size.width, height: size.height };
+                                if covers_window(Some(rendered), panel_width, panel_height) {
+                                    shelf_sample = Some(candidate.rendered(rendered_ns, order));
+                                } else {
+                                    self.lifecycle.retire_shelf_render_trace();
+                                }
+                            }
+                            if let Some(trace) = frame_trace.as_mut() {
+                                trace.sample.rendered = true;
+                                trace.sample.initial_frame = initial_draw;
+                                trace.sample.stages.slint_render = render_started.map(ClockSample::finish);
+                            }
+                            dirty
+                        }, |frame_buffer, pixels, dirty, frame_trace| {
+                            let origin = dirty.bounding_box_origin();
+                            let size = dirty.bounding_box_size();
+                            let (x0, y0) = (origin.x as usize, origin.y as usize);
+                            let (w, h) = (size.width as usize, size.height as usize);
+
+                            let write_started = frame_trace.as_ref().map(|_| ClockSample::now());
+                            if black_and_white {
+                                let gray = &mut gray_buffer[..w];
+                                for row in 0..h {
+                                    let start = (y0 + row) * width + x0;
+                                    let row_bytes = crate::frame_render::Gray8Pixel::as_bytes(&pixels[start..start + w]);
+                                    for (g, &value) in gray.iter_mut().zip(row_bytes.iter()) {
+                                        *g = if value < 128 { 0x00 } else { 0xff };
+                                    }
+                                    frame_buffer.write_line(y0 + row, x0..x0 + w, gray);
+                                }
+                            } else {
+                                for row in 0..h {
+                                    let start = (y0 + row) * width + x0;
+                                    let row_bytes = crate::frame_render::Gray8Pixel::as_bytes(&pixels[start..start + w]);
+                                    frame_buffer.write_line(y0 + row, x0..x0 + w, row_bytes);
+                                }
+                            }
+                            if let Some(trace) = frame_trace.as_mut() {
+                                trace.sample.stages.framebuffer_write = write_started.map(ClockSample::finish);
+                            }
+
+                            dirty_region = Some(PhysicalRect {
+                                x: origin.x,
+                                y: origin.y,
+                                width: size.width,
+                                height: size.height,
+                            });
+                            if let Some(trace) = frame_trace.as_mut() {
+                                trace.sample.dirty_region = dirty_region;
+                            }
+                        }).err();
+                    }
+                    if draw_error.is_none() {
+                        initial_fill = false;
+                        last_render_was_rgb = use_rgb;
+                    }
                 });
                 if let Some(error) = draw_error { return Err(error); }
                 if complete_frame_replacement && !did_draw {
@@ -639,7 +716,7 @@ impl Platform for KindlePlatform {
                 // Retain every mapping/dithering barrier, but allow an explicit
                 // DU scene replacement only after proving the whole new image
                 // is binary and no lifecycle or rotation protection applies.
-                let binary_du_repaint = did_draw && full_repaint && binary_du_repaint_allowed(
+                let binary_du_repaint = did_draw && full_repaint && use_rgb && binary_du_repaint_allowed(
                     &pending, &rgb_buffer, (panel_width, panel_height), rotation_changed,
                     force_full, sleep_token.is_some(), self.dithering.requested());
                 if did_draw && full_repaint && !binary_du_repaint {
@@ -889,13 +966,13 @@ impl StartupDraw {
     }
 }
 
-fn render_with_settled_mapping<Region>(
+fn render_with_settled_mapping<P, Region>(
     order: DrawOrder,
     framebuffer: &mut crate::framebuffer::Framebuffer,
-    pixels: &mut [Rgb8Pixel],
+    pixels: &mut [P],
     trace: &mut Option<Recording>,
-    render: impl FnOnce(&mut [Rgb8Pixel], &mut Option<Recording>) -> Region,
-    write: impl FnOnce(&mut crate::framebuffer::Framebuffer, &[Rgb8Pixel], Region, &mut Option<Recording>),
+    render: impl FnOnce(&mut [P], &mut Option<Recording>) -> Region,
+    write: impl FnOnce(&mut crate::framebuffer::Framebuffer, &[P], Region, &mut Option<Recording>),
 ) -> Result<(), PlatformError> {
     if order == DrawOrder::PrivateRenderFirst {
         let region = render(pixels, trace);

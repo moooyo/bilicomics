@@ -26,23 +26,28 @@ class NativeMediaPackageTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.application = self.root / "bilicomics"
         self.worker = self.root / "kindle-jpeg-worker"
+        self.helper = self.root / "kindle-launcher-helper"
         self.application.write_bytes(b"selected application fixture\n")
         self.worker.write_bytes(b"selected JPEG worker fixture\n")
+        self.helper.write_bytes(b"selected launcher helper fixture\n")
         self.source = self.root / "source"
         self.source.mkdir()
         self.archive = self.root / "candidate.zip"
         self.members = {name: b"fixture\n" for name in ALLOWED_FILES}
         self.members["bilicomics/app/bilicomics"] = self.application.read_bytes()
         self.members["bilicomics/app/kindle-jpeg-worker"] = self.worker.read_bytes()
+        self.members["bilicomics/app/kindle-launcher-helper"] = self.helper.read_bytes()
         self.members["bilicomics/data/device-allowlist"] = b"# No approved runtime pair.\n"
         self.arguments = SimpleNamespace(
             archive=self.archive,
             binary=self.application,
             worker=self.worker,
+            helper=self.helper,
             app_root=self.source,
             output=self.root / "verification.json",
             expected_binary_sha256=hashlib.sha256(self.application.read_bytes()).hexdigest(),
             expected_worker_sha256=hashlib.sha256(self.worker.read_bytes()).hexdigest(),
+            expected_helper_sha256=hashlib.sha256(self.helper.read_bytes()).hexdigest(),
             expected_archive_sha256=None,
         )
 
@@ -83,6 +88,15 @@ class NativeMediaPackageTests(unittest.TestCase):
         self.members["bilicomics/app/kindle-jpeg-worker"] = b"a different JPEG worker\n"
         self.write_archive()
         self.assert_rejected("packaged JPEG worker differs from the selected ARM binary")
+
+    def test_missing_or_replaced_launcher_helper_is_rejected(self):
+        self.members["bilicomics/app/kindle-launcher-helper"] = b"a different launcher helper\n"
+        self.write_archive()
+        self.assert_rejected("packaged launcher helper differs from the selected ARM binary")
+        self.arguments.helper = None
+        self.members["bilicomics/app/kindle-launcher-helper"] = self.helper.read_bytes()
+        self.write_archive({"bilicomics/app/kindle-launcher-helper": 0o644})
+        self.assert_rejected("executable mode is not 0755: bilicomics/app/kindle-launcher-helper")
 
 
 if __name__ == "__main__":

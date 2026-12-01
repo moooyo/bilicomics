@@ -24,8 +24,8 @@ pub(super) fn cached_cover_path(data_dir: &Path, url: &str) -> PathBuf {
     data_dir.join("covers").join(format!("{}.png", hex_digest(url.as_bytes())))
 }
 
-pub(super) fn read_cached_cover(data_dir: &Path, url: &str) -> anyhow::Result<Option<(Vec<u8>, u32, u32)>> {
-    disk::read_cover(data_dir, &format!("{}.png", hex_digest(url.as_bytes())))
+pub(super) fn read_cached_cover_rgb(data_dir: &Path, url: &str) -> anyhow::Result<Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>>> {
+    disk::read_cover_rgb(data_dir, &format!("{}.png", hex_digest(url.as_bytes())))
 }
 
 pub(super) fn read_sleep_cover(data_dir: &Path, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
@@ -416,7 +416,7 @@ impl App {
         let cancelled = self.cover_state.cancellation(&token).expect("The admitted cover entry exists");
         self.cover_background(&format!("cover-local:{}", comic.id), move || {
             anyhow::ensure!(!cancelled.load(Ordering::Acquire), "Cover preparation cancelled");
-            let result = if is_demo { startup::decode_cover(&candidate) } else { disk::read_cover(&data_dir, &file_name) }?;
+            let result = if is_demo { startup::decode_cover_rgb(&candidate) } else { disk::read_cover_rgb(&data_dir, &file_name) }?;
             anyhow::ensure!(!cancelled.load(Ordering::Acquire), "Cover preparation cancelled");
             Ok(result)
         }, move |app, result| {
@@ -428,7 +428,7 @@ impl App {
                 return;
             }
             match result {
-                Ok(Some((rgba, width, height))) => app.remember_cover(comic.id, path, rgba, width, height),
+                Ok(Some(pixels)) => app.remember_cover_rgb(comic.id, path, pixels),
                 Err(error) if error.downcast_ref::<super::jobs::CapacityError>().is_some() => {
                     app.cover_state.failed(&token, NegativeReason::Deferred, Instant::now());
                 }
@@ -447,16 +447,29 @@ impl App {
             }
             return;
         }
+        let pixels = startup::rgba_to_rgb_on_fill(&rgba, width, height);
+        self.remember_cover_rgb(id, path, pixels);
+    }
+
+    pub(super) fn remember_cover_rgb(&mut self, id: String, path: PathBuf, pixels: slint::SharedPixelBuffer<slint::Rgb8Pixel>) {
+        let width = pixels.width();
+        let height = pixels.height();
+        let bytes = pixels.as_bytes().len();
+        if width == 0 || height == 0 || bytes > COVER_IMAGE_BUDGET {
+            self.cover_pending.remove(&id);
+            if let Some(token) = self.cover_state.entries.get(&id).map(|entry| entry.token.clone()) {
+                self.cover_state.failed(&token, NegativeReason::Storage, Instant::now());
+            }
+            return;
+        }
         self.cover_sequence = self.cover_sequence.wrapping_add(1);
-        let bytes = rgba.len();
-        let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, width, height);
         let key = (self.account.clone(), id.clone());
         self.cover_state.published(&id, if self.demo.is_none() { path.file_name().and_then(|name| name.to_str()) } else { None }, Instant::now());
         self.cover_failed.remove(&id);
         self.cover_pending.remove(&id);
         self.cover_files.insert(id, path);
         self.cover_images.insert(key, CachedCover {
-            image: slint::Image::from_rgba8(pixels), bytes, used: self.cover_sequence,
+            image: slint::Image::from_rgb8(pixels), bytes, used: self.cover_sequence,
         });
         while self.cover_images.len() > COVER_METADATA_LIMIT
             || self.cover_images.values().map(|cover| cover.bytes).sum::<usize>() > COVER_IMAGE_BUDGET

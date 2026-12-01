@@ -35,6 +35,7 @@ import time
 WORK = Path("/work")
 APP = WORK / "app"
 ELF = WORK / "artifacts/host-bilicomics"
+HELPER_ELF = WORK / "artifacts/host-kindle-launcher-helper"
 FIXTURE = APP / "docs/verification/startup-display-sampling-20261122/product_fixture"
 LAUNCH = APP / "packaging/kindle/launch.sh"
 LOCK = Path("/tmp/bilicomics-launcher.lock")
@@ -384,6 +385,10 @@ def prepare(stack):
     binary.touch(exist_ok=False)
     mount(stack, "--bind", str(ELF), target=binary)
     require(inode(binary) == inode(ELF), "Launcher executable is not the staged product")
+    helper = Path("/mnt/us/bilicomics/app/kindle-launcher-helper")
+    helper.touch(exist_ok=False)
+    mount(stack, "--bind", str(HELPER_ELF), target=helper)
+    require(inode(helper) == inode(HELPER_ELF), "Launcher helper is not the staged product")
     return work, binary
 
 
@@ -391,6 +396,7 @@ class Trial:
     def __init__(self, case, binary, profile):
         self.case = case
         self.binary = binary
+        self.helper = binary.with_name("kindle-launcher-helper")
         self.profile = profile
         self.home = binary.parent.parent
         self.data = self.home / "data"
@@ -493,9 +499,9 @@ class Trial:
                 and self.owner.session != self.leader.session
                 and self.master.birth <= self.owner.birth <= self.leader.birth <= self.sampler.birth,
                 "Unexpected M/O/L/sampler ancestry")
-        executable = inode(self.binary)
+        executable = inode(self.helper)
         for member in (self.owner, self.leader, self.sampler):
-            require(member.live and inode(member.root / "exe") == executable, "Not the full product executable")
+            require(member.live and inode(member.root / "exe") == executable, "Not the launcher helper executable")
         argv = arguments(self.owner)
         require(len(argv) == 8 and argv[1:6] == [b"--native-startup-snapshot", b"owner", self.profile.encode(),
                                                  str(self.master.pid).encode(), str(self.master.birth).encode()]
@@ -615,8 +621,8 @@ class Trial:
         relay_pid = LOCK / "observer-relay-pid"
         until(relay_pid.is_file, 0.7, "real relay PID publication")
         relay = process(int(file_record(relay_pid)))
-        require(relay and relay.live and inode(relay.root / "exe") == inode(self.binary)
-                and arguments(relay)[1:] == [b"--relay-power-events"], "Power relay is not the product ELF")
+        require(relay and relay.live and inode(relay.root / "exe") == inode(self.helper)
+                and arguments(relay)[1:] == [b"--relay-power-events"], "Power relay is not the launcher helper ELF")
         observer = process(relay.parent)
         require(observer and observer.parent == self.master.pid
                 and relay.group == relay.session == observer.pid,

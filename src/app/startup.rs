@@ -59,9 +59,7 @@ pub(super) enum AttachStage {
 pub(super) struct PreparedCover {
     comic_id: String,
     path: PathBuf,
-    rgba: Vec<u8>,
-    width: u32,
-    height: u32,
+    pixels: slint::SharedPixelBuffer<slint::Rgb8Pixel>,
 }
 
 fn startup_screen<'a>(requested: &'a str, preferences: &Preferences, has_resume: bool) -> &'a str {
@@ -377,8 +375,8 @@ impl App {
                     let mut copied = 0;
                     while copied < COVER_ATTACH_BUDGET {
                         let Some(cover) = self.startup_covers.pop_front() else { break; };
-                        copied += cover.rgba.len();
-                        self.remember_cover(cover.comic_id, cover.path, cover.rgba, cover.width, cover.height);
+                        copied += cover.pixels.as_bytes().len();
+                        self.remember_cover_rgb(cover.comic_id, cover.path, cover.pixels);
                     }
                     if self.startup_covers.is_empty() { self.startup_stage = Some(AttachStage::Catalog); }
                 }
@@ -521,18 +519,18 @@ fn prepare_covers(data_dir: &Path, comics: &[Comic], demo: Option<&DemoData>) ->
     }
     let decode_one = |comic: &Comic, path: &Path| {
         if demo.is_some() {
-            decode_cover(path)
+            decode_cover_rgb(path)
         } else {
-            covers::read_cached_cover(data_dir, &comic.cover_url)
+            covers::read_cached_cover_rgb(data_dir, &comic.cover_url)
         }
     };
     let workers = if entries.len() >= 4 { 2 } else { 1 };
-    let decoded_slots: Vec<Result<Option<(Vec<u8>, u32, u32)>>> = if workers == 1 {
+    let decoded_slots: Vec<Result<Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>>>> = if workers == 1 {
         entries.iter().map(|(comic, path)| decode_one(comic, path)).collect()
     } else {
         use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
         let next = AtomicUsize::new(0);
-        let slots: Vec<Mutex<Option<Result<Option<(Vec<u8>, u32, u32)>>>>> =
+        let slots: Vec<Mutex<Option<Result<Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>>>>>> =
             (0..entries.len()).map(|_| Mutex::new(None)).collect();
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -561,10 +559,11 @@ fn prepare_covers(data_dir: &Path, comics: &[Comic], demo: Option<&DemoData>) ->
     let mut retained_bytes = 0;
     for ((comic, path), decoded) in entries.into_iter().zip(decoded_slots) {
         match decoded {
-            Ok(Some((rgba, width, height))) => {
-                if retained_bytes + rgba.len() > STARTUP_COVER_MEMORY { break; }
-                retained_bytes += rgba.len();
-                prepared.push_back(PreparedCover { comic_id: comic.id.clone(), path, rgba, width, height });
+            Ok(Some(pixels)) => {
+                let bytes = pixels.as_bytes().len();
+                if retained_bytes + bytes > STARTUP_COVER_MEMORY { break; }
+                retained_bytes += bytes;
+                prepared.push_back(PreparedCover { comic_id: comic.id.clone(), path, pixels });
             }
             Ok(None) => {}
             Err(_) => { failed.insert(comic.id.clone()); }
@@ -573,7 +572,7 @@ fn prepare_covers(data_dir: &Path, comics: &[Comic], demo: Option<&DemoData>) ->
     (prepared, failed)
 }
 
-pub(super) fn decode_cover(path: &Path) -> Result<Option<(Vec<u8>, u32, u32)>> {
+fn read_cover_file_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -596,10 +595,63 @@ pub(super) fn decode_cover(path: &Path) -> Result<Option<(Vec<u8>, u32, u32)>> {
     let mut encoded = Vec::new();
     options.open(path)?.take(MAX_STARTUP_COVER_BYTES + 1).read_to_end(&mut encoded)?;
     anyhow::ensure!(encoded.len() as u64 <= MAX_STARTUP_COVER_BYTES, "Cached startup cover exceeds its byte limit");
-    decode_cover_bytes(encoded).map(Some)
+    Ok(Some(encoded))
+}
+
+pub(super) fn decode_cover_rgb(path: &Path) -> Result<Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>>> {
+    read_cover_file_bytes(path)?.map(decode_cover_bytes_rgb).transpose()
 }
 
 pub(super) fn decode_cover_bytes(encoded: Vec<u8>) -> Result<(Vec<u8>, u32, u32)> {
+    let decoded = decode_cover_image(encoded)?;
+    let rgba = decoded.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok((rgba.into_raw(), width, height))
+}
+
+/// Composite translucent cover pixels onto `Theme.fill` (`#dddddd`) so Slint's
+/// software renderer takes its opaque RGB8 copy path without per-pixel alpha blending.
+pub(super) fn rgba_to_rgb_on_fill(rgba: &[u8], width: u32, height: u32) -> slint::SharedPixelBuffer<slint::Rgb8Pixel> {
+    const FILL: u16 = 0xdd;
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(width, height);
+    for (dst, src) in buffer.make_mut_slice().iter_mut().zip(rgba.chunks_exact(4)) {
+        let a = src[3];
+        if a == 255 {
+            *dst = slint::Rgb8Pixel::new(src[0], src[1], src[2]);
+        } else {
+            let alpha = a as u16;
+            let inv = 255 - alpha;
+            let blend = |c: u8| ((c as u16 * alpha + FILL * inv + 127) / 255) as u8;
+            *dst = slint::Rgb8Pixel::new(blend(src[0]), blend(src[1]), blend(src[2]));
+        }
+    }
+    buffer
+}
+
+pub(super) fn decode_cover_bytes_rgb(encoded: Vec<u8>) -> Result<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
+    let decoded = decode_cover_image(encoded)?;
+    match decoded {
+        image::DynamicImage::ImageRgb8(rgb) => {
+            let (width, height) = rgb.dimensions();
+            Ok(slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(rgb.as_raw(), width, height))
+        }
+        image::DynamicImage::ImageLuma8(luma) => {
+            let (width, height) = luma.dimensions();
+            let mut buffer = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(width, height);
+            for (dst, &g) in buffer.make_mut_slice().iter_mut().zip(luma.as_raw().iter()) {
+                *dst = slint::Rgb8Pixel::new(g, g, g);
+            }
+            Ok(buffer)
+        }
+        other => {
+            let rgba = other.into_rgba8();
+            let (width, height) = rgba.dimensions();
+            Ok(rgba_to_rgb_on_fill(rgba.as_raw(), width, height))
+        }
+    }
+}
+
+fn decode_cover_image(encoded: Vec<u8>) -> Result<image::DynamicImage> {
     anyhow::ensure!(encoded.len() as u64 <= MAX_STARTUP_COVER_BYTES, "Cover data exceeds its byte limit");
     let mut reader = image::ImageReader::new(Cursor::new(encoded)).with_guessed_format()?;
     let mut limits = image::Limits::default();
@@ -608,13 +660,11 @@ pub(super) fn decode_cover_bytes(encoded: Vec<u8>) -> Result<(Vec<u8>, u32, u32)
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
     let decoded = reader.decode()?;
-    let rgba = if decoded.width() > 480 || decoded.height() > 640 {
-        decoded.thumbnail(480, 640).into_rgba8()
+    Ok(if decoded.width() > 480 || decoded.height() > 640 {
+        decoded.thumbnail(480, 640)
     } else {
-        decoded.into_rgba8()
-    };
-    let (width, height) = rgba.dimensions();
-    Ok((rgba.into_raw(), width, height))
+        decoded
+    })
 }
 
 #[cfg(not(windows))]
@@ -897,7 +947,7 @@ mod tests {
 
     fn cover_snapshot(prepared: &PreparedApp) -> Vec<(String, PathBuf, Vec<u8>, (u32, u32))> {
         prepared.covers.iter().map(|cover| (cover.comic_id.clone(), cover.path.clone(),
-            cover.rgba.clone(), (cover.width, cover.height))).collect()
+            cover.pixels.as_bytes().to_vec(), (cover.pixels.width(), cover.pixels.height()))).collect()
     }
 
     #[test]
@@ -932,7 +982,7 @@ mod tests {
         let prepared = metadata.prepare_covers()?;
         let actual_covers = cover_snapshot(&prepared);
         assert_eq!(actual_covers, vec![(comics[1].id.clone(), covers::cached_cover_path(directory.path(), &comics[1].cover_url),
-            pixel.repeat(6), (2, 3))]);
+            pixel[..3].repeat(6), (2, 3))]);
         assert_eq!(prepared.cover_failed, BTreeSet::from(["1".into(), "3".into(), "4".into(), "6".into()]));
         Ok(())
     }
@@ -973,10 +1023,11 @@ mod tests {
         let mut app = super::super::test_support::app(directory.path(), DeviceProfile::Paperwhite5,
             client, runtime.handle().clone())?;
         app.startup_stage = Some(AttachStage::Covers);
-        for (id, width, height) in [("first", 1024, 1024), ("remaining", 1, 1)] {
+        for (id, width, height) in [("first", 1200, 1200), ("remaining", 1, 1)] {
+            let rgb = vec![255u8; width as usize * height as usize * 3];
             app.startup_covers.push_back(PreparedCover {
                 comic_id: id.into(), path: directory.path().join(format!("{id}.png")),
-                rgba: vec![255; width as usize * height as usize * 4], width, height,
+                pixels: slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(&rgb, width, height),
             });
         }
         assert!(!app.advance_startup()?);

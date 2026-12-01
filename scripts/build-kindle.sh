@@ -44,6 +44,7 @@ mkdir -p "$STAGING/notices/aidoku-startup-sequence"
 mkdir -p "$STAGING/notices/aidoku-native-library-entry"
 cp "$RELEASE/bilicomics" "$STAGING/bilicomics/app/bilicomics"
 cp "$RELEASE/kindle-jpeg-worker" "$STAGING/bilicomics/app/kindle-jpeg-worker"
+cp "$RELEASE/kindle-launcher-helper" "$STAGING/bilicomics/app/kindle-launcher-helper"
 cp packaging/kindle/launch.sh "$STAGING/bilicomics/launch.sh"
 install -m 644 packaging/kindle/bilicomics-library-cover.png "$STAGING/bilicomics/assets/bilicomics-library-cover.png"
 cp packaging/kindle/document-launcher.sh "$STAGING/documents/bilicomics.sh"
@@ -81,7 +82,7 @@ cp docs/research/aidoku-startup-sequence-20261117/LICENSE.AIDOKU \
 cp docs/research/aidoku-native-library-entry-20261117/LICENSE.AIDOKU \
     docs/research/aidoku-native-library-entry-20261117/README.md \
     docs/research/aidoku-native-library-entry-20261117/UPSTREAM_FILES.json "$STAGING/notices/aidoku-native-library-entry/"
-chmod 755 "$STAGING/bilicomics/app/bilicomics" "$STAGING/bilicomics/app/kindle-jpeg-worker" "$STAGING/bilicomics/launch.sh" \
+chmod 755 "$STAGING/bilicomics/app/bilicomics" "$STAGING/bilicomics/app/kindle-jpeg-worker" "$STAGING/bilicomics/app/kindle-launcher-helper" "$STAGING/bilicomics/launch.sh" \
     "$STAGING/documents/bilicomics.sh"
 PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGING" "$ARCHIVE" "$MODE" <<'PY'
 import json
