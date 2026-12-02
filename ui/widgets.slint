@@ -539,7 +539,7 @@ export component BookCover inherits Rectangle {
     background: root.has-cover ? transparent : Theme.fill;
     border-width: 1px;
     border-color: Theme.ink;
-    clip: true;
+    clip: root.has-cover || root.title != "";
     if !root.has-cover && root.title != "": Text {
         x: 10px; y: 12px; width: parent.width - 20px; height: parent.height - 24px;
         text: root.title; font-family: Theme.serif-font;

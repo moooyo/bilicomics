@@ -19,17 +19,54 @@ impl Gray8Pixel {
     }
 }
 
+#[inline(always)]
+fn div255(x: u32) -> u8 {
+    // Exact floor(x / 255) for all x in 0..=65025 (255 * 255).
+    ((x + 1 + ((x + 1) >> 8)) >> 8) as u8
+}
+
 impl TargetPixel for Gray8Pixel {
     #[inline(always)]
     fn blend(&mut self, color: PremultipliedRgbaColor) {
-        let a = (u8::MAX - color.alpha) as u32;
-        let luma = ((77 * color.red as u32 + 150 * color.green as u32 + 29 * color.blue as u32) >> 8) as u8;
-        self.0 = (((self.0 as u32 * a) / 255) as u8).saturating_add(luma);
+        match color.alpha {
+            0 => {}
+            u8::MAX => self.0 = Self::from_rgb(color.red, color.green, color.blue).0,
+            alpha => {
+                let a = (u8::MAX - alpha) as u32;
+                let luma = Self::from_rgb(color.red, color.green, color.blue).0;
+                self.0 = div255(self.0 as u32 * a).saturating_add(luma);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn blend_slice(slice: &mut [Self], color: PremultipliedRgbaColor) {
+        match color.alpha {
+            0 => {}
+            u8::MAX => slice.fill(Self::from_rgb(color.red, color.green, color.blue)),
+            alpha => {
+                let a = (u8::MAX - alpha) as u32;
+                let luma = Self::from_rgb(color.red, color.green, color.blue).0;
+                let mut chunks = slice.chunks_exact_mut(8);
+                for chunk in &mut chunks {
+                    for pixel in chunk {
+                        pixel.0 = div255(pixel.0 as u32 * a).saturating_add(luma);
+                    }
+                }
+                for pixel in chunks.into_remainder() {
+                    pixel.0 = div255(pixel.0 as u32 * a).saturating_add(luma);
+                }
+            }
+        }
     }
 
     #[inline(always)]
     fn from_rgb(r: u8, g: u8, b: u8) -> Self {
-        Self(((77 * r as u32 + 150 * g as u32 + 29 * b as u32) >> 8) as u8)
+        if r == g && g == b {
+            Self(r)
+        } else {
+            Self(((77 * r as u32 + 150 * g as u32 + 29 * b as u32) >> 8) as u8)
+        }
     }
 
     #[inline(always)]
@@ -220,5 +257,40 @@ mod tests {
         assert_eq!(solid, Gray8Pixel(0x80));
         let row = [Gray8Pixel(10), Gray8Pixel(200), Gray8Pixel(255)];
         assert_eq!(Gray8Pixel::as_bytes(&row), &[10, 200, 255]);
+    }
+
+    #[test]
+    fn gray8_div255_blend_and_blend_slice_match_reference_bit_for_bit() {
+        for dst in 0u32..=255 {
+            for inv_a in 0u32..=255 {
+                let prod = dst * inv_a;
+                assert_eq!(div255(prod), (prod / 255) as u8, "div255 mismatch at {dst}*{inv_a}");
+            }
+        }
+        let samples = [
+            PremultipliedRgbaColor { alpha: 0, red: 0, green: 0, blue: 0 },
+            PremultipliedRgbaColor { alpha: 255, red: 0, green: 0, blue: 0 },
+            PremultipliedRgbaColor { alpha: 255, red: 245, green: 245, blue: 245 },
+            PremultipliedRgbaColor { alpha: 255, red: 200, green: 100, blue: 50 },
+            PremultipliedRgbaColor { alpha: 1, red: 1, green: 1, blue: 1 },
+            PremultipliedRgbaColor { alpha: 128, red: 64, green: 64, blue: 64 },
+            PremultipliedRgbaColor { alpha: 192, red: 150, green: 90, blue: 30 },
+            PremultipliedRgbaColor { alpha: 254, red: 254, green: 254, blue: 254 },
+        ];
+        for color in samples {
+            let ref_luma = ((77 * color.red as u32 + 150 * color.green as u32 + 29 * color.blue as u32) >> 8) as u8;
+            let ref_a = (u8::MAX - color.alpha) as u32;
+            let mut single = (0u8..=255).map(Gray8Pixel).collect::<Vec<_>>();
+            let mut sliced = single.clone();
+            for p in &mut single {
+                let orig = p.0;
+                p.blend(color);
+                let expected = (((orig as u32 * ref_a) / 255) as u8).saturating_add(ref_luma);
+                assert_eq!(p.0, expected, "blend mismatch for orig={orig} color={color:?}");
+            }
+            Gray8Pixel::blend_slice(&mut sliced[..253], color);
+            Gray8Pixel::blend_slice(&mut sliced[253..], color);
+            assert_eq!(sliced, single, "blend_slice mismatch for color={color:?}");
+        }
     }
 }
