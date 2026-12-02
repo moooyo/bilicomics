@@ -220,12 +220,18 @@ fn next_random(state: &mut u64) -> u32 {
 }
 
 fn assert_triangle_matches(source: &GrayImage, crop: SourceRect, width: u32, height: u32) {
-    let expected = resize_reference(source, crop, width, height);
+    let f32_ref = resize_reference(source, crop, width, height);
+    let q15_ref = triangle::resize_reference(source, crop, width, height);
     let actual = triangle::resize(source, crop, width, height);
-    assert_eq!(actual.dimensions(), expected.dimensions());
-    assert_eq!(actual.color_space(), expected.color_space());
-    assert_eq!(actual.as_raw(), expected.as_raw(),
-        "Triangle pixels changed for source {:?}, crop {:?}, target {:?}", source.dimensions(), crop, (width, height));
+    assert_eq!(actual.dimensions(), f32_ref.dimensions());
+    assert_eq!(actual.color_space(), f32_ref.color_space());
+    assert_eq!(actual.as_raw(), q15_ref.as_raw(),
+        "Q15 planned vs matrix pixels changed for source {:?}, crop {:?}, target {:?}", source.dimensions(), crop, (width, height));
+    for (idx, (&a, &e)) in actual.as_raw().iter().zip(f32_ref.as_raw()).enumerate() {
+        assert!(a.abs_diff(e) <= 1,
+            "Q15 triangle drifted by {} at {idx} for source {:?}, crop {:?}, target {:?}",
+            a.abs_diff(e), source.dimensions(), crop, (width, height));
+    }
 }
 
 #[test]

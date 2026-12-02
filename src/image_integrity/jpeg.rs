@@ -240,8 +240,7 @@ pub(super) fn decode_jpeg(bytes: &[u8]) -> Result<DynamicImage> {
         .expect("an uncancelled JPEG decode must not return cancellation"))
 }
 
-fn strict_options(single_component: bool) -> DecoderOptions {
-    let space = if single_component { ColorSpace::Luma } else { ColorSpace::RGB };
+fn strict_options(space: ColorSpace) -> DecoderOptions {
     DecoderOptions::default().set_strict_mode(true)
         .set_max_width(u16::MAX as usize).set_max_height(u16::MAX as usize)
         .jpeg_set_out_colorspace(space)
@@ -255,17 +254,21 @@ pub(super) fn validated_header_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
     if frame.allocation_budget(bytes.len())? > MAX_DECODE_ALLOCATION {
         return Err(Fault::resource("jpeg_decode_allocation_limit"));
     }
-    let single_component = frame.components.len() == 1;
-    let channels = if single_component { 1u64 } else { 3u64 };
     let mut input = Cursor::new(bytes);
-    let mut decoder = JpegDecoder::new_with_options(&mut input, strict_options(single_component));
+    let mut decoder = JpegDecoder::new_with_options(&mut input, strict_options(ColorSpace::RGB));
     decoder.decode_headers().map_err(decoder_fault)?;
     if decoder.dimensions() != Some((frame.width as usize, frame.height as usize)) {
         return Err(Fault::corrupt("jpeg_geometry_changed"));
     }
-    if decoder.input_colorspace().is_none_or(|space| space.num_components() != frame.components.len()) {
+    let input_space = decoder.input_colorspace();
+    if input_space.is_none_or(|space| space.num_components() != frame.components.len()) {
         return Err(Fault::unsupported("jpeg_header_components_unsupported"));
     }
+    let direct_luma = matches!(input_space, Some(ColorSpace::Luma | ColorSpace::YCbCr));
+    if direct_luma {
+        decoder.set_options(strict_options(ColorSpace::Luma));
+    }
+    let channels = if direct_luma { 1u64 } else { 3u64 };
     let length = decoder.output_buffer_size().ok_or_else(|| Fault::resource("jpeg_decode_allocation_limit"))?;
     if length as u64 != u64::from(frame.width) * u64::from(frame.height) * channels
         || length as u64 > MAX_DECODE_ALLOCATION {
@@ -284,15 +287,22 @@ pub(super) fn decode_jpeg_cancellable(bytes: &[u8], is_cancelled: &dyn Fn() -> b
         return Err(Fault::resource("jpeg_decode_allocation_limit"));
     }
     if is_cancelled() { return Ok(None); }
-    let single_component = frame.components.len() == 1;
-    let channels = if single_component { 1u64 } else { 3u64 };
-    let expected_space = if single_component { ColorSpace::Luma } else { ColorSpace::RGB };
     let mut input = Cursor::new(bytes);
-    let mut decoder = JpegDecoder::new_with_options(&mut input, strict_options(single_component));
+    let mut decoder = JpegDecoder::new_with_options(&mut input, strict_options(ColorSpace::RGB));
     decoder.decode_headers().map_err(decoder_fault)?;
     if decoder.dimensions() != Some((frame.width as usize, frame.height as usize)) {
         return Err(Fault::corrupt("jpeg_geometry_changed"));
     }
+    // Extract the Y luma plane directly for both single-channel grayscale and
+    // 3-channel YCbCr JPEGs: zune-jpeg retains full strict entropy validation
+    // while skipping chroma upsampling, YCbCr->RGB expansion, and rgb8_to_gray.
+    // Non-YCbCr inputs (RGB/CMYK/YCCK) keep RGB output.
+    let direct_luma = matches!(decoder.input_colorspace(), Some(ColorSpace::Luma | ColorSpace::YCbCr));
+    if direct_luma {
+        decoder.set_options(strict_options(ColorSpace::Luma));
+    }
+    let channels = if direct_luma { 1u64 } else { 3u64 };
+    let expected_space = if direct_luma { ColorSpace::Luma } else { ColorSpace::RGB };
     let length = decoder.output_buffer_size().ok_or_else(|| Fault::resource("jpeg_decode_allocation_limit"))?;
     if length as u64 != u64::from(frame.width) * u64::from(frame.height) * channels
         || length as u64 > MAX_DECODE_ALLOCATION {
@@ -309,7 +319,7 @@ pub(super) fn decode_jpeg_cancellable(bytes: &[u8], is_cancelled: &dyn Fn() -> b
     }
     drop(decoder);
     if input.position() != bytes.len() as u64 { return Err(Fault::corrupt("jpeg_unconsumed_data")); }
-    if single_component {
+    if direct_luma {
         let image = GrayImage::from_raw(frame.width, frame.height, pixels)
             .ok_or_else(|| Fault::unsupported("jpeg_decoder_output_invalid"))?;
         Ok(Some(DynamicImage::ImageLuma8(image)))

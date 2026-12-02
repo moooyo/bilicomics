@@ -173,11 +173,13 @@ fn uncancelled_empty_exact_copy_and_cropped_resize_preserve_reference_metadata()
             for (target_width, target_height) in [(0, 0), (0, 13), (11, 0), (width, height), (11, 13)] {
                 let view = image::imageops::crop_imm(&source, crop.x, crop.y, crop.width, crop.height);
                 let expected = image::imageops::resize(&*view, target_width, target_height, FilterType::Triangle);
+                let reference = triangle::resize_reference(&source, crop, target_width, target_height);
                 let actual = triangle::resize_cancellable(&source, crop, target_width, target_height, &cancellation)
                     .expect("An uncancelled resize must return the complete reference image");
                 assert_eq!(actual.dimensions(), expected.dimensions());
                 assert_eq!(actual.color_space(), expected.color_space());
-                assert_eq!(actual.as_raw(), expected.as_raw());
+                assert_eq!(actual.as_raw(), reference.as_raw());
+                assert!(actual.as_raw().iter().zip(expected.as_raw()).all(|(&a, &e)| a.abs_diff(e) <= 1));
             }
         }
         let mut source = source(29, 41);
@@ -186,10 +188,12 @@ fn uncancelled_empty_exact_copy_and_cropped_resize_preserve_reference_metadata()
         for (width, height) in [(17, 23), (31, 47), (1, 1), (9, 11)] {
             let view = image::imageops::crop_imm(&source, crop.x, crop.y, crop.width, crop.height);
             let expected = image::imageops::resize(&*view, width, height, FilterType::Triangle);
+            let reference = triangle::resize_reference(&source, crop, width, height);
             let actual = triangle::resize_cancellable(&source, crop, width, height, &cancellation).unwrap();
             assert_eq!(actual.dimensions(), expected.dimensions());
             assert_eq!(actual.color_space(), expected.color_space());
-            assert_eq!(actual.as_raw(), expected.as_raw());
+            assert_eq!(actual.as_raw(), reference.as_raw());
+            assert!(actual.as_raw().iter().zip(expected.as_raw()).all(|(&a, &e)| a.abs_diff(e) <= 1));
         }
     }
     assert!(!cancelled.load(Ordering::Acquire));
@@ -223,10 +227,12 @@ fn uncancelled_long_vertical_and_horizontal_weights_match_both_reference_paths()
             let cancellation = RenderCancellation::with_probe(&cancelled, &probe);
             let interruptible = triangle::resize_cancellable(&source, crop, width, height, &cancellation)
                 .expect("Uncancelled long-weight accumulation must return a complete image");
+            let reference = triangle::resize_reference(&source, crop, width, height);
             for actual in [&normal, &interruptible] {
                 assert_eq!(actual.dimensions(), expected.dimensions());
                 assert_eq!(actual.color_space(), expected.color_space());
-                assert_eq!(actual.as_raw(), expected.as_raw());
+                assert_eq!(actual.as_raw(), reference.as_raw());
+                assert!(actual.as_raw().iter().zip(expected.as_raw()).all(|(&a, &e)| a.abs_diff(e) <= 1));
             }
             // These downsampling ratios require more than 64 coefficients.
             // Repeated checks at the first pixel also observe the inner long

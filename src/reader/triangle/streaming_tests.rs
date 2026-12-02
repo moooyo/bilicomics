@@ -3,7 +3,7 @@
 use std::{cell::{Cell, RefCell}, sync::atomic::{AtomicBool, Ordering}};
 
 use super::*;
-use super::tests::{assert_image, compare_paths, full_matrix_reference, source};
+use super::tests::{assert_image, assert_image_within_one_lsb, compare_paths, full_matrix_reference, source};
 
 #[derive(Default)]
 struct IntermediateObservation {
@@ -19,7 +19,7 @@ pub(super) fn row_reservation_fails() -> bool {
     INTERMEDIATES.with(|state| state.borrow().as_ref().is_some_and(|value| value.fail_row_reservation))
 }
 
-pub(super) fn record_intermediate_allocation(buffer: &Vec<f32>) {
+pub(super) fn record_intermediate_allocation(buffer: &Vec<u16>) {
     INTERMEDIATES.with(|state| {
         if let Some(observation) = state.borrow_mut().as_mut() {
             // Observe the vector that was actually allocated and initialized,
@@ -104,14 +104,14 @@ fn plan_and_row_reservation_failures_keep_the_complete_matrix_fallback() {
 
 #[test]
 fn a_naturally_oversized_plan_keeps_exact_pixels_and_the_matrix_fallback() {
-    let mut pixels = source(70_001, 3, 0x70001_3);
+    let mut pixels = source(135_001, 3, 0x70001_3);
     pixels.set_color_space(image::metadata::Cicp::DISPLAY_P3).unwrap();
     let crop = SourceRect::whole(pixels.width(), pixels.height());
     assert!(matches!(HorizontalPlan::build(&Axis::new(pixels.width(), 1), 1,
         HORIZONTAL_PLAN_BYTES, None), PlanBuild::Fallback));
     let expected = image::imageops::resize(&pixels, 1, 7, FilterType::Triangle);
     let matrix = full_matrix_reference(&pixels, crop, 1, 7);
-    assert_image(&matrix, &expected);
+    assert_image_within_one_lsb(&matrix, &expected);
     for cancellable in [false, true] {
         let flag = AtomicBool::new(false);
         let cancellation = RenderCancellation::for_flag(&flag);
@@ -122,7 +122,7 @@ fn a_naturally_oversized_plan_keeps_exact_pixels_and_the_matrix_fallback() {
                 resize(&pixels, crop, 1, 7)
             }
         });
-        assert_image(&actual, &expected);
+        assert_image_within_one_lsb(&actual, &expected);
         assert_image(&actual, &matrix);
         assert_eq!(allocations.len(), 1);
         assert_eq!(allocations[0].0, pixels.width() as usize * 7);

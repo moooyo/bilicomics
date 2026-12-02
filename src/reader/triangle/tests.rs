@@ -1,69 +1,27 @@
-//! Pixel equivalence, bounded planning and cooperative abandonment.
+//! Pixel equivalence, bounded planning, Q15 accuracy, and cooperative abandonment.
 
-use std::{cell::Cell, hint::black_box, sync::atomic::{AtomicBool, Ordering}};
+use std::{cell::Cell, sync::atomic::{AtomicBool, Ordering}};
 
 use image::{GrayImage, Luma, imageops::FilterType};
 
 use super::*;
 
-fn reference_byte(value: f32) -> u8 {
-    let clamped = if value < 0.0 { 0.0 } else if value > 255.0 { 255.0 } else { value };
-    clamped.round() as u8
-}
-
-fn check_byte(bits: u32) {
-    let value = f32::from_bits(bits);
-    assert_eq!(nearest_u8(value), reference_byte(value), "Input bits: {bits:08x}");
-}
-
 #[test]
-fn exact_rounding_matches_halfway_neighbors_and_u8_edges() {
-    for integer in 0..=255 {
-        let halfway = (integer as f32 + 0.5).to_bits();
-        for offset in -2i64..=2 {
-            let bits = (i64::from(halfway) + offset) as u32;
-            check_byte(bits);
-            check_byte(bits | 0x8000_0000);
-        }
-        let exact = (integer as f32).to_bits();
-        for offset in -1i64..=1 {
-            if let Ok(bits) = u32::try_from(i64::from(exact) + offset) { check_byte(bits); }
+fn q15_weights_sum_exactly_to_scale_and_preserve_uniform_gray_levels() {
+    let mut weights = Vec::new();
+    let mut scratch = Vec::new();
+    for (src_len, dst_len) in [(1, 1), (17, 31), (1200, 1860), (1860, 1200), (4097, 1), (70_001, 1)] {
+        let axis = Axis::new(src_len, dst_len);
+        for pos in [0, dst_len / 2, dst_len - 1] {
+            axis.weights(pos, &mut weights, &mut scratch);
+            let sum: u32 = weights.iter().map(|&w| u32::from(w)).sum();
+            assert_eq!(sum, Q15_SCALE, "Q15 weight sum mismatch for {src_len}->{dst_len} at {pos}");
         }
     }
-    // Floating addition rounds this midpoint upward before the integer cast.
-    let below_half = f32::from_bits(0x3eff_ffff);
-    assert_eq!(nearest_u8(below_half), 0);
-    assert_eq!((below_half + 0.5) as u8, 1);
-}
-
-#[test]
-fn exact_rounding_preserves_special_values_and_exponent_boundaries() {
-    for bits in [0, 1, 0x007f_ffff, 0x0080_0000, 0x437e_7fff, 0x437e_8000,
-        0x437e_8001, 0x437e_ffff, 0x437f_0000, 0x437f_0001, 0x7f7f_ffff,
-        0x7f80_0000, 0x7f80_0001, 0x7fbf_ffff, 0x7fc0_0000, 0x7fff_ffff,
-        0x8000_0000, 0x8000_0001, 0xff7f_ffff, 0xff80_0000, 0xff80_0001,
-        0xffbf_ffff, 0xffc0_0000, 0xffff_ffff]
-    {
-        check_byte(bits);
-    }
-    for exponent in 1u32..=254 {
-        let bits = exponent << 23;
-        for neighbor in [bits - 1, bits, bits + 1] {
-            check_byte(neighbor);
-            check_byte(neighbor | 0x8000_0000);
-        }
-    }
-}
-
-#[test]
-#[ignore = "Run explicitly in release mode on the designated remote worker"]
-fn exhaustive_rounding_core_matches_the_original_float_conversion() {
-    assert!(!cfg!(debug_assertions), "Use a release build for the complete f32 core scan");
-    // The classification branches handle all other bit patterns directly.
-    // This interval contains every 75,431,936 finite f32 value in [0.5, 255).
-    for bits in 0x3f00_0000u32..0x437f_0000u32 {
-        let value = black_box(f32::from_bits(bits));
-        assert_eq!(nearest_u8(value), reference_byte(value), "Input bits: {bits:08x}");
+    for tone in 0u8..=255 {
+        let flat = GrayImage::from_pixel(19, 23, Luma([tone]));
+        let resized = resize(&flat, SourceRect::whole(19, 23), 31, 37);
+        assert!(resized.as_raw().iter().all(|&p| p == tone), "Uniform tone {tone} drifted during Q15 resize");
     }
 }
 
@@ -82,9 +40,16 @@ pub(super) fn assert_image(actual: &GrayImage, expected: &GrayImage) {
     assert_eq!(actual.as_raw(), expected.as_raw());
 }
 
-/// Preserve the complete pre-streaming 0.1.21 dataflow independently of the
-/// current row writer. The pinned generic implementation remains the numeric
-/// oracle; this reference also detects changes against the prior matrix path.
+pub(super) fn assert_image_within_one_lsb(actual: &GrayImage, expected: &GrayImage) {
+    assert_eq!(actual.dimensions(), expected.dimensions());
+    assert_eq!(actual.color_space(), expected.color_space());
+    for (idx, (&a, &e)) in actual.as_raw().iter().zip(expected.as_raw()).enumerate() {
+        let diff = a.abs_diff(e);
+        assert!(diff <= 1, "Q15 pixel drifted by {diff} at {idx}: actual={a} expected={e}");
+    }
+}
+
+/// Independent full-matrix Q15 reference verifying streaming and fallback parity.
 pub(super) fn full_matrix_reference(source: &GrayImage, crop: SourceRect, width: u32, height: u32) -> GrayImage {
     let view = image::imageops::crop_imm(source, crop.x, crop.y, crop.width, crop.height);
     let (source_width, source_height) = view.dimensions();
@@ -96,54 +61,37 @@ pub(super) fn full_matrix_reference(source: &GrayImage, crop: SourceRect, width:
     let source_stride = source.width() as usize;
     let intermediate_stride = source_width as usize;
     let intermediate_len = intermediate_stride.checked_mul(height as usize).unwrap();
-    let mut intermediate = vec![0.0f32; intermediate_len];
+    let mut intermediate = vec![0u16; intermediate_len];
     let source_pixels = source.as_raw();
     let crop_x = crop.x as usize;
     let crop_y = crop.y as usize;
     let vertical = Axis::new(source_height, height);
     let mut weights = Vec::new();
+    let mut scratch = Vec::new();
     for output_y in 0..height {
-        let first = vertical.weights(output_y, &mut weights) as usize;
+        let first = vertical.weights(output_y, &mut weights, &mut scratch) as usize;
         let output_row = output_y as usize * intermediate_stride;
         for x in 0..source_width {
-            let mut total = 0.0f32;
-            for (offset, weight) in weights.iter().enumerate() {
+            let mut total = 0u32;
+            for (offset, &weight) in weights.iter().enumerate() {
                 let source_index = (crop_y + first + offset) * source_stride + crop_x + x as usize;
-                let value = source_pixels[source_index] as f32;
-                total += value * weight;
+                total += u32::from(source_pixels[source_index]) * u32::from(weight);
             }
-            intermediate[output_row + x as usize] = total;
+            intermediate[output_row + x as usize] = ((total + VERT_ROUND) >> VERT_SHIFT) as u16;
         }
     }
     drop(weights);
     let horizontal = Axis::new(source_width, width);
-    let plan = match HorizontalPlan::build(&horizontal, width, HORIZONTAL_PLAN_BYTES, None) {
-        PlanBuild::Ready(plan) => Some(plan),
-        PlanBuild::Fallback => None,
-        PlanBuild::Cancelled => unreachable!("The matrix reference has no cancellation source"),
-    };
     let mut output = view.buffer_with_dimensions(width, height);
     let output_pixels: &mut [u8] = output.as_mut();
     let output_stride = width as usize;
-    if let Some(plan) = plan {
+    let mut weights = Vec::new();
+    for output_x in 0..width {
+        let first = horizontal.weights(output_x, &mut weights, &mut scratch) as usize;
         for y in 0..height as usize {
             let input_row = y * intermediate_stride;
-            let output_row = y * output_stride;
-            for (x, column) in plan.columns.iter().enumerate() {
-                let weights = plan.weights(column);
-                let total = accumulate_weights(0.0, weights, |offset| intermediate[input_row + column.first + offset]);
-                output_pixels[output_row + x] = nearest_u8(total);
-            }
-        }
-    } else {
-        let mut weights = Vec::new();
-        for output_x in 0..width {
-            let first = horizontal.weights(output_x, &mut weights) as usize;
-            for y in 0..height as usize {
-                let input_row = y * intermediate_stride;
-                let total = accumulate_weights(0.0, &weights, |offset| intermediate[input_row + first + offset]);
-                output_pixels[y * output_stride + output_x as usize] = nearest_u8(total);
-            }
+            let total = accumulate_q15_row(&intermediate[input_row + first..input_row + first + weights.len()], &weights);
+            output_pixels[y * output_stride + output_x as usize] = finish_horizontal_u8(total);
         }
     }
     output
@@ -153,11 +101,11 @@ pub(super) fn compare_paths(source: &GrayImage, crop: SourceRect, width: u32, he
     let view = image::imageops::crop_imm(source, crop.x, crop.y, crop.width, crop.height);
     let expected = image::imageops::resize(&*view, width, height, FilterType::Triangle);
     let matrix = full_matrix_reference(source, crop, width, height);
-    assert_image(&matrix, &expected);
+    assert_image_within_one_lsb(&matrix, &expected);
     for budget in [HORIZONTAL_PLAN_BYTES, 0] {
         let normal = resize_with_plan_budget(source, crop, width, height, budget);
-        assert_image(&normal, &expected);
         assert_image(&normal, &matrix);
+        assert_image_within_one_lsb(&normal, &expected);
         let flag = AtomicBool::new(false);
         let checks = Cell::new(0usize);
         let probe = |_: RenderWork, _: usize| checks.set(checks.get() + 1);
@@ -166,7 +114,6 @@ pub(super) fn compare_paths(source: &GrayImage, crop: SourceRect, width: u32, he
             .expect("A false cancellation flag must return the complete image");
         assert!(checks.get() > 0, "Some(false) must exercise the real cancellable path");
         assert_image(&cancellable, &normal);
-        assert_image(&cancellable, &expected);
         assert_image(&cancellable, &matrix);
     }
 }
@@ -213,8 +160,9 @@ fn plan_budget_accounts_for_both_actual_vector_capacities() {
     assert_eq!(plan.columns.len(), 1786);
     assert!(plan.coefficients.capacity() >= plan.coefficients.len());
     let mut expected = Vec::new();
+    let mut scratch = Vec::new();
     for (x, column) in plan.columns.iter().enumerate() {
-        assert_eq!(column.first, axis.weights(x as u32, &mut expected) as usize);
+        assert_eq!(column.first, axis.weights(x as u32, &mut expected, &mut scratch) as usize);
         assert_eq!(plan.weights(column), expected.as_slice());
     }
     assert!(matches!(HorizontalPlan::build(&axis, 1786, 0, None), PlanBuild::Fallback));

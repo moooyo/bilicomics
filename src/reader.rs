@@ -1316,8 +1316,7 @@ impl ReaderCore {
         }
         #[cfg(test)]
         if self.raster_path == TestRasterPath::Reference {
-            let view = image::imageops::crop_imm(source, crop.x, crop.y, crop.width, crop.height);
-            return image::imageops::resize(&*view, width, height, image::imageops::FilterType::Triangle);
+            return triangle::resize_reference(source, crop, width, height);
         }
         triangle::resize(source, crop, width, height)
     }
