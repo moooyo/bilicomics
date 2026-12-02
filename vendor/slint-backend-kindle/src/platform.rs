@@ -720,8 +720,14 @@ impl Platform for KindlePlatform {
                     &pending, &rgb_buffer, (panel_width, panel_height), rotation_changed,
                     force_full, sleep_token.is_some(), self.dithering.requested());
                 if did_draw && full_repaint && !binary_du_repaint {
+                    let fast_startup_du = initial_draw && !complete_frame_replacement
+                        && sleep_token.is_none() && self.lifecycle.take_fast_initial_startup_du();
                     let submit_started = frame_trace.as_ref().map(|_| ClockSample::now());
-                    let submission = frame_buffer.refresh_full();
+                    let submission = if fast_startup_du {
+                        frame_buffer.refresh_full_du()
+                    } else {
+                        frame_buffer.refresh_full()
+                    };
                     if let Some(sample) = shelf_sample.as_mut() {
                         sample.observe_submission(frame_buffer, submission, true);
                     }
@@ -729,8 +735,12 @@ impl Platform for KindlePlatform {
                         trace.sample.stages.refresh_submit = submit_started.map(ClockSample::finish);
                         trace.sample.refresh_region = Some(PhysicalRect { x: 0, y: 0,
                             width: panel_width, height: panel_height });
-                        trace.sample.refresh_waveform = Some(crate::RefreshWaveform::Gc16);
-                        trace.sample.refresh_flashing = Some(true);
+                        trace.sample.refresh_waveform = Some(if fast_startup_du {
+                            crate::RefreshWaveform::Du
+                        } else {
+                            crate::RefreshWaveform::Gc16
+                        });
+                        trace.sample.refresh_flashing = Some(!fast_startup_du);
                         trace.sample.refresh_ioctl_attempts = submission.ioctl_attempts;
                         trace.sample.refresh_abi = submission.refresh_abi;
                         trace.sample.refresh_accepted = Some(submission.accepted);

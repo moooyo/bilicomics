@@ -778,6 +778,20 @@ impl Framebuffer {
         )
     }
 
+    /// Full-screen nonflashing DU refresh for the monochrome startup loading screen.
+    pub(crate) fn refresh_full_du(&self) -> RefreshSubmission {
+        self.send_update(
+            UpdateRect {
+                top: 0,
+                left: 0,
+                width: self.width,
+                height: self.height,
+            },
+            WAVEFORM_MODE_DU,
+            UPDATE_MODE_PARTIAL,
+        )
+    }
+
     /// Require acceptance of this full-frame presentation update.
     #[cfg(test)]
     pub(crate) fn refresh_full_checked(&self) -> std::io::Result<RefreshSubmission> {

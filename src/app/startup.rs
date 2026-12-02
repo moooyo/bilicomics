@@ -117,6 +117,16 @@ impl App {
 
     /// Prepare metadata before startup cover pixels, retaining demo asset/header I/O.
     pub fn prepare_metadata(options: AppOptions) -> Result<PreparedAppMetadata> {
+        Self::prepare_metadata_with_policy(options, false)
+    }
+
+    /// Prepare metadata on native Kindle launches, deferring catalog cache
+    /// pruning and unused download-intent warmups until after first render.
+    pub fn prepare_metadata_deferred(options: AppOptions) -> Result<PreparedAppMetadata> {
+        Self::prepare_metadata_with_policy(options, true)
+    }
+
+    fn prepare_metadata_with_policy(options: AppOptions, defer_startup_maintenance: bool) -> Result<PreparedAppMetadata> {
         if performance::enabled() {
             performance::startup("state-prepare-context", &serde_json::json!({
                 "demo": options.demo, "offline": options.offline,
@@ -160,7 +170,8 @@ impl App {
                 seed_demo_resume(&store, &account, demo)
             })?;
         }
-        let cache_maintenance_pending = if demo.is_none() {
+        let defer_kindle_startup_work = defer_startup_maintenance && demo.is_none();
+        let cache_maintenance_pending = if demo.is_none() && !defer_kindle_startup_work {
             let span = startup_span("state-cache-maintenance");
             let phase = startup_profile::span("state-cache-maintenance");
             let mut trace = span.as_ref().map(|_| crate::store::CatalogMaintenanceTrace::default());
@@ -181,15 +192,19 @@ impl App {
             finish_startup_span("state-cache-maintenance", span, if pending { "partial" } else { "success" });
             if let Some(trace) = trace { performance::startup("catalog_cache_maintenance", &trace); }
             pending
-        } else { false };
+        } else {
+            defer_kindle_startup_work
+        };
         let mut catalog = startup_step("state-catalog", || CatalogState::prepare(&store, &account, demo.as_deref()))?;
         if cache_maintenance_pending { catalog.defer_cache_maintenance(); }
         let account_ui = startup_step("state-account", || PreparedAccount::load(&store, &account, demo.as_deref()))?;
-        // Warm the small deferred-intent preference before UI state is built.
-        startup_step("state-intents", || {
-            let _: Option<serde_json::Value> = store.preference(&account, "queued_download_intents")?;
-            Ok(())
-        })?;
+        if !defer_kindle_startup_work {
+            // Warm the small deferred-intent preference before UI state is built.
+            startup_step("state-intents", || {
+                let _: Option<serde_json::Value> = store.preference(&account, "queued_download_intents")?;
+                Ok(())
+            })?;
+        }
         let resume_comic = startup_step("state-resume-anchor", || {
             Ok(store.latest_anchor(&account)?.map(|(comic, _)| comic))
         })?;
@@ -428,6 +443,33 @@ impl App {
                     }
                     self.refresh_views()?;
                     self.startup_stage = None;
+                    if defer_kindle_io {
+                        self.background_after(
+                            "startup:secondary-fonts",
+                            Duration::from_millis(300),
+                            crate::fonts::Fonts::prepare_secondary_faces,
+                            |_app, result| {
+                                if let Ok(faces) = result
+                                    && let Err(error) = crate::fonts::Fonts::register_prepared_faces(faces)
+                                {
+                                    eprintln!("bilicomics: deferred secondary font registration failed: {error:#}");
+                                }
+                            },
+                        );
+                        self.background_after(
+                            "startup:jpeg-capability",
+                            Duration::from_millis(400),
+                            || {
+                                let _ = crate::native_media::initialize(true);
+                                Ok(())
+                            },
+                            |app, _| {
+                                app.view_dirty.mark(super::View::Account);
+                                let _ = app.reconcile_reader_dithering();
+                                app.dirty = true;
+                            },
+                        );
+                    }
                     if defer_kindle_io && self.route == "shelf" && self.cover_images.is_empty() {
                         // Start cached cover decoding right after the first Shelf
                         // software render finishes so workers do not contend on CPU.

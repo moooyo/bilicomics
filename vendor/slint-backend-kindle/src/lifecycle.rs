@@ -56,6 +56,7 @@ pub(crate) struct DisplayLifecycle {
     sleep_settled: Cell<bool>,
     initial_render_used: Cell<bool>,
     initial_render_check: Cell<Option<Box<dyn FnOnce() -> bool>>>,
+    fast_initial_startup_du: Cell<bool>,
     shelf_render_trace: OnceCell<ShelfRenderTrace>,
     sleep_presentation: crate::sleep_presentation::SleepPresentationControl,
     pending: Arc<Mutex<PendingRefresh>>,
@@ -209,6 +210,7 @@ impl DisplayLifecycleHandle {
                 sleep_settled: Cell::new(false),
                 initial_render_used: Cell::new(false),
                 initial_render_check: Cell::new(None),
+                fast_initial_startup_du: Cell::new(false),
                 shelf_render_trace: OnceCell::new(),
                 sleep_presentation: crate::sleep_presentation::SleepPresentationControl::default(),
                 pending,
@@ -220,6 +222,17 @@ impl DisplayLifecycleHandle {
 
     pub fn is_suspended(&self) -> bool {
         self.inner.state.suspended.load(Ordering::SeqCst)
+    }
+
+    /// Use a fast nonflashing DU waveform for the single initial monochrome
+    /// loading frame so the subsequent Shelf GC16 replacement does not wait on
+    /// a slow loading-screen waveform.
+    pub fn enable_fast_initial_startup_du(&self) {
+        self.inner.fast_initial_startup_du.set(true);
+    }
+
+    pub(crate) fn take_fast_initial_startup_du(&self) -> bool {
+        self.inner.fast_initial_startup_du.replace(false)
     }
 
     /// Request a complete frame and a checked EPDC completion receipt.

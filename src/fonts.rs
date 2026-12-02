@@ -12,7 +12,7 @@ use slint::{ComponentHandle, fontique_010::fontique};
 use crate::ui::{AppWindow, Theme};
 
 pub const STARTUP_FONT_FAMILY: &str = "BiliComics Startup";
-const SHELF_FONT_PREWARM_BYTES: usize = 512 * 1024;
+const PRIMARY_FONT_COUNT: usize = 3;
 
 struct BundledFont {
     file_name: &'static str,
@@ -55,7 +55,7 @@ impl Drop for MappedFont {
 
 #[cfg(unix)]
 impl MappedFont {
-    fn open(path: &Path, expected_len: usize, prewarm: bool) -> Result<Self> {
+    fn open(path: &Path, expected_len: usize) -> Result<Self> {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
 
         ensure!(expected_len > 0, "Bundled font has zero expected length");
@@ -88,13 +88,6 @@ impl MappedFont {
             return Err(std::io::Error::last_os_error())
                 .with_context(|| format!("Map external font {}", path.display()));
         }
-        if prewarm {
-            let advise_len = expected_len.min(SHELF_FONT_PREWARM_BYTES);
-            // SAFETY: [ptr, ptr + advise_len) lies within the live mapping.
-            unsafe {
-                let _ = libc::madvise(ptr, advise_len, libc::MADV_WILLNEED);
-            }
-        }
         Ok(Self { ptr, len: expected_len })
     }
 }
@@ -111,7 +104,7 @@ impl AsRef<[u8]> for MappedFont {
 
 #[cfg(not(unix))]
 impl MappedFont {
-    fn open(path: &Path, expected_len: usize, _prewarm: bool) -> Result<Self> {
+    fn open(path: &Path, expected_len: usize) -> Result<Self> {
         let meta = fs::symlink_metadata(path)
             .with_context(|| format!("Inspect external font {}", path.display()))?;
         ensure!(meta.is_file() && !meta.file_type().is_symlink(), "External font must be a regular file");
@@ -146,15 +139,42 @@ pub struct PreparedFont {
     bytes: FontBytes,
 }
 
-#[derive(Default)]
 pub struct Fonts {
-    faces: Vec<FontBytes>,
+    faces: Vec<(usize, FontBytes)>,
+    expected_faces: usize,
+    primary_only: bool,
     registered: usize,
     sans_family: Option<String>,
     serif_family: Option<String>,
 }
 
+impl Default for Fonts {
+    fn default() -> Self {
+        Self {
+            faces: Vec::new(),
+            expected_faces: BUNDLED_FONTS.len(),
+            primary_only: false,
+            registered: 0,
+            sans_family: None,
+            serif_family: None,
+        }
+    }
+}
+
 impl Fonts {
+    /// Prepare and register only the three Shelf-primary faces during startup,
+    /// deferring the remaining two non-Shelf weights until after first render.
+    pub fn primary_only() -> Self {
+        Self {
+            faces: Vec::with_capacity(PRIMARY_FONT_COUNT),
+            expected_faces: PRIMARY_FONT_COUNT,
+            primary_only: true,
+            registered: 0,
+            sans_family: None,
+            serif_family: None,
+        }
+    }
+
     /// Valid, uncompressed startup font; usable before any worker is created.
     pub fn bootstrap_bytes() -> &'static [u8] {
         include_bytes!("../assets/fonts/StartupSansSC.otf")
@@ -175,15 +195,14 @@ impl Fonts {
         Ok(fonts)
     }
 
-    /// Map external read-only font files without copying into the heap and
-    /// asynchronously advise the kernel to prewarm Shelf face headers.
+    /// Map external read-only font files without copying into the heap.
     /// Registration remains ordered and leaves UI families unchanged until finish.
     pub fn prepare_faces(cancelled: &AtomicBool, mut deliver: impl FnMut(PreparedFont) -> Result<()>) -> Result<()> {
         for (index, font) in BUNDLED_FONTS.iter().enumerate() {
             if cancelled.load(Ordering::Acquire) { return Ok(()); }
             let span = crate::performance::enabled().then(crate::performance::Span::start);
             let path = resolve_font_path(font.file_name)?;
-            let mapped = MappedFont::open(&path, font.decoded_bytes, font.prewarm_on_shelf)?;
+            let mapped = MappedFont::open(&path, font.decoded_bytes)?;
             let bytes: FontBytes = Arc::new(mapped);
             if let Some(span) = span {
                 let sample = span.finish();
@@ -204,10 +223,72 @@ impl Fonts {
         Ok(())
     }
 
+    /// Map and immediately deliver only the three Shelf-primary faces without
+    /// speculative readahead so startup eMMC bandwidth stays dedicated to SQLite
+    /// metadata and the exact glyph pages touched by the first Shelf render.
+    pub fn prepare_primary_faces(
+        cancelled: &AtomicBool,
+        mut deliver: impl FnMut(PreparedFont) -> Result<()>,
+    ) -> Result<()> {
+        for (index, font) in BUNDLED_FONTS.iter().enumerate().filter(|(_, f)| f.prewarm_on_shelf) {
+            if cancelled.load(Ordering::Acquire) { return Ok(()); }
+            let span = crate::performance::enabled().then(crate::performance::Span::start);
+            let path = resolve_font_path(font.file_name)?;
+            let mapped = MappedFont::open(&path, font.decoded_bytes)?;
+            let bytes: FontBytes = Arc::new(mapped);
+            if let Some(span) = span {
+                let sample = span.finish();
+                crate::performance::startup("font-face-prepare", &serde_json::json!({
+                    "face_index": index,
+                    "encoded_bytes": font.encoded_bytes,
+                    "decoded_bytes": font.decoded_bytes,
+                    "storage": "mmap-external-primary",
+                    "wall_us": sample.wall_us,
+                    "cpu_us": sample.cpu_us,
+                    "outcome": "prepared",
+                }));
+            }
+            if cancelled.load(Ordering::Acquire) { return Ok(()); }
+            deliver(PreparedFont { index, bytes })?;
+        }
+        Ok(())
+    }
+
+    /// Map the deferred non-Shelf font faces on a background worker after startup.
+    pub fn prepare_secondary_faces() -> Result<Vec<PreparedFont>> {
+        let mut secondary = Vec::new();
+        for (index, font) in BUNDLED_FONTS.iter().enumerate().filter(|(_, f)| !f.prewarm_on_shelf) {
+            let path = resolve_font_path(font.file_name)?;
+            let mapped = MappedFont::open(&path, font.decoded_bytes)?;
+            secondary.push(PreparedFont { index, bytes: Arc::new(mapped) });
+        }
+        Ok(secondary)
+    }
+
+    /// Register previously mapped secondary faces into Slint's shared font collection.
+    pub fn register_prepared_faces(faces: Vec<PreparedFont>) -> Result<()> {
+        for face in faces {
+            let _ = register_family(face.bytes)?;
+        }
+        Ok(())
+    }
+
     pub fn accept(&mut self, face: PreparedFont) -> Result<()> {
-        ensure!(face.index == self.faces.len() && face.index < BUNDLED_FONTS.len(),
-            "Bundled font faces arrived out of order");
-        self.faces.push(face.bytes);
+        let expected_index = if self.primary_only {
+            BUNDLED_FONTS
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.prewarm_on_shelf)
+                .nth(self.faces.len())
+                .map(|(idx, _)| idx)
+        } else {
+            (self.faces.len() < BUNDLED_FONTS.len()).then_some(self.faces.len())
+        };
+        ensure!(
+            expected_index == Some(face.index),
+            "Bundled font faces arrived out of order"
+        );
+        self.faces.push((face.index, face.bytes));
         Ok(())
     }
 
@@ -220,23 +301,27 @@ impl Fonts {
     }
 
     pub fn default_bytes(&self) -> &[u8] {
-        self.faces[0].as_ref().as_ref()
+        self.faces[0].1.as_ref().as_ref()
     }
 
     /// Register at most one face on the UI thread, then yield to the event loop.
-    /// A true result means all faces have been registered.
+    /// A true result means all expected faces have been registered.
     pub fn register_next(&mut self) -> Result<bool> {
-        let Some(bytes) = self.faces.get(self.registered) else { return Ok(self.registered == BUNDLED_FONTS.len()); };
+        let Some((index, bytes)) = self.faces.get(self.registered) else {
+            return Ok(self.registered == self.expected_faces);
+        };
         let family = register_family(bytes.clone())?;
-        if self.registered == 0 { self.sans_family = Some(family.clone()); }
-        if self.registered == 3 { self.serif_family = Some(family); }
+        if *index == 0 { self.sans_family = Some(family.clone()); }
+        if (*index == 3 || *index == 4) && self.serif_family.is_none() {
+            self.serif_family = Some(family);
+        }
         self.registered += 1;
-        Ok(self.registered == BUNDLED_FONTS.len())
+        Ok(self.registered == self.expected_faces)
     }
 
     /// Switch business UI families only after every requested face is available.
     pub fn finish(&self, ui: &AppWindow) -> Result<()> {
-        ensure!(self.registered == BUNDLED_FONTS.len(), "Bundled font registration is not complete");
+        ensure!(self.registered == self.expected_faces, "Bundled font registration is not complete");
         ui.global::<Theme>().set_ui_font(self.sans_family.as_ref().context("Missing Sans font")?.clone().into());
         ui.global::<Theme>().set_serif_font(self.serif_family.as_ref().context("Missing Serif font")?.clone().into());
         Ok(())
@@ -246,12 +331,12 @@ impl Fonts {
     pub fn register(&self, ui: &AppWindow) -> Result<()> {
         let mut sans = None;
         let mut serif = None;
-        for (index, bytes) in self.faces.iter().enumerate() {
+        for (index, bytes) in &self.faces {
             let family = register_family(bytes.clone())?;
-            if index == 0 {
+            if *index == 0 {
                 sans = Some(family.clone());
             }
-            if index == 3 {
+            if (*index == 3 || *index == 4) && serif.is_none() {
                 serif = Some(family);
             }
         }
@@ -344,7 +429,7 @@ mod tests {
             assert_eq!(font.encoded_bytes, compressed.len());
             assert_eq!(font.decoded_bytes, original.len());
             let path = resolve_font_path(font.file_name).unwrap();
-            let mapped = MappedFont::open(&path, font.decoded_bytes, false).unwrap();
+            let mapped = MappedFont::open(&path, font.decoded_bytes).unwrap();
             assert!(mapped.as_ref() == original.as_slice(), "Expanded font bytes changed at index {index}");
         }
     }
@@ -360,5 +445,19 @@ mod tests {
             Ok(())
         }).unwrap();
         assert_eq!(deliveries, BUNDLED_FONTS.len());
+    }
+
+    #[test]
+    fn primary_and_secondary_faces_partition_the_bundled_set() {
+        let mut fonts = Fonts::primary_only();
+        let mut primary_indices = Vec::new();
+        Fonts::prepare_primary_faces(&AtomicBool::new(false), |face| {
+            primary_indices.push(face.index);
+            fonts.accept(face)
+        }).unwrap();
+        assert_eq!(primary_indices, vec![0, 2, 4]);
+        let secondary = Fonts::prepare_secondary_faces().unwrap();
+        let secondary_indices: Vec<usize> = secondary.iter().map(|face| face.index).collect();
+        assert_eq!(secondary_indices, vec![1, 3]);
     }
 }

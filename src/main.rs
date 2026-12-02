@@ -302,6 +302,7 @@ struct StartupWorkers {
     wake: RuntimeWake,
     trace_path: Option<PathBuf>,
     covers: Option<CoverPreparationGate>,
+    primary_fonts_only: bool,
 }
 
 impl StartupWorkers {
@@ -313,7 +314,7 @@ impl StartupWorkers {
             if let Some(covers) = self.covers.as_ref() {
                 start_overlapped_startup_workers(&self.handle, self.options.clone(), self.native,
                     self.delay_ms, self.cancelled.clone(), self.sender.clone(), self.wake.clone(),
-                    self.trace_path.is_some(), covers.clone());
+                    self.trace_path.is_some(), covers.clone(), self.primary_fonts_only);
             } else {
                 start_startup_workers(&self.handle, self.options.clone(), self.native,
                     self.delay_ms, self.cancelled.clone(), self.sender.clone(), self.wake.clone(),
@@ -531,6 +532,9 @@ fn run(arguments: Arguments) -> Result<()> {
         lifecycle
             .set_output_inverted(mode.inverted())
             .context("Configure native startup output compensation")?;
+        if !arguments.demo && arguments.capture_startup.is_none() {
+            lifecycle.enable_fast_initial_startup_du();
+        }
         platform.set_refresh_sink(Arc::new(platform::KindleRefreshSink::new(
             backend.refresh_handle(),
         )))?;
@@ -786,6 +790,7 @@ fn run(arguments: Arguments) -> Result<()> {
         #[cfg(not(all(feature = "kindle", target_os = "linux")))]
         { false }
     };
+    let primary_fonts_only = overlap_startup_preparation && !arguments.demo && arguments.capture_startup.is_none();
     let startup_workers = StartupWorkers {
         admission: StartupAdmission::new(cancelled.clone()),
         handle: handle.clone(),
@@ -797,6 +802,7 @@ fn run(arguments: Arguments) -> Result<()> {
         wake: wake.clone(),
         trace_path: startup_trace.clone(),
         covers: overlap_startup_preparation.then(|| cover_gate.clone()),
+        primary_fonts_only,
     };
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     if let Some(backend) = native_backend.as_ref() {
@@ -841,7 +847,7 @@ fn run(arguments: Arguments) -> Result<()> {
     let mut startup_ui_turn = StartupUiTurn::new(cover_gate);
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     let mut shelf_startup = false;
-    let mut fonts = Fonts::default();
+    let mut fonts = if primary_fonts_only { Fonts::primary_only() } else { Fonts::default() };
     let mut prepared = None::<PreparedApp>;
     let mut fonts_registered = false;
     let mut ready_at = None::<Instant>;
@@ -1317,6 +1323,7 @@ fn start_startup_font_worker(
     sender: mpsc::Sender<StartupEvent>,
     wake: RuntimeWake,
     trace_enabled: bool,
+    primary_only: bool,
 ) {
     let font_sender = sender.clone();
     let font_wake = wake.clone();
@@ -1331,9 +1338,12 @@ fn start_startup_font_worker(
             publish_startup(&font_sender, &font_wake,
                 StartupEvent::Stage("font_prepare_begin", trace_moment()))?;
         }
-        Fonts::prepare_faces(&font_cancelled, |face| {
-            publish_startup(&font_sender, &font_wake, StartupEvent::Font(face, trace_moment()))
-        })?;
+        let deliver = |face| publish_startup(&font_sender, &font_wake, StartupEvent::Font(face, trace_moment()));
+        if primary_only {
+            Fonts::prepare_primary_faces(&font_cancelled, deliver)?;
+        } else {
+            Fonts::prepare_faces(&font_cancelled, deliver)?;
+        }
         if trace_enabled && !font_cancelled.load(Ordering::Acquire) {
             publish_startup(&font_sender, &font_wake,
                 StartupEvent::Stage("fonts_prepared", trace_moment()))?;
@@ -1362,7 +1372,7 @@ fn start_startup_workers(
     wake: RuntimeWake,
     trace_enabled: bool,
 ) {
-    start_startup_font_worker(handle, cancelled.clone(), sender.clone(), wake.clone(), trace_enabled);
+    start_startup_font_worker(handle, cancelled.clone(), sender.clone(), wake.clone(), trace_enabled, false);
     let state_sender = sender.clone();
     let state_wake = wake.clone();
     bilicomics::performance::startup("state_worker_queued", &());
@@ -1410,18 +1420,10 @@ fn start_overlapped_startup_workers(
     wake: RuntimeWake,
     trace_enabled: bool,
     covers: CoverPreparationGate,
+    primary_fonts_only: bool,
 ) {
-    start_startup_font_worker(handle, cancelled.clone(), sender.clone(), wake.clone(), trace_enabled);
-    // Probe native JPEG capability concurrently with metadata and cover decode so
-    // it stays off the Shelf critical chain while still ready before attachment.
-    let jpeg_cancelled = cancelled.clone();
-    let jpeg_worker = handle.spawn_blocking(move || {
-        if jpeg_cancelled.load(Ordering::Acquire) { return; }
-        let probe = startup_profile::span("jpeg_capability");
-        let availability = bilicomics::native_media::initialize(native);
-        startup_profile::finish(probe, availability.reason());
-    });
     let is_demo = options.demo;
+    start_startup_font_worker(handle, cancelled.clone(), sender.clone(), wake.clone(), trace_enabled, primary_fonts_only);
     let metadata_sender = sender.clone();
     let metadata_wake = wake.clone();
     let metadata_cancelled = cancelled.clone();
@@ -1440,7 +1442,11 @@ fn start_overlapped_startup_workers(
                     StartupEvent::Stage("state_prepare_begin", trace_moment()))?;
             }
             let phase = startup_profile::span("metadata");
-            let metadata = App::prepare_metadata(options);
+            let metadata = if native && !options.demo {
+                App::prepare_metadata_deferred(options)
+            } else {
+                App::prepare_metadata(options)
+            };
             startup_profile::finish(phase, if metadata.is_ok() { "ok" } else { "error" });
             let metadata = metadata?;
             if metadata_cancelled.load(Ordering::Acquire) { return Ok(None); }
@@ -1471,9 +1477,16 @@ fn start_overlapped_startup_workers(
             };
             if metadata.starts_on_shelf() {
                 // Shelf placeholders qualify for first-frame readiness; cached
-                // covers load asynchronously right after the first Shelf render.
+                // covers and native JPEG probing run asynchronously after render.
                 Some(metadata.into_prepared_without_covers())
             } else {
+                let jpeg_cancelled = cancelled.clone();
+                let jpeg_worker = completion_handle.spawn_blocking(move || {
+                    if jpeg_cancelled.load(Ordering::Acquire) { return; }
+                    let probe = startup_profile::span("jpeg_capability");
+                    let availability = bilicomics::native_media::initialize(native);
+                    startup_profile::finish(probe, availability.reason());
+                });
                 let metadata_ready = tokio::spawn(async move { Ok(Some(metadata)) });
                 let result = complete_after_cover_admission(&completion_handle, metadata_ready, covers,
                     cancelled.clone(), |metadata| {
@@ -1491,6 +1504,13 @@ fn start_overlapped_startup_workers(
                 result
             }
         } else {
+            let jpeg_cancelled = cancelled.clone();
+            let jpeg_worker = completion_handle.spawn_blocking(move || {
+                if jpeg_cancelled.load(Ordering::Acquire) { return; }
+                let probe = startup_profile::span("jpeg_capability");
+                let availability = bilicomics::native_media::initialize(native);
+                startup_profile::finish(probe, availability.reason());
+            });
             let result = complete_after_cover_admission(&completion_handle, metadata_worker, covers,
                 cancelled.clone(), |metadata| {
                     bilicomics::performance::startup("state_cover_worker_begin", &());
@@ -2007,6 +2027,7 @@ mod trace_tests {
             wake: RuntimeWake::new(slint::Weak::default()),
             trace_path: None,
             covers: Some(covers.clone()),
+            primary_fonts_only: false,
         };
         let (notice, first_frame_receiver) = mpsc::channel();
         let mut lifetime = StartupLifetime::new(cancelled, covers.clone());

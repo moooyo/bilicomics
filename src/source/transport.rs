@@ -48,15 +48,29 @@ pub trait Transport: Send + Sync {
     fn send(&self, request: HttpRequest) -> ResponseFuture<'_>;
 }
 
-pub struct ReqwestTransport { client: reqwest::Client }
+pub struct ReqwestTransport {
+    client: std::sync::OnceLock<std::result::Result<reqwest::Client, ()>>,
+}
 
 impl ReqwestTransport {
     pub fn new() -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .https_only(true).no_proxy().redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(60))
-            .build().map_err(|_| SourceError::capability("https_transport_unavailable"))?;
-        Ok(Self { client })
+        Ok(Self { client: std::sync::OnceLock::new() })
+    }
+
+    fn client(&self) -> Result<&reqwest::Client> {
+        self.client
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .https_only(true)
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_secs(15))
+                    .timeout(Duration::from_secs(60))
+                    .build()
+                    .map_err(|_| ())
+            })
+            .as_ref()
+            .map_err(|_| SourceError::capability("https_transport_unavailable"))
     }
 }
 
@@ -70,7 +84,7 @@ impl Transport for ReqwestTransport {
             }
             let method = reqwest::Method::from_bytes(request.method.as_bytes())
                 .map_err(|_| SourceError::invalid("invalid_http_method"))?;
-            let mut builder = self.client.request(method, url);
+            let mut builder = self.client()?.request(method, url);
             for (name, value) in request.headers {
                 let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
                     .map_err(|_| SourceError::invalid("invalid_http_header"))?;
