@@ -295,3 +295,22 @@ fn disabled_cancellation_uses_default_path_without_checkpoint_calls() {
     let actual = resize_cancellable(&pixels, crop, 83, 109, &cancellation).unwrap();
     assert_image(&actual, &expected);
 }
+
+#[test]
+fn fast_tap4_downscale_and_parallel_stripes_match_single_threaded_q15_bit_for_bit() {
+    // 2400:1860 = 1.2903 exercises 4-tap vertical and FastTap4 horizontal paths,
+    // and 768x1024 exceeds PARALLEL_MIN_PIXELS so 2-thread striping executes.
+    let pixels = source(992, 1320, 0x2400_3200);
+    let crop = SourceRect::whole(992, 1320);
+    let serial = resize(&pixels, crop, 768, 1024);
+    let fallback = resize_reference(&pixels, crop, 768, 1024);
+    assert_image(&serial, &fallback);
+
+    let flag = AtomicBool::new(false);
+    let cancellation = RenderCancellation::for_flag(&flag);
+    let parallel = resize_cancellable(&pixels, crop, 768, 1024, &cancellation).unwrap();
+    assert_image(&parallel, &serial);
+
+    let cancelled = AtomicBool::new(true);
+    assert!(resize_cancellable(&pixels, crop, 768, 1024, &RenderCancellation::for_flag(&cancelled)).is_none());
+}

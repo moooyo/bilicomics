@@ -468,6 +468,14 @@ impl<'a> RenderCancellation<'a> {
 
     fn is_enabled(&self) -> bool { self.flag.is_some() }
 
+    /// Return the underlying atomic flag only when no synchronous test probe is
+    /// attached, allowing safe multi-threaded stripe execution in production.
+    fn parallel_flag(&self) -> Option<&'a AtomicBool> {
+        #[cfg(test)]
+        if self.probe.is_some() { return None; }
+        self.flag
+    }
+
     fn is_cancelled(&self, _work: RenderWork, _completed: usize) -> bool {
         #[cfg(test)]
         if let Some(probe) = self.probe { probe(_work, _completed); }

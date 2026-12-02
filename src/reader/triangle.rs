@@ -4,10 +4,11 @@
 //! separable filter (see `vendor/image-triangle-reference-0.25.10/`), quantized
 //! to exact-sum Q15 (`32768`) integer weights with a Q7 (`u16`) vertical
 //! intermediate. Uniform colors map identically (`0..=255`), every pixel stays
-//! within 1 LSB of the f32 reference, and all planned, fallback, and
-//! cancellable paths produce bit-for-bit identical output.
+//! within 1 LSB of the f32 reference, and all planned, fallback, single-thread,
+//! multi-thread, and cancellable paths produce bit-for-bit identical output.
 
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use image::{GenericImageView, GrayImage, imageops::FilterType};
 
@@ -19,6 +20,10 @@ const VERT_ROUND: u32 = 1 << 7;
 const VERT_SHIFT: u32 = 8;
 const HORIZ_ROUND: u32 = 1 << 21;
 const HORIZ_SHIFT: u32 = 22;
+// Engage 2-thread row striping only for full-screen-class frames so small crops
+// and thumbnails pay zero thread-spawn overhead.
+const PARALLEL_MIN_PIXELS: u64 = 512 * 1024;
+const PARALLEL_MIN_HEIGHT: u32 = 128;
 
 // Element capacities of the two retained plan vectors, not allocator overhead
 // or the source, vertical row/fallback matrix and output pixel buffers.
@@ -65,7 +70,7 @@ fn resize_with_plan_budget(source: &GrayImage, crop: SourceRect, width: u32, hei
     let output_stride = width as usize;
     if let Some(plan) = plan {
         if let Some(mut row) = try_row_buffer(intermediate_stride) {
-            let fast3 = plan.build_fast3(intermediate_stride);
+            let fast = plan.build_fast(intermediate_stride);
             let mut output = view.buffer_with_dimensions(width, height);
             let output_pixels: &mut [u8] = output.as_mut();
             let mut weights = Vec::new();
@@ -76,11 +81,7 @@ fn resize_with_plan_budget(source: &GrayImage, crop: SourceRect, width: u32, hei
                 write_vertical_row(source_pixels, source_stride, source_start, &weights, &mut row);
                 let output_row = output_y as usize * output_stride;
                 let out_slice = &mut output_pixels[output_row..output_row + output_stride];
-                if let Some(cols) = fast3.as_deref() {
-                    write_horizontal_fast3(&row, cols, out_slice);
-                } else {
-                    write_horizontal_row(&row, &plan, out_slice);
-                }
+                write_horizontal_planned(&row, &plan, fast.as_ref(), out_slice);
             }
             return output;
         }
@@ -165,9 +166,21 @@ fn resize_cancellable_with_plan_budget(source: &GrayImage, crop: SourceRect, wid
     let output_stride = width as usize;
     if let Some(plan) = plan {
         if let Some(mut row) = try_row_buffer(intermediate_stride) {
-            let fast3 = plan.build_fast3(intermediate_stride);
+            let fast = plan.build_fast(intermediate_stride);
             let mut output = view.buffer_with_dimensions(width, height);
             let output_pixels: &mut [u8] = output.as_mut();
+            if height >= PARALLEL_MIN_HEIGHT
+                && u64::from(width) * u64::from(height) >= PARALLEL_MIN_PIXELS
+                && let Some(flag) = cancellation.parallel_flag()
+                && let Some(row_b) = try_row_buffer(intermediate_stride)
+            {
+                let ok = render_stripes_parallel(
+                    source_pixels, source_stride, crop_x, crop_y, &vertical,
+                    &plan, fast.as_ref(), output_stride, height,
+                    row, row_b, output_pixels, flag,
+                );
+                return (ok && !flag.load(Ordering::Acquire)).then_some(output);
+            }
             let mut weights = Vec::new();
             let mut scratch = Vec::new();
             for output_y in 0..height {
@@ -177,11 +190,11 @@ fn resize_cancellable_with_plan_budget(source: &GrayImage, crop: SourceRect, wid
                     &mut row, output_y as usize * intermediate_stride, cancellation)?;
                 let output_row = output_y as usize * output_stride;
                 let out_slice = &mut output_pixels[output_row..output_row + output_stride];
-                if let Some(cols) = fast3.as_deref() {
+                if let Some(fast) = fast.as_ref() {
                     for first_x in (0..output_stride).step_by(RENDER_PIXEL_BLOCK) {
                         if cancellation.is_cancelled(RenderWork::ResizeHorizontal, output_row + first_x) { return None; }
                         let end_x = (first_x + RENDER_PIXEL_BLOCK).min(output_stride);
-                        write_horizontal_fast3(&row, &cols[first_x..end_x], &mut out_slice[first_x..end_x]);
+                        write_horizontal_fast_span(&row, fast, first_x, end_x, &mut out_slice[first_x..end_x]);
                     }
                     continue;
                 }
@@ -192,20 +205,7 @@ fn resize_cancellable_with_plan_budget(source: &GrayImage, crop: SourceRect, wid
                     for x in first_x..end_x {
                         let column = &plan.columns[x];
                         let len = column.length;
-                        let total = if len == 2 {
-                            let f = column.first;
-                            let o = column.offset;
-                            u32::from(row[f]) * u32::from(coeffs[o])
-                                + u32::from(row[f + 1]) * u32::from(coeffs[o + 1])
-                        } else if len == 3 {
-                            let f = column.first;
-                            let o = column.offset;
-                            u32::from(row[f]) * u32::from(coeffs[o])
-                                + u32::from(row[f + 1]) * u32::from(coeffs[o + 1])
-                                + u32::from(row[f + 2]) * u32::from(coeffs[o + 2])
-                        } else if len == 1 {
-                            u32::from(row[column.first]) * u32::from(coeffs[column.offset])
-                        } else if len > WEIGHT_BLOCK {
+                        let total = if len > WEIGHT_BLOCK {
                             accumulate_long_q15(
                                 &row[column.first..column.first + len],
                                 &coeffs[column.offset..column.offset + len],
@@ -264,6 +264,47 @@ fn resize_cancellable_with_plan_budget(source: &GrayImage, crop: SourceRect, wid
     Some(output)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_stripes_parallel(
+    source_pixels: &[u8],
+    source_stride: usize,
+    crop_x: usize,
+    crop_y: usize,
+    vertical: &Axis,
+    plan: &HorizontalPlan,
+    fast: Option<&FastHorizontal>,
+    output_stride: usize,
+    height: u32,
+    mut row_a: Vec<u16>,
+    mut row_b: Vec<u16>,
+    output_pixels: &mut [u8],
+    cancelled: &AtomicBool,
+) -> bool {
+    let mid = height / 2;
+    let (top_out, bot_out) = output_pixels.split_at_mut(mid as usize * output_stride);
+    let run_band = |start_y: u32, end_y: u32, row: &mut [u16], out: &mut [u8]| -> bool {
+        let mut weights = Vec::new();
+        let mut scratch = Vec::new();
+        for (local_y, output_y) in (start_y..end_y).enumerate() {
+            if local_y & 7 == 0 && cancelled.load(Ordering::Acquire) {
+                return false;
+            }
+            let first = vertical.weights(output_y, &mut weights, &mut scratch) as usize;
+            let source_start = (crop_y + first) * source_stride + crop_x;
+            write_vertical_row(source_pixels, source_stride, source_start, &weights, row);
+            let out_row = local_y * output_stride;
+            write_horizontal_planned(row, plan, fast, &mut out[out_row..out_row + output_stride]);
+        }
+        true
+    };
+    std::thread::scope(|scope| {
+        let bottom = scope.spawn(|| run_band(mid, height, &mut row_b, bot_out));
+        let top_ok = run_band(0, mid, &mut row_a, top_out);
+        let bot_ok = bottom.join().unwrap_or(false);
+        top_ok && bot_ok
+    })
+}
+
 fn try_row_buffer(width: usize) -> Option<Vec<u16>> {
     #[cfg(test)]
     if streaming_tests::row_reservation_fails() { return None; }
@@ -297,6 +338,20 @@ struct FastTap3 {
     w2: u16,
 }
 
+#[derive(Clone, Copy)]
+struct FastTap4 {
+    first: u32,
+    w0: u16,
+    w1: u16,
+    w2: u16,
+    w3: u16,
+}
+
+enum FastHorizontal {
+    Tap3(Vec<FastTap3>),
+    Tap4(Vec<FastTap4>),
+}
+
 #[inline]
 fn write_horizontal_fast3(row: &[u16], cols: &[FastTap3], output: &mut [u8]) {
     for (col, dst) in cols.iter().zip(output.iter_mut()) {
@@ -307,6 +362,37 @@ fn write_horizontal_fast3(row: &[u16], cols: &[FastTap3], output: &mut [u8]) {
                 + u32::from(r2) * u32::from(col.w2);
             *dst = finish_horizontal_u8(total);
         }
+    }
+}
+
+#[inline]
+fn write_horizontal_fast4(row: &[u16], cols: &[FastTap4], output: &mut [u8]) {
+    for (col, dst) in cols.iter().zip(output.iter_mut()) {
+        let f = col.first as usize;
+        if let Some(&[r0, r1, r2, r3]) = row.get(f..f + 4) {
+            let total = u32::from(r0) * u32::from(col.w0)
+                + u32::from(r1) * u32::from(col.w1)
+                + u32::from(r2) * u32::from(col.w2)
+                + u32::from(r3) * u32::from(col.w3);
+            *dst = finish_horizontal_u8(total);
+        }
+    }
+}
+
+#[inline]
+fn write_horizontal_fast_span(row: &[u16], fast: &FastHorizontal, first_x: usize, end_x: usize, output: &mut [u8]) {
+    match fast {
+        FastHorizontal::Tap3(cols) => write_horizontal_fast3(row, &cols[first_x..end_x], output),
+        FastHorizontal::Tap4(cols) => write_horizontal_fast4(row, &cols[first_x..end_x], output),
+    }
+}
+
+#[inline]
+fn write_horizontal_planned(row: &[u16], plan: &HorizontalPlan, fast: Option<&FastHorizontal>, output: &mut [u8]) {
+    match fast {
+        Some(FastHorizontal::Tap3(cols)) => write_horizontal_fast3(row, cols, output),
+        Some(FastHorizontal::Tap4(cols)) => write_horizontal_fast4(row, cols, output),
+        None => write_horizontal_row(row, plan, output),
     }
 }
 
@@ -334,29 +420,16 @@ fn write_horizontal_row(row: &[u16], plan: &HorizontalPlan, output: &mut [u8]) {
     let coeffs = plan.coefficients.as_slice();
     for (column, dst) in plan.columns.iter().zip(output.iter_mut()) {
         let len = column.length;
-        let total = if len == 2 {
-            let f = column.first;
-            let o = column.offset;
-            u32::from(row[f]) * u32::from(coeffs[o])
-                + u32::from(row[f + 1]) * u32::from(coeffs[o + 1])
-        } else if len == 3 {
-            let f = column.first;
-            let o = column.offset;
-            u32::from(row[f]) * u32::from(coeffs[o])
-                + u32::from(row[f + 1]) * u32::from(coeffs[o + 1])
-                + u32::from(row[f + 2]) * u32::from(coeffs[o + 2])
-        } else if len == 1 {
-            u32::from(row[column.first]) * u32::from(coeffs[column.offset])
-        } else {
-            accumulate_q15_row(
-                &row[column.first..column.first + len],
-                &coeffs[column.offset..column.offset + len],
-            )
-        };
+        let total = accumulate_q15_row(
+            &row[column.first..column.first + len],
+            &coeffs[column.offset..column.offset + len],
+        );
         *dst = finish_horizontal_u8(total);
     }
 }
 
+/// Fixed 8-lane chunked vertical kernels enable LLVM to emit ARMv7 NEON
+/// `vmovl.u8` + `vmull.u16` + `vmlal.u16` + `vrshrn.i32` in pure safe Rust.
 fn write_vertical_span(source: &[u8], source_stride: usize, source_start: usize,
     weights: &[u16], row: &mut [u16], first_x: usize, end_x: usize)
 {
@@ -366,7 +439,14 @@ fn write_vertical_span(source: &[u8], source_stride: usize, source_start: usize,
         [w0] => {
             let w0 = u32::from(*w0);
             let r0 = &source[source_start + first_x..source_start + first_x + len];
-            for (&s0, d) in r0.iter().zip(dst.iter_mut()) {
+            let mut c0 = r0.chunks_exact(8);
+            let mut cd = dst.chunks_exact_mut(8);
+            for (a0, d) in (&mut c0).zip(&mut cd) {
+                for i in 0..8 {
+                    d[i] = ((u32::from(a0[i]) * w0 + VERT_ROUND) >> VERT_SHIFT) as u16;
+                }
+            }
+            for (&s0, d) in c0.remainder().iter().zip(cd.into_remainder()) {
                 *d = ((u32::from(s0) * w0 + VERT_ROUND) >> VERT_SHIFT) as u16;
             }
         }
@@ -376,7 +456,15 @@ fn write_vertical_span(source: &[u8], source_stride: usize, source_start: usize,
             let s1 = s0 + source_stride;
             let r0 = &source[s0..s0 + len];
             let r1 = &source[s1..s1 + len];
-            for ((&p0, &p1), d) in r0.iter().zip(r1).zip(dst.iter_mut()) {
+            let mut c0 = r0.chunks_exact(8);
+            let mut c1 = r1.chunks_exact(8);
+            let mut cd = dst.chunks_exact_mut(8);
+            for ((a0, a1), d) in (&mut c0).zip(&mut c1).zip(&mut cd) {
+                for i in 0..8 {
+                    d[i] = ((u32::from(a0[i]) * w0 + u32::from(a1[i]) * w1 + VERT_ROUND) >> VERT_SHIFT) as u16;
+                }
+            }
+            for ((&p0, &p1), d) in c0.remainder().iter().zip(c1.remainder()).zip(cd.into_remainder()) {
                 *d = ((u32::from(p0) * w0 + u32::from(p1) * w1 + VERT_ROUND) >> VERT_SHIFT) as u16;
             }
         }
@@ -388,12 +476,54 @@ fn write_vertical_span(source: &[u8], source_stride: usize, source_start: usize,
             let r0 = &source[s0..s0 + len];
             let r1 = &source[s1..s1 + len];
             let r2 = &source[s2..s2 + len];
-            for (((&p0, &p1), &p2), d) in r0.iter().zip(r1).zip(r2).zip(dst.iter_mut()) {
+            let mut c0 = r0.chunks_exact(8);
+            let mut c1 = r1.chunks_exact(8);
+            let mut c2 = r2.chunks_exact(8);
+            let mut cd = dst.chunks_exact_mut(8);
+            for (((a0, a1), a2), d) in (&mut c0).zip(&mut c1).zip(&mut c2).zip(&mut cd) {
+                for i in 0..8 {
+                    d[i] = ((u32::from(a0[i]) * w0
+                        + u32::from(a1[i]) * w1
+                        + u32::from(a2[i]) * w2
+                        + VERT_ROUND) >> VERT_SHIFT) as u16;
+                }
+            }
+            for (((&p0, &p1), &p2), d) in c0.remainder().iter().zip(c1.remainder()).zip(c2.remainder()).zip(cd.into_remainder()) {
                 *d = ((u32::from(p0) * w0 + u32::from(p1) * w1 + u32::from(p2) * w2 + VERT_ROUND) >> VERT_SHIFT) as u16;
             }
         }
+        [w0, w1, w2, w3] => {
+            let (w0, w1, w2, w3) = (u32::from(*w0), u32::from(*w1), u32::from(*w2), u32::from(*w3));
+            let s0 = source_start + first_x;
+            let s1 = s0 + source_stride;
+            let s2 = s1 + source_stride;
+            let s3 = s2 + source_stride;
+            let r0 = &source[s0..s0 + len];
+            let r1 = &source[s1..s1 + len];
+            let r2 = &source[s2..s2 + len];
+            let r3 = &source[s3..s3 + len];
+            let mut c0 = r0.chunks_exact(8);
+            let mut c1 = r1.chunks_exact(8);
+            let mut c2 = r2.chunks_exact(8);
+            let mut c3 = r3.chunks_exact(8);
+            let mut cd = dst.chunks_exact_mut(8);
+            for ((((a0, a1), a2), a3), d) in (&mut c0).zip(&mut c1).zip(&mut c2).zip(&mut c3).zip(&mut cd) {
+                for i in 0..8 {
+                    d[i] = ((u32::from(a0[i]) * w0
+                        + u32::from(a1[i]) * w1
+                        + u32::from(a2[i]) * w2
+                        + u32::from(a3[i]) * w3
+                        + VERT_ROUND) >> VERT_SHIFT) as u16;
+                }
+            }
+            for ((((&p0, &p1), &p2), &p3), d) in c0.remainder().iter().zip(c1.remainder())
+                .zip(c2.remainder()).zip(c3.remainder()).zip(cd.into_remainder())
+            {
+                *d = ((u32::from(p0) * w0 + u32::from(p1) * w1 + u32::from(p2) * w2
+                    + u32::from(p3) * w3 + VERT_ROUND) >> VERT_SHIFT) as u16;
+            }
+        }
         _ => {
-            // Sequential row-major accumulation over each source row for cache locality.
             let mut acc = [0u32; RENDER_PIXEL_BLOCK];
             let mut sub_start = 0;
             while sub_start < len {
@@ -538,38 +668,53 @@ impl HorizontalPlan {
         PlanBuild::Ready(plan)
     }
 
-    fn build_fast3(&self, row_len: usize) -> Option<Vec<FastTap3>> {
-        if row_len < 3 || !self.columns.iter().all(|c| c.length <= 3) {
-            return None;
+    fn build_fast(&self, row_len: usize) -> Option<FastHorizontal> {
+        let max_len = self.columns.iter().map(|c| c.length).max().unwrap_or(0);
+        if max_len <= 3 && row_len >= 3 {
+            let mut cols = Vec::new();
+            cols.try_reserve_exact(self.columns.len()).ok()?;
+            let max_first = row_len - 3;
+            for c in &self.columns {
+                let w = &self.coefficients[c.offset..c.offset + c.length];
+                let (first, p) = pad_taps::<3>(c.first, max_first, w);
+                cols.push(FastTap3 { first: first as u32, w0: p[0], w1: p[1], w2: p[2] });
+            }
+            Some(FastHorizontal::Tap3(cols))
+        } else if max_len <= 4 && row_len >= 4 {
+            let mut cols = Vec::new();
+            cols.try_reserve_exact(self.columns.len()).ok()?;
+            let max_first = row_len - 4;
+            for c in &self.columns {
+                let w = &self.coefficients[c.offset..c.offset + c.length];
+                let (first, p) = pad_taps::<4>(c.first, max_first, w);
+                cols.push(FastTap4 { first: first as u32, w0: p[0], w1: p[1], w2: p[2], w3: p[3] });
+            }
+            Some(FastHorizontal::Tap4(cols))
+        } else {
+            None
         }
-        let mut cols = Vec::new();
-        cols.try_reserve_exact(self.columns.len()).ok()?;
-        let max_first = row_len - 3;
-        for c in &self.columns {
-            let w = &self.coefficients[c.offset..c.offset + c.length];
-            let (first, w0, w1, w2) = if c.first <= max_first {
-                (
-                    c.first,
-                    w.first().copied().unwrap_or(0),
-                    w.get(1).copied().unwrap_or(0),
-                    w.get(2).copied().unwrap_or(0),
-                )
-            } else {
-                let shift = c.first - max_first;
-                let mut padded = [0u16; 3];
-                for (i, &val) in w.iter().enumerate() {
-                    padded[shift + i] = val;
-                }
-                (max_first, padded[0], padded[1], padded[2])
-            };
-            cols.push(FastTap3 { first: first as u32, w0, w1, w2 });
-        }
-        Some(cols)
     }
 
     #[cfg(test)]
     fn weights(&self, column: &HorizontalColumn) -> &[u16] {
         &self.coefficients[column.offset..column.offset + column.length]
+    }
+}
+
+#[inline]
+fn pad_taps<const N: usize>(first: usize, max_first: usize, weights: &[u16]) -> (usize, [u16; N]) {
+    let mut padded = [0u16; N];
+    if first <= max_first {
+        for (i, &val) in weights.iter().enumerate() {
+            padded[i] = val;
+        }
+        (first, padded)
+    } else {
+        let shift = first - max_first;
+        for (i, &val) in weights.iter().enumerate() {
+            padded[shift + i] = val;
+        }
+        (max_first, padded)
     }
 }
 

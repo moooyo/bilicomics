@@ -1,2 +1,7 @@
 [build]
 jobs = 12
+
+# All supported Kindle targets (PW5/PW6/Scribe/Scribe2025) use Cortex-A53/A55
+# SoCs with ARMv7 NEON; enable NEON vectorization for resize, JPEG, and dither.
+[target.armv7-unknown-linux-musleabihf]
+rustflags = ["-C", "target-feature=+neon"]
