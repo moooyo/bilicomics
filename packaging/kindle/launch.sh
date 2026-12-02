@@ -117,11 +117,14 @@ export BILICOMICS_APPROVED_PROFILE BILICOMICS_APPROVED_FIRMWARE
 [ -c /dev/fb0 ] || fail 'The framebuffer is unavailable.'
 [ -r /dev/fb0 ] && [ -w /dev/fb0 ] || fail 'Framebuffer read/write access is required.'
 
-mkdir -p "$DATA_DIR/logs" "$DATA_DIR/fonts"
+[ -d "$DATA_DIR/logs" ] && [ -d "$DATA_DIR/fonts" ] || mkdir -p "$DATA_DIR/logs" "$DATA_DIR/fonts"
 
 # Ordinary admission returns before the independent worker takes the display.
 if [ "${1:-}" != '--detached' ]; then
-    SCRIPT_PATH=$(CDPATH= cd "$(dirname "$0")" && pwd)/$(basename "$0")
+    case "$0" in
+        /*) SCRIPT_PATH=$0 ;;
+        *) SCRIPT_PATH=$(CDPATH= cd "$(dirname "$0")" && pwd)/$(basename "$0") ;;
+    esac
     export BILICOMICS_HOME
     if [ "${1:-}" = '--library' ]; then
         command -v setsid >/dev/null 2>&1 || fail 'Library admission requires an independent worker session.'
@@ -346,7 +349,7 @@ log_sink_is_owned() {
         [ "$PROCESS_GROUP:$PROCESS_SESSION" = "$1:$1" ]
 }
 
-start_log_sink() {
+launch_log_sink() {
     log_name=$1
     log_path=$DATA_DIR/logs/$log_name.log
     log_remaining=0
@@ -410,9 +413,21 @@ start_log_sink() {
     ' sh "$LOCK_DIR/log-$log_name-pipe" "$log_path" "$log_expected" "$log_remaining" \
         "$LOCK_DIR/log-$log_name-ready" "$APP_GENERATION:$LAUNCH_TOKEN" "$LOCK_DIR/log-$log_name-quota" "$log_name" "$LOCK_DIR" \
         >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- &
-    log_pid=$!
-    log_birth=''
-    log_checks=100
+    case "$log_name" in
+        launcher) LAUNCHER_LOG_PID=$!; LAUNCHER_LOG_BIRTH='' ;;
+        application) APPLICATION_LOG_PID=$!; APPLICATION_LOG_BIRTH='' ;;
+    esac
+}
+
+await_log_sink() {
+    log_name=$1
+    case "$log_name" in
+        launcher) log_pid=$LAUNCHER_LOG_PID; log_birth=$LAUNCHER_LOG_BIRTH ;;
+        application) log_pid=$APPLICATION_LOG_PID; log_birth=$APPLICATION_LOG_BIRTH ;;
+        *) return 1 ;;
+    esac
+    log_ready=''
+    log_checks=500
     while [ "$log_checks" -gt 0 ]; do
         if read_process "$log_pid" 2>/dev/null && [ "$PROCESS_PARENT" = "$$" ]; then
             if [ -z "$log_birth" ]; then log_birth=$PROCESS_BIRTH; fi
@@ -421,7 +436,7 @@ start_log_sink() {
             if [ "$PROCESS_GROUP:$PROCESS_SESSION" = "$log_pid:$log_pid" ]; then
                 log_ready=''
                 if [ -r "$LOCK_DIR/log-$log_name-ready" ]; then
-                    log_ready=$(cat "$LOCK_DIR/log-$log_name-ready" 2>/dev/null || :)
+                    IFS= read -r log_ready <"$LOCK_DIR/log-$log_name-ready" 2>/dev/null || log_ready=''
                 fi
                 case "$log_ready" in
                     "$APP_GENERATION:$LAUNCH_TOKEN:$log_pid:ok"|"$APP_GENERATION:$LAUNCH_TOKEN:$log_pid:discard") break ;;
@@ -429,7 +444,7 @@ start_log_sink() {
             fi
         fi
         log_checks=$((log_checks - 1))
-        usleep 10000
+        usleep 2000
     done
     case "$log_name" in
         launcher) LAUNCHER_LOG_PID=$log_pid; LAUNCHER_LOG_BIRTH=$log_birth ;;
@@ -442,6 +457,10 @@ start_log_sink() {
         "$APP_GENERATION:$LAUNCH_TOKEN:$log_pid:ok"|"$APP_GENERATION:$LAUNCH_TOKEN:$log_pid:discard") return 0 ;;
     esac
     return 1
+}
+
+start_log_sink() {
+    launch_log_sink "$1" && await_log_sink "$1"
 }
 
 ensure_log_sinks() {
@@ -491,7 +510,7 @@ stop_log_sink() {
     [ -z "$1" ] || wait "$1" 2>/dev/null || :
 }
 
-start_logging() {
+prepare_logging() {
     [ ! -L "$DATA_DIR/logs" ] && [ -d "$DATA_DIR/logs" ] || return 1
     prepare_log launcher && prepare_log application || return 1
     mkfifo "$LOCK_DIR/log-launcher-pipe" "$LOCK_DIR/log-application-pipe" || return 1
@@ -499,9 +518,17 @@ start_logging() {
     # deliver SIGPIPE to the App; the event/cleanup path restarts its drain.
     exec 5<>"$LOCK_DIR/log-launcher-pipe"
     exec 6<>"$LOCK_DIR/log-application-pipe"
-    start_log_sink launcher && start_log_sink application || return 1
+    launch_log_sink launcher && launch_log_sink application || return 1
+}
+
+finish_logging() {
+    await_log_sink launcher && await_log_sink application || return 1
     exec 1>&5 2>&5
     LOG_OUTPUT_OPEN=1
+}
+
+start_logging() {
+    prepare_logging && finish_logging
 }
 
 stop_logging() {
@@ -830,11 +857,7 @@ native_startup_snapshot() {
         startup_checks=$((startup_checks - 1))
         if [ "$startup_attached" -eq 1 ]; then
             startup_post_attach_polls=$((startup_post_attach_polls + 1))
-            if [ "$startup_post_attach_polls" -le 8 ]; then
-                startup_snapshot_pause 10000 || break
-            else
-                startup_snapshot_pause 3000 || break
-            fi
+            startup_snapshot_pause 2000 || break
         else
             startup_snapshot_pause 2000 || break
         fi
@@ -1075,7 +1098,11 @@ queue_native_notice() {
         printf '%s\n' "$1" >&4
     ) &
     NATIVE_NOTICE_PID=$!
-    NATIVE_NOTICE_BIRTH=$(process_birth "$NATIVE_NOTICE_PID" 2>/dev/null || :)
+    if read_process "$NATIVE_NOTICE_PID" 2>/dev/null && [ "$PROCESS_PARENT" = "$$" ]; then
+        NATIVE_NOTICE_BIRTH=$PROCESS_BIRTH
+    else
+        NATIVE_NOTICE_BIRTH=''
+    fi
 }
 
 signal_recorded_child() {
@@ -1316,7 +1343,12 @@ observe_power() {
         wrapper_pid=$$
         trap - 0 HUP INT TERM
         gate_checks=1000
-        while [ "$(cat "$directory/observer-go" 2>/dev/null || :)" != "$generation:$token:$wrapper_pid" ]; do
+        while :; do
+            go_record=''
+            if [ -r "$directory/observer-go" ]; then
+                IFS= read -r go_record <"$directory/observer-go" 2>/dev/null || go_record=''
+            fi
+            [ "$go_record" != "$generation:$token:$wrapper_pid" ] || break
             [ "$gate_checks" -gt 0 ] || exit 97
             gate_checks=$((gate_checks - 1))
             usleep 2000
@@ -1347,12 +1379,15 @@ observer_group_is_owned() {
     [ "$PROCESS_GROUP:$PROCESS_SESSION" = "$EVENT_SOURCE_PID:$EVENT_SOURCE_PID" ]
 }
 
-start_observer() {
+launch_observer() {
     observe_power &
     EVENT_SOURCE_PID=$!
     EVENT_SOURCE_BIRTH=''
+}
+
+await_observer_owned() {
     # Preserve the two-second sleep budget while admitting ownership sooner.
-    observer_checks=400
+    observer_checks=1000
     while [ "$observer_checks" -gt 0 ]; do
         if [ -z "$EVENT_SOURCE_BIRTH" ] && read_process "$EVENT_SOURCE_PID" 2>/dev/null && [ "$PROCESS_PARENT" = "$$" ]; then
             EVENT_SOURCE_BIRTH=$PROCESS_BIRTH
@@ -1365,14 +1400,18 @@ start_observer() {
             return 0
         fi
         observer_checks=$((observer_checks - 1))
-        usleep 5000 || return 1
+        usleep 2000 || return 1
     done
     return 1
 }
 
+start_observer() {
+    launch_observer && await_observer_owned
+}
+
 wait_for_observer_settle() {
     settle_prefix=$LOCK_DIR/observer-settled.$APP_GENERATION.$LAUNCH_TOKEN.$EVENT_SOURCE_PID
-    settle_checks=600
+    settle_checks=1500
     while [ "$settle_checks" -gt 0 ] && observer_group_is_owned; do
         case "$PROCESS_STATE" in Z|X) return 1 ;; esac
         [ ! -e "$settle_prefix.failed" ] && [ ! -L "$settle_prefix.failed" ] || return 1
@@ -1387,7 +1426,7 @@ wait_for_observer_settle() {
             return 0
         fi
         settle_checks=$((settle_checks - 1))
-        usleep 5000 || return 1
+        usleep 2000 || return 1
     done
     return 1
 }
@@ -1765,9 +1804,12 @@ exec 3<>"$LOCK_DIR/power-events"
 EVENT_FD_OPEN=1
 exec 4<>"$LOCK_DIR/power-control"
 CONTROL_FD_OPEN=1
+launch_observer
+logging_prepared=0
+if prepare_logging; then logging_prepared=1; fi
 observer_started=0
-if start_observer; then observer_started=1; fi
-start_logging || fail 'Production log preparation or bounded output setup failed.'
+if await_observer_owned; then observer_started=1; fi
+[ "$logging_prepared" -eq 1 ] && finish_logging || fail 'Production log preparation or bounded output setup failed.'
 [ "$observer_started" -eq 1 ] || fail 'Power event observer ownership could not be established.'
 launch_trace startup_logging_ready
 # The pure-Rust D-Bus power observer completes AddMatch subscription and probes
@@ -1783,7 +1825,7 @@ launch_trace startup_sample_ready
 publish_native_epdc_mode native-epdc-mode || fail 'The startup display snapshot is unavailable.'
 # The startup snapshot receiver already published and verified the portrait sidecar.
 [ -f "$LOCK_DIR/native-portrait-orientation" ] && [ ! -L "$LOCK_DIR/native-portrait-orientation" ] || fail 'The startup portrait calibration is unavailable.'
-queue_native_notice "_bilicomics_start_ready $APP_GENERATION $LAUNCH_TOKEN"
+printf '%s\n' "_bilicomics_start_ready $APP_GENERATION $LAUNCH_TOKEN" >&4
 
 while IFS= read -r power_event <&3; do
     ensure_log_sinks || fail 'The bounded production log drain could not be restored.'
