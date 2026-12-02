@@ -67,6 +67,14 @@ impl ShelfRenderTrace {
         }
     }
 
+    /// Read-only check for whether the current scene is an armed startup Shelf
+    /// frame. Unlike `candidate()`, this never advances `sequence` or retires
+    /// the trace.
+    pub(crate) fn is_shelf_scene_pending(&self) -> bool {
+        self.sequence.get().is_some()
+            && matches!((self.scene)(), ShelfRenderScene::Shelf(_))
+    }
+
     pub(crate) fn candidate(&self) -> Option<ShelfRenderCandidate> {
         let render_sequence = self.sequence.get()?.checked_add(1)?;
         match (self.scene)() {
@@ -227,6 +235,27 @@ mod tests {
         scene.set(ShelfRenderScene::Shelf(ShelfState::Ready));
         trace.emit(stale);
         assert!(trace.candidate().is_none());
+    }
+
+    #[test]
+    fn read_only_shelf_scene_check_does_not_advance_sequence_or_retire_trace() {
+        let scene = Rc::new(Cell::new(ShelfRenderScene::Other));
+        let current = scene.clone();
+        let output = Rc::new(Cell::new(None));
+        let sink = output.clone();
+        let trace = ShelfRenderTrace::new(move || current.get(), move |sample| sink.set(Some(sample)));
+        assert!(!trace.is_shelf_scene_pending());
+        scene.set(ShelfRenderScene::Booting);
+        assert!(!trace.is_shelf_scene_pending());
+        scene.set(ShelfRenderScene::Shelf(ShelfState::Ready));
+        assert!(trace.is_shelf_scene_pending());
+        assert!(trace.is_shelf_scene_pending());
+        let candidate = trace.candidate().unwrap();
+        let sample = candidate.rendered(Some(50), ShelfRenderOrder::PrivateRenderFirst);
+        assert_eq!(sample.render_sequence, 1);
+        trace.emit(sample);
+        assert_eq!(output.get(), Some(sample));
+        assert!(!trace.is_shelf_scene_pending());
     }
 
     #[test]

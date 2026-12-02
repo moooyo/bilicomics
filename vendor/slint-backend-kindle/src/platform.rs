@@ -539,19 +539,17 @@ impl Platform for KindlePlatform {
             let pixel_count = panel_width as usize * panel_height as usize;
             let effective_rotation = (applied_rotation + render_offset) % 360;
             let (direct_revision, direct_candidate) = self.direct_reader_frame.snapshot();
-            let direct_gray = (!use_rgb
-                && !initial_fill
-                && sleep_token.is_none()
-                && !dithering_changed
-                && matches!(effective_rotation, 0 | 180)
-                && self.lifecycle.shelf_render_candidate().is_none())
-                .then_some(direct_candidate)
-                .flatten()
-                .filter(|frame| {
-                    frame.width == panel_width
-                        && frame.height == panel_height
-                        && frame.luma.len() == pixel_count
-                });
+            let direct_gray = direct_candidate.filter(|frame| {
+                !use_rgb
+                    && !initial_fill
+                    && sleep_token.is_none()
+                    && !dithering_changed
+                    && matches!(effective_rotation, 0 | 180)
+                    && frame.width == panel_width
+                    && frame.height == panel_height
+                    && frame.luma.len() == pixel_count
+                    && !self.lifecycle.shelf_render_scene_pending()
+            });
             let use_direct_gray = direct_gray.is_some();
             let direct_frame_changed = use_direct_gray && direct_revision != last_direct_revision;
             let left_direct_gray = !initial_fill && !use_direct_gray && last_render_was_direct_gray;

@@ -810,6 +810,13 @@ impl DisplayLifecycleHandle {
         }
     }
 
+    pub(crate) fn shelf_render_scene_pending(&self) -> bool {
+        self.inner
+            .shelf_render_trace
+            .get()
+            .is_some_and(ShelfRenderTrace::is_shelf_scene_pending)
+    }
+
     pub(crate) fn shelf_render_candidate(&self) -> Option<ShelfRenderCandidate> {
         self.inner.shelf_render_trace.get()?.candidate()
     }
