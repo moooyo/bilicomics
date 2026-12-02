@@ -6,7 +6,7 @@
 
 use std::io::Cursor;
 
-use image::{DynamicImage, RgbImage};
+use image::{DynamicImage, GrayImage, RgbImage};
 use zune_core::{colorspace::ColorSpace, options::DecoderOptions};
 use zune_jpeg::{JpegDecoder, errors::DecodeErrors};
 
@@ -240,10 +240,11 @@ pub(super) fn decode_jpeg(bytes: &[u8]) -> Result<DynamicImage> {
         .expect("an uncancelled JPEG decode must not return cancellation"))
 }
 
-fn strict_options() -> DecoderOptions {
+fn strict_options(single_component: bool) -> DecoderOptions {
+    let space = if single_component { ColorSpace::Luma } else { ColorSpace::RGB };
     DecoderOptions::default().set_strict_mode(true)
         .set_max_width(u16::MAX as usize).set_max_height(u16::MAX as usize)
-        .jpeg_set_out_colorspace(ColorSpace::RGB)
+        .jpeg_set_out_colorspace(space)
 }
 
 /// Preserve the existing proof policy without running CPU IDCT. A separate
@@ -254,8 +255,10 @@ pub(super) fn validated_header_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
     if frame.allocation_budget(bytes.len())? > MAX_DECODE_ALLOCATION {
         return Err(Fault::resource("jpeg_decode_allocation_limit"));
     }
+    let single_component = frame.components.len() == 1;
+    let channels = if single_component { 1u64 } else { 3u64 };
     let mut input = Cursor::new(bytes);
-    let mut decoder = JpegDecoder::new_with_options(&mut input, strict_options());
+    let mut decoder = JpegDecoder::new_with_options(&mut input, strict_options(single_component));
     decoder.decode_headers().map_err(decoder_fault)?;
     if decoder.dimensions() != Some((frame.width as usize, frame.height as usize)) {
         return Err(Fault::corrupt("jpeg_geometry_changed"));
@@ -264,7 +267,7 @@ pub(super) fn validated_header_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
         return Err(Fault::unsupported("jpeg_header_components_unsupported"));
     }
     let length = decoder.output_buffer_size().ok_or_else(|| Fault::resource("jpeg_decode_allocation_limit"))?;
-    if length as u64 != u64::from(frame.width) * u64::from(frame.height) * 3
+    if length as u64 != u64::from(frame.width) * u64::from(frame.height) * channels
         || length as u64 > MAX_DECODE_ALLOCATION {
         return Err(Fault::resource("jpeg_decode_allocation_limit"));
     }
@@ -281,14 +284,17 @@ pub(super) fn decode_jpeg_cancellable(bytes: &[u8], is_cancelled: &dyn Fn() -> b
         return Err(Fault::resource("jpeg_decode_allocation_limit"));
     }
     if is_cancelled() { return Ok(None); }
+    let single_component = frame.components.len() == 1;
+    let channels = if single_component { 1u64 } else { 3u64 };
+    let expected_space = if single_component { ColorSpace::Luma } else { ColorSpace::RGB };
     let mut input = Cursor::new(bytes);
-    let mut decoder = JpegDecoder::new_with_options(&mut input, strict_options());
+    let mut decoder = JpegDecoder::new_with_options(&mut input, strict_options(single_component));
     decoder.decode_headers().map_err(decoder_fault)?;
     if decoder.dimensions() != Some((frame.width as usize, frame.height as usize)) {
         return Err(Fault::corrupt("jpeg_geometry_changed"));
     }
     let length = decoder.output_buffer_size().ok_or_else(|| Fault::resource("jpeg_decode_allocation_limit"))?;
-    if length as u64 != u64::from(frame.width) * u64::from(frame.height) * 3
+    if length as u64 != u64::from(frame.width) * u64::from(frame.height) * channels
         || length as u64 > MAX_DECODE_ALLOCATION {
         return Err(Fault::resource("jpeg_decode_allocation_limit"));
     }
@@ -298,12 +304,18 @@ pub(super) fn decode_jpeg_cancellable(bytes: &[u8], is_cancelled: &dyn Fn() -> b
     pixels.resize(length, 0);
     decoder.decode_into(&mut pixels).map_err(decoder_fault)?;
     if is_cancelled() { return Ok(None); }
-    if decoder.output_colorspace() != Some(ColorSpace::RGB) {
+    if decoder.output_colorspace() != Some(expected_space) {
         return Err(Fault::unsupported("jpeg_output_colorspace_unsupported"));
     }
     drop(decoder);
     if input.position() != bytes.len() as u64 { return Err(Fault::corrupt("jpeg_unconsumed_data")); }
-    let image = RgbImage::from_raw(frame.width, frame.height, pixels)
-        .ok_or_else(|| Fault::unsupported("jpeg_decoder_output_invalid"))?;
-    Ok(Some(DynamicImage::ImageRgb8(image)))
+    if single_component {
+        let image = GrayImage::from_raw(frame.width, frame.height, pixels)
+            .ok_or_else(|| Fault::unsupported("jpeg_decoder_output_invalid"))?;
+        Ok(Some(DynamicImage::ImageLuma8(image)))
+    } else {
+        let image = RgbImage::from_raw(frame.width, frame.height, pixels)
+            .ok_or_else(|| Fault::unsupported("jpeg_decoder_output_invalid"))?;
+        Ok(Some(DynamicImage::ImageRgb8(image)))
+    }
 }

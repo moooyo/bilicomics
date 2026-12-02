@@ -55,6 +55,20 @@ const fn bayer_rank(x: usize, y: usize) -> usize {
     rank
 }
 
+pub(crate) const BAYER8_TABLES: [[u8; 256]; 64] = tone_tables();
+
+const fn make_off_table() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut value = 0;
+    while value < 256 {
+        table[value] = (((value as u16 + 8) / 17) * 17) as u8;
+        value += 1;
+    }
+    table
+}
+
+pub(crate) const OFF_TABLE: [u8; 256] = make_off_table();
+
 const fn tone_tables() -> [[u8; 256]; 64] {
     let mut tables = [[0; 256]; 64];
     let mut phase = 0;

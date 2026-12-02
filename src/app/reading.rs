@@ -22,7 +22,7 @@ use crate::{
     downloads::{DownloadEvent, DownloadEventKind, DownloadRequest, LocalPageResolver},
     i18n,
     performance::{Operation, Span},
-    platform::{ReaderRefreshScene, RefreshKind, RefreshPlan, RefreshReason, RefreshRect},
+    platform::{DirectReaderFrame, ReaderRefreshScene, RefreshKind, RefreshPlan, RefreshReason, RefreshRect},
     reader::{DisplayMode, FitMode, NormalizedRect, PageDirection, ReaderCore, ReaderMove, ReaderSettings,
         RenderedLumaPage, SpatialDither, Viewport},
     source::ErrorKind,
@@ -127,6 +127,7 @@ pub(super) struct ReadingState {
     performance_presented: Option<Operation>,
     performance_model_id: Option<u64>,
     page: slint::Image,
+    page_raster: Option<Raster>,
     second_page: slint::Image,
     overview: slint::Image,
     metadata: FrameMetadata,
@@ -183,7 +184,7 @@ impl ReadingState {
             next_frame_waiting_for_idle: false, cover_activity_version: 0, cover_presented_version: 0,
             queued: VecDeque::new(), performance_request: None,
             performance_presented: None, performance_model_id: None,
-            page: slint::Image::default(), second_page: slint::Image::default(), overview: slint::Image::default(),
+            page: slint::Image::default(), page_raster: None, second_page: slint::Image::default(), overview: slint::Image::default(),
             metadata: FrameMetadata::default(), loading: true, error: None, menu: false, sheet: String::new(),
             directory: ChapterDirectory::default(),
             guidance, paged_anchor: None, demo_strip: false, history_sent: false, last_dark_fraction: None,
@@ -221,16 +222,29 @@ impl ReadingState {
         }
     }
 
+    fn has_presented_page(&self) -> bool {
+        self.page_raster.is_some() || self.page.size().width > 0
+    }
+
+    fn page_dimensions(&self) -> (u32, u32) {
+        if let Some(raster) = self.page_raster.as_ref() {
+            (raster.width, raster.height)
+        } else {
+            let size = self.page.size();
+            (size.width, size.height)
+        }
+    }
+
     fn retain_frame_during_preparation(&self) -> bool {
         self.presented_core.as_ref().is_some_and(|core| !core.is_transition())
-            && self.page.size().width > 0 && self.missing_pages.is_empty()
+            && self.has_presented_page() && self.missing_pages.is_empty()
             && self.error.is_none()
     }
 
     fn displayed_dither_settings(&self) -> Option<&ReaderSettings> {
         let core = self.presented_core.as_ref()?;
         let expired = self.episode().is_some_and(|episode| !episode.readable_at(now()));
-        if core.is_transition() || self.page.size().width == 0 || expired
+        if core.is_transition() || !self.has_presented_page() || expired
             || self.error.is_some() && !self.loading
             || self.loading && !self.retain_frame_during_preparation() { return None; }
         Some(core.settings())
@@ -247,17 +261,21 @@ impl ReadingState {
             && self.render_started.is_some_and(|started| started.elapsed() >= Duration::from_millis(600))
     }
 
-    fn refresh_scene(&self) -> ReaderRefreshScene {
-        let Some(core) = self.presented_core.as_ref() else { return ReaderRefreshScene::Normal; };
-        if !core.settings().fast_mode { return ReaderRefreshScene::Normal; }
+    fn unobstructed_content_scene(&self) -> bool {
+        let Some(core) = self.presented_core.as_ref() else { return false; };
         let expired = self.episode().is_some_and(|episode| !episode.readable_at(now()));
         let loading_overlay = self.loading && (!self.retain_frame_during_preparation() || self.preparation_feedback_due());
         let guidance = self.guidance && !self.loading && self.error.is_none();
         let error = expired || self.error.is_some() && !self.loading;
-        if core.is_transition() || self.page.size().width == 0 || self.menu || !self.sheet.is_empty()
-            || guidance || error || loading_overlay {
-            ReaderRefreshScene::FastOverlay
-        } else { ReaderRefreshScene::FastContent }
+        !(core.is_transition() || !self.has_presented_page() || self.menu || !self.sheet.is_empty()
+            || guidance || error || loading_overlay)
+    }
+
+    fn refresh_scene(&self) -> ReaderRefreshScene {
+        let Some(core) = self.presented_core.as_ref() else { return ReaderRefreshScene::Normal; };
+        if !core.settings().fast_mode { return ReaderRefreshScene::Normal; }
+        if self.unobstructed_content_scene() { ReaderRefreshScene::FastContent }
+        else { ReaderRefreshScene::FastOverlay }
     }
 
     /// Cancel only the target actually owned by this render job. Notifications
@@ -688,9 +706,59 @@ impl App {
         else { scene }
     }
 
+    fn direct_reader_frame_eligible(&self) -> Option<DirectReaderFrame> {
+        if !self.platform.supports_direct_reader_frame()
+            || self.route != "reader"
+            || self.sleep_screen.active
+            || self.is_suspended()
+            || self.options.demo
+            || self.options.landscape
+        {
+            return None;
+        }
+        let state = self.reading.as_ref()?;
+        let core = state.presented_core.as_ref()?;
+        if core.is_spread() || state.presented_strip || !state.unobstructed_content_scene() {
+            return None;
+        }
+        let visible_global_overlay = self.ui.upgrade().map(|ui|
+            ui.global::<AuthModel>().get_net_visible() || !ui.global::<ShellModel>().get_toast().is_empty());
+        if reader_global_overlay_visible(visible_global_overlay, self.pending_network.is_some(),
+            self.toast_until.is_some_and(|until| until > Instant::now()))
+        {
+            return None;
+        }
+        let raster = state.page_raster.as_ref()?;
+        let luma = raster.pixels.luma_arc()?;
+        Some(DirectReaderFrame { width: raster.width, height: raster.height, luma })
+    }
+
     /// Keep processing attached to the pixels on screen, including retained
     /// frames while another setting or page is being prepared in a worker.
     pub(super) fn sync_presented_reader_dithering(&mut self) {
+        let direct_frame = self.direct_reader_frame_eligible();
+        if direct_frame.is_none() {
+            // Materialize the lazy RGB8 Slint image before clearing direct-gray
+            // bypass so any overlay, menu, toast, or rotation change composites
+            // over the exact currently presented page.
+            let materialized = self.reading.as_mut().and_then(|state| {
+                if state.page.size().width == 0 {
+                    state.page_raster.as_ref().map(|raster| {
+                        state.page = raster.pixels.image();
+                        state.page.clone()
+                    })
+                } else {
+                    None
+                }
+            });
+            if let Some(image) = materialized {
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.global::<ReaderModel>().set_page(image);
+                }
+                self.view_dirty.mark(super::View::Reader);
+            }
+        }
+        self.platform.set_direct_reader_frame(direct_frame);
         let scene = self.presented_reader_refresh_scene();
         let scene_changed = self.platform.reader_refresh_scene() != scene;
         // Publish the visible scene before changing the retained input format.
@@ -948,11 +1016,13 @@ impl App {
     }
 
     fn release_reader(&mut self) -> Result<()> {
+        self.platform.set_direct_reader_frame(None);
         self.platform.set_reader_performance_operation(None);
         self.platform.set_reader_refresh_scene(ReaderRefreshScene::Normal);
         self.platform.set_reader_hardware_y4(false);
         let mut released = Ok(());
         if let Some(state) = self.reading.as_mut() {
+            state.page_raster = None;
             state.cancelled.store(true, Ordering::Release);
             state.render_cancelled.store(true, Ordering::Release);
             state.thumbnail_cancelled.store(true, Ordering::Release);
@@ -1716,12 +1786,13 @@ impl App {
         if !matches!(state.next_frame, NextFrameSlot::Empty)
             || state.loading || state.rendering || !state.queued.is_empty() || state.error.is_some()
             || state.demo_strip || state.cancelled.load(Ordering::Acquire)
-            || state.page.size().width == 0
+            || !state.has_presented_page()
             || !state.episode().is_some_and(|episode| episode.readable_at(now())) { return; }
         let Some(presented) = state.presented_core.as_ref() else { return; };
         if presented.is_transition() || presented.is_spread()
             || presented.settings().mode != DisplayMode::Page
-            || presented.settings().fit != FitMode::Page { return; }
+            || !matches!(presented.settings().fit,
+                FitMode::Page | FitMode::Original | FitMode::Height | FitMode::Width) { return; }
         let origin = FrameInput::new(presented);
         if !state.core.as_ref().is_some_and(|core| origin.matches(core)) { return; }
         let mut core = presented.clone();
@@ -1730,10 +1801,13 @@ impl App {
         let key = NextFrameKey { epoch: self.epoch, generation: state.generation,
             origin_version: state.version, origin, target: FrameInput::new(&core),
             viewport, landscape: self.options.landscape };
+        let defer_rgb = self.platform.supports_direct_reader_frame()
+            && !self.options.demo && !self.options.landscape;
+        let bytes_per_pixel = if defer_rgb { 1u64 } else { 3u64 };
         // The exact allocation is checked again after rendering. This lower
         // bound rejects oversized canvases before pixel work or source I/O.
         let planned_bytes = u64::from(viewport.width).saturating_mul(u64::from(viewport.height))
-            .saturating_mul(3).saturating_add(std::mem::size_of::<NextFrame>() as u64)
+            .saturating_mul(bytes_per_pixel).saturating_add(std::mem::size_of::<NextFrame>() as u64)
             .saturating_add(key.allocated_bytes())
             .saturating_add(core.retained_preparation_metadata_bytes());
         if planned_bytes > NEXT_FRAME_BYTES { return; }
@@ -1751,7 +1825,8 @@ impl App {
             move || {
                 let mut profile = trace.map(|_| crate::reader::ReaderPreparationProfile::default());
                 let measured = trace.map(|_| Span::start());
-                let result = prepare_next_frame(core, worker_key, &files, &worker_cancelled, profile.as_mut());
+                let result = prepare_next_frame_mode(core, worker_key, &files, &worker_cancelled,
+                    profile.as_mut(), defer_rgb);
                 if let Some(trace) = trace {
                     record_pixel_prepare(trace, profile.as_ref(), result.as_ref().ok().and_then(|frame| frame.as_ref()).map(|next| &next.frame));
                     trace.record("next_frame_preparation", &serde_json::json!({
@@ -1911,18 +1986,24 @@ impl App {
             state.render_started = Some(Instant::now()); state.error = None; state.missing_pages.clear();
             state.performance_request = None;
         }
+        let defer_rgb = self.platform.supports_direct_reader_frame()
+            && !self.options.demo && !self.options.landscape;
         self.background_traced("reader-render", trace, move || {
             let mut core = core;
             let mut profile = trace.map(|_| crate::reader::ReaderPreparationProfile::default());
             let measured = trace.map(|_| Span::start());
             let prepared = if cancelled.load(Ordering::Acquire) { Ok(PreparedOutcome::Cancelled) }
                 else if let Some(next_frame) = next_frame {
-                    reuse_next_frame(&mut core, next_frame, &files, viewport, overview_size,
-                        &cancelled, profile.as_mut(), trace)
+                    reuse_next_frame_mode(&mut core, next_frame, &files, viewport, overview_size,
+                        &cancelled, profile.as_mut(), trace, defer_rgb)
                 }
                 else if let Some(profile) = profile.as_mut() {
-                    prepare_reader_frame_profiled(&mut core, &files, viewport, overview_size, &cancelled, Some(profile))
-                } else { prepare_reader_frame(&mut core, &files, viewport, overview_size, &cancelled) };
+                    prepare_reader_frame_profiled_mode(&mut core, &files, viewport, overview_size,
+                        &cancelled, Some(profile), defer_rgb)
+                } else {
+                    prepare_reader_frame_profiled_mode(&mut core, &files, viewport, overview_size,
+                        &cancelled, None, defer_rgb)
+                };
             let elapsed = measured.map(Span::finish);
             if let Some(trace) = trace {
                 record_pixel_prepare(trace, profile.as_ref(), match &prepared {
@@ -2017,7 +2098,16 @@ impl App {
                             let shared_handles = 1 + usize::from(frame.second.is_some()) + usize::from(frame.overview.is_some());
                             let measured = trace.map(|_| Span::start());
                             if let Some(state) = app.reading.as_mut() {
-                                state.page = raster_image(frame.page);
+                                if frame.page.pixels.is_deferred_luma()
+                                    && frame.second.is_none()
+                                    && frame.overview.is_none()
+                                {
+                                    state.page_raster = Some(frame.page);
+                                    state.page = slint::Image::default();
+                                } else {
+                                    state.page_raster = None;
+                                    state.page = raster_image(frame.page);
+                                }
                                 state.second_page = frame.second.map(raster_image).unwrap_or_default();
                                 state.overview = frame.overview.map(raster_image).unwrap_or_default();
                                 state.metadata = frame.metadata;
@@ -2824,10 +2914,13 @@ impl App {
             .unwrap_or(serde_json::Value::Null);
         if let Some(ui) = self.ui.upgrade() {
             let view = ui.global::<ReaderModel>();
-            let page = view.get_page().size();
+            let (page_w, page_h) = self.reading.as_ref().map_or_else(
+                || { let s = view.get_page().size(); (s.width, s.height) },
+                ReadingState::page_dimensions,
+            );
             let second = view.get_second_page().size();
             let overview = view.get_overview_image().size();
-            snapshot["page_size"] = serde_json::json!({ "width": page.width, "height": page.height });
+            snapshot["page_size"] = serde_json::json!({ "width": page_w, "height": page_h });
             snapshot["second_page_size"] = serde_json::json!({ "width": second.width, "height": second.height });
             snapshot["overview_image_size"] = serde_json::json!({ "width": overview.width, "height": overview.height });
             snapshot["thumbnails_count"] = serde_json::json!(view.get_thumbnails().row_count());
@@ -2841,7 +2934,8 @@ impl App {
         let state = self.reading.as_ref()?;
         let core = state.visible_core()?;
         let anchor = core.anchor(0);
-        let frame = state.page.size();
+        let (frame_w, frame_h) = state.page_dimensions();
+        let frame = slint::PhysicalSize::new(frame_w, frame_h);
         let second = state.second_page.size();
         let viewport = state.presented_viewport.unwrap_or_else(|| self.reader_render_viewport(core.settings()));
         let mut snapshot = serde_json::json!({
@@ -3093,16 +3187,25 @@ fn reader_viewport(mut logical: (u32, u32), landscape: bool, settings: &ReaderSe
         height: (logical.1.max(1) as f32 * scale).round() as u32, scale_factor: scale }
 }
 
+#[cfg(test)]
 fn prepare_reader_frame(core: &mut ReaderCore, files: &ReaderFiles, viewport: Viewport, overview_size: (u32, u32), cancelled: &AtomicBool) -> Result<PreparedOutcome> {
-    prepare_reader_frame_profiled(core, files, viewport, overview_size, cancelled, None)
+    prepare_reader_frame_profiled_mode(core, files, viewport, overview_size, cancelled, None, false)
 }
 
+#[cfg(test)]
 fn prepare_reader_frame_profiled(core: &mut ReaderCore, files: &ReaderFiles, viewport: Viewport,
     overview_size: (u32, u32), cancelled: &AtomicBool,
-    mut profile: Option<&mut crate::reader::ReaderPreparationProfile>,
+    profile: Option<&mut crate::reader::ReaderPreparationProfile>,
+) -> Result<PreparedOutcome> {
+    prepare_reader_frame_profiled_mode(core, files, viewport, overview_size, cancelled, profile, false)
+}
+
+fn prepare_reader_frame_profiled_mode(core: &mut ReaderCore, files: &ReaderFiles, viewport: Viewport,
+    overview_size: (u32, u32), cancelled: &AtomicBool,
+    mut profile: Option<&mut crate::reader::ReaderPreparationProfile>, defer_rgb: bool,
 ) -> Result<PreparedOutcome> {
     let raw = prepare_reader_raw_frame(core, files, viewport, overview_size, cancelled, profile.as_deref_mut())?;
-    prepare_raw_outcome(raw, cancelled, profile)
+    prepare_raw_outcome_mode(raw, cancelled, profile, defer_rgb)
 }
 
 fn prepare_reader_raw_frame(core: &mut ReaderCore, files: &ReaderFiles, viewport: Viewport,
@@ -3190,8 +3293,16 @@ fn render_reader_sources(core: &mut ReaderCore,
     Ok(RawOutcome::Ready(RawFrame { page, second, overview, metadata, dark_fraction }))
 }
 
-fn prepare_next_frame(mut core: ReaderCore, key: NextFrameKey, files: &ReaderFiles,
+#[cfg(test)]
+fn prepare_next_frame(core: ReaderCore, key: NextFrameKey, files: &ReaderFiles,
+    cancelled: &AtomicBool, profile: Option<&mut crate::reader::ReaderPreparationProfile>,
+) -> Result<Option<NextFrame>> {
+    prepare_next_frame_mode(core, key, files, cancelled, profile, false)
+}
+
+fn prepare_next_frame_mode(mut core: ReaderCore, key: NextFrameKey, files: &ReaderFiles,
     cancelled: &AtomicBool, mut profile: Option<&mut crate::reader::ReaderPreparationProfile>,
+    defer_rgb: bool,
 ) -> Result<Option<NextFrame>> {
     if cancelled.load(Ordering::Acquire) { return Ok(None); }
     let position = core.page_index();
@@ -3209,20 +3320,34 @@ fn prepare_next_frame(mut core: ReaderCore, key: NextFrameKey, files: &ReaderFil
         // Check the previous Vec-capacity bound before allocating shared pixels.
         // At conversion only one raster has both its old and new storage alive.
         let raw_extra = std::mem::size_of::<RawFrame>().saturating_sub(std::mem::size_of::<PreparedFrame>()) as u64;
+        let payload_bytes = if defer_rgb && frame.second.is_none() && frame.overview.is_none() {
+            frame.page.luma.len() as u64
+        } else {
+            frame.pixel_capacity()
+        };
         let retained = next_frame_metadata_bytes(&key, &core, &proof)
-            .saturating_add(raw_extra).saturating_add(frame.pixel_capacity());
+            .saturating_add(raw_extra).saturating_add(payload_bytes);
         if retained > NEXT_FRAME_BYTES { return Ok(None); }
     }
-    let outcome = prepare_raw_outcome(outcome, cancelled, profile)?;
+    let outcome = prepare_raw_outcome_mode(outcome, cancelled, profile, defer_rgb)?;
     let PreparedOutcome::Ready(frame) = outcome else { return Ok(None); };
     let candidate = NextFrame { key, core, frame, proof, preparation };
     if candidate.retained_bytes() > NEXT_FRAME_BYTES { return Ok(None); }
     Ok(Some(candidate))
 }
 
+#[cfg(test)]
 fn reuse_next_frame(core: &mut ReaderCore, next: NextFrame, files: &ReaderFiles,
     viewport: Viewport, overview_size: (u32, u32), cancelled: &AtomicBool,
+    profile: Option<&mut crate::reader::ReaderPreparationProfile>, trace: Option<Operation>,
+) -> Result<PreparedOutcome> {
+    reuse_next_frame_mode(core, next, files, viewport, overview_size, cancelled, profile, trace, false)
+}
+
+fn reuse_next_frame_mode(core: &mut ReaderCore, next: NextFrame, files: &ReaderFiles,
+    viewport: Viewport, overview_size: (u32, u32), cancelled: &AtomicBool,
     mut profile: Option<&mut crate::reader::ReaderPreparationProfile>, trace: Option<Operation>,
+    defer_rgb: bool,
 ) -> Result<PreparedOutcome> {
     if cancelled.load(Ordering::Acquire) { return Ok(PreparedOutcome::Cancelled); }
     let preparation = core.source_preparation(viewport);
@@ -3249,7 +3374,7 @@ fn reuse_next_frame(core: &mut ReaderCore, next: NextFrame, files: &ReaderFiles,
             let position = core.page_index();
             let raw = render_reader_sources(core, vec![(position, source)], viewport,
                 overview_size, cancelled, profile.as_deref_mut())?;
-            prepare_raw_outcome(raw, cancelled, profile)
+            prepare_raw_outcome_mode(raw, cancelled, profile, defer_rgb)
         }
         None => {
             if let Some(trace) = trace { trace.mark("prepared_frame_source_missing"); }
@@ -3268,23 +3393,34 @@ fn prepare_raster(raw: RawRaster, cancelled: &AtomicBool) -> Result<Option<Raste
     Ok(Some(Raster { width: pixels.width(), height: pixels.height(), pixels }))
 }
 
-fn prepare_raw_frame(raw: RawFrame, cancelled: &AtomicBool) -> Result<Option<PreparedFrame>> {
-    let RawFrame { page, second, overview, metadata, dark_fraction } = raw;
-    let mut prepared: [Option<Raster>; 3] = [None, None, None];
-    for (destination, source) in prepared.iter_mut().zip([Some(page), second, overview]) {
-        if let Some(raw) = source {
-            let Some(raster) = prepare_raster(raw, cancelled)? else { return Ok(None); };
-            *destination = Some(raster);
-        }
-    }
-    if cancelled.load(Ordering::Acquire) { return Ok(None); }
-    let [page, second, overview] = prepared;
-    Ok(Some(PreparedFrame { page: page.context("A prepared frame needs its primary raster")?,
-        second, overview, metadata, dark_fraction }))
+fn prepare_raster_deferred(raw: RawRaster, cancelled: &AtomicBool) -> Result<Option<Raster>> {
+    let Some(pixels) = PreparedPixels::from_luma_deferred(raw.luma, raw.width, raw.height,
+        || cancelled.load(Ordering::Acquire))? else { return Ok(None); };
+    Ok(Some(Raster { width: pixels.width(), height: pixels.height(), pixels }))
 }
 
-fn prepare_raw_outcome(raw: RawOutcome, cancelled: &AtomicBool,
-    mut profile: Option<&mut crate::reader::ReaderPreparationProfile>) -> Result<PreparedOutcome>
+fn prepare_raw_frame_mode(raw: RawFrame, cancelled: &AtomicBool, defer_rgb: bool) -> Result<Option<PreparedFrame>> {
+    let RawFrame { page, second, overview, metadata, dark_fraction } = raw;
+    let defer_primary = defer_rgb && second.is_none() && overview.is_none();
+    let Some(page) = (if defer_primary {
+        prepare_raster_deferred(page, cancelled)?
+    } else {
+        prepare_raster(page, cancelled)?
+    }) else { return Ok(None); };
+    let second = match second {
+        Some(raw) => Some(prepare_raster(raw, cancelled)?.ok_or_else(|| anyhow::anyhow!("cancelled"))?),
+        None => None,
+    };
+    let overview = match overview {
+        Some(raw) => Some(prepare_raster(raw, cancelled)?.ok_or_else(|| anyhow::anyhow!("cancelled"))?),
+        None => None,
+    };
+    if cancelled.load(Ordering::Acquire) { return Ok(None); }
+    Ok(Some(PreparedFrame { page, second, overview, metadata, dark_fraction }))
+}
+
+fn prepare_raw_outcome_mode(raw: RawOutcome, cancelled: &AtomicBool,
+    mut profile: Option<&mut crate::reader::ReaderPreparationProfile>, defer_rgb: bool) -> Result<PreparedOutcome>
 {
     let frame = match raw {
         RawOutcome::Ready(frame) => frame,
@@ -3292,7 +3428,12 @@ fn prepare_raw_outcome(raw: RawOutcome, cancelled: &AtomicBool,
         RawOutcome::Cancelled => return Ok(PreparedOutcome::Cancelled),
     };
     let started = profile.as_ref().map(|_| Span::start());
-    let result = prepare_raw_frame(frame, cancelled);
+    let result = match prepare_raw_frame_mode(frame, cancelled, defer_rgb) {
+        Ok(Some(frame)) => Ok(Some(frame)),
+        Ok(None) => Ok(None),
+        Err(_) if cancelled.load(Ordering::Acquire) => Ok(None),
+        Err(error) => Err(error),
+    };
     if let (Some(profile), Some(started)) = (profile.as_deref_mut(), started) {
         profile.stages.entry("worker_pixel_prepare").or_default()
             .record(started.finish(), matches!(&result, Ok(Some(_))));
@@ -3303,10 +3444,15 @@ fn prepare_raw_outcome(raw: RawOutcome, cancelled: &AtomicBool,
 fn record_pixel_prepare(trace: Operation, profile: Option<&crate::reader::ReaderPreparationProfile>, frame: Option<&PreparedFrame>) {
     let stage = profile.and_then(|profile| profile.stages.get("worker_pixel_prepare"));
     let pixel_bytes = frame.map_or(0, PreparedFrame::pixel_bytes);
+    let format = if frame.is_some_and(|frame| frame.page.pixels.is_deferred_luma()) {
+        "direct_gray8"
+    } else {
+        "shared_rgb8"
+    };
     trace.record("worker_pixel_prepare", &serde_json::json!({
         "attempted": stage.is_some(), "stage": stage,
         "completed_copy_bytes": if stage.is_some_and(|stage| stage.completed > 0) { pixel_bytes } else { 0 },
-        "retained_pixel_bytes": pixel_bytes, "format": "shared_rgb8",
+        "retained_pixel_bytes": pixel_bytes, "format": format,
         "ready_frame_reused": frame.is_some() && stage.is_none(),
     }));
 }

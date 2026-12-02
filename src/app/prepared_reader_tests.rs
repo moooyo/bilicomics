@@ -403,7 +403,7 @@ async fn prediction_admission_skips_unsupported_or_unsettled_reader_positions() 
     let (mut app, _) = app(directory.path()).await?;
     readable(&mut app);
     let original = app.reading.as_ref().unwrap().presented_core.clone().unwrap();
-    for case in ["panel", "strip", "width", "spread", "last-source", "transition", "queued", "unsettled"] {
+    for case in ["panel", "strip", "spread", "last-source", "transition", "queued", "unsettled"] {
         let state = app.reading.as_mut().unwrap();
         state.core = Some(original.clone());
         state.presented_core = Some(original.clone());
@@ -413,7 +413,6 @@ async fn prediction_admission_skips_unsupported_or_unsettled_reader_positions() 
         match case {
             "panel" => settings.mode = DisplayMode::Panel,
             "strip" => settings.mode = DisplayMode::Strip,
-            "width" => settings.fit = FitMode::Width,
             "spread" => { settings.landscape_spread = true; core.set_landscape(true); }
             "last-source" => core.set_page(2)?,
             "transition" => { core.set_page(2)?; core.step(true); }
@@ -427,6 +426,32 @@ async fn prediction_admission_skips_unsupported_or_unsettled_reader_positions() 
         app.request_next_frame();
         assert!(matches!(app.reading.as_ref().unwrap().next_frame, NextFrameSlot::Empty), "Unexpected prediction for {case}");
         assert_eq!(app.sequence, sequence, "Unexpected background admission for {case}");
+    }
+    for fit in [FitMode::Original, FitMode::Height, FitMode::Width] {
+        let dir = tempfile::tempdir()?;
+        let (mut fit_app, _) = self::app(dir.path()).await?;
+        readable(&mut fit_app);
+        let state = fit_app.reading.as_mut().unwrap();
+        let core = state.core.as_mut().unwrap();
+        let mut settings = core.settings().clone();
+        settings.fit = fit;
+        core.update_settings(settings)?;
+        state.presented_core = state.core.clone();
+        let sequence = fit_app.sequence;
+        fit_app.request_next_frame();
+        assert!(matches!(fit_app.reading.as_ref().unwrap().next_frame, NextFrameSlot::Preparing { .. }),
+            "Discrete fit {fit:?} should admit next-page preloading");
+        assert_eq!(fit_app.sequence, sequence + 1, "Expected background admission for {fit:?}");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                fit_app.tick()?;
+                if matches!(fit_app.reading.as_ref().unwrap().next_frame, NextFrameSlot::Ready(_)) {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.context("Discrete-fit speculative prediction did not finish")??;
+        fit_app.close_reader()?;
     }
     Ok(())
 }
@@ -670,6 +695,64 @@ async fn preload_off_releases_ready_pixels_and_reenable_offers_a_new_prediction(
     assert_eq!(app.preferences.preload, 3);
     app.close_reader()?;
     assert_eq!(app.reader_resource_snapshot()["prepared_frame_bytes"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_reader_frame_bypasses_rgb_until_overlay_and_resumes_when_closed() -> Result<()> {
+    struct CaptureSink(std::sync::Mutex<Option<DirectReaderFrame>>);
+    impl crate::platform::DirectReaderFrameSink for CaptureSink {
+        fn set_direct_reader_frame(&self, frame: Option<DirectReaderFrame>) {
+            *self.0.lock().unwrap() = frame;
+        }
+    }
+    let directory = tempfile::tempdir()?;
+    let (mut app, files) = app(directory.path()).await?;
+    app.options.demo = false;
+    let sink = Arc::new(CaptureSink(std::sync::Mutex::new(None)));
+    app.platform.set_direct_reader_frame_sink(sink.clone())?;
+    readable(&mut app);
+
+    let mut core = app.reading.as_ref().unwrap().core.clone().unwrap();
+    let vp = viewport(&app, &core);
+    let outcome = prepare_reader_frame_profiled_mode(&mut core, &files, vp, (1, 1),
+        &AtomicBool::new(false), None, true)?;
+    let PreparedOutcome::Ready(ref frame) = outcome else { anyhow::bail!("Expected ready deferred frame"); };
+    assert!(frame.page.pixels.is_deferred_luma());
+    let expected_luma = frame.page.pixels.luma_arc().unwrap();
+    let expected_ptr = expected_luma.as_ptr();
+    let (generation, version) = {
+        let state = app.reading.as_mut().unwrap();
+        state.rendering = true;
+        state.rendering_version = Some(state.version);
+        state.rendering_viewport = Some(vp);
+        state.requested_viewport = Some(vp);
+        (state.generation, state.version)
+    };
+    app.apply_prepared_reader(generation, version, None, Ok(PreparedReader { core, outcome }));
+
+    // Unobstructed reading: direct Gray8 frame published, RGB8 Slint image NOT materialized yet.
+    {
+        let published = sink.0.lock().unwrap();
+        let direct = published.as_ref().expect("Direct Gray8 frame must be published");
+        assert_eq!((direct.width, direct.height), (vp.width, vp.height));
+        assert_eq!(direct.luma.as_ptr(), expected_ptr);
+    }
+    assert_eq!(app.reading.as_ref().unwrap().page.size().width, 0);
+    assert!(app.reading.as_ref().unwrap().has_presented_page());
+
+    // Opening menu must clear the direct-Gray8 bypass and lazily materialize RGB8 for Slint.
+    app.reading.as_mut().unwrap().menu = true;
+    app.sync_presented_reader_dithering();
+    assert!(sink.0.lock().unwrap().is_none());
+    let rgb = app.reading.as_ref().unwrap().page.to_rgb8().expect("Overlay must materialize RGB8");
+    assert_eq!((rgb.width(), rgb.height()), (vp.width, vp.height));
+    assert_eq!(rgb.as_bytes()[0], expected_luma[0]);
+
+    // Closing menu re-publishes the exact same direct Gray8 frame.
+    app.reading.as_mut().unwrap().menu = false;
+    app.sync_presented_reader_dithering();
+    assert_eq!(sink.0.lock().unwrap().as_ref().unwrap().luma.as_ptr(), expected_ptr);
     Ok(())
 }
 

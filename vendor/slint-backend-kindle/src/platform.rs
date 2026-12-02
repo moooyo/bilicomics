@@ -13,6 +13,7 @@ use slint::platform::software_renderer::{
 use slint::platform::{Clipboard, EventLoopProxy, Platform, PlatformError, WindowAdapter};
 
 use crate::clipboard::{ClipboardKind, ClipboardStore};
+use crate::direct_reader::{DirectReaderFrameHandle, all_binary_bytes};
 use crate::dithering::DitheringHandle;
 use crate::first_frame_signal::{FirstFrameNotice, FirstFrameSignalHandle};
 use crate::lifecycle::DisplayLifecycleHandle;
@@ -43,6 +44,7 @@ pub(crate) struct KindlePlatform {
     lifecycle: DisplayLifecycleHandle,
     performance_trace: PerformanceTraceHandle,
     first_frame_signal: FirstFrameSignalHandle,
+    direct_reader_frame: DirectReaderFrameHandle,
     clipboard: RefCell<ClipboardStore>,
 }
 
@@ -79,6 +81,7 @@ impl KindlePlatform {
             lifecycle,
             performance_trace: PerformanceTraceHandle::default(),
             first_frame_signal: FirstFrameSignalHandle::default(),
+            direct_reader_frame: DirectReaderFrameHandle::default(),
             clipboard: RefCell::new(ClipboardStore::default()),
         })
     }
@@ -106,6 +109,10 @@ impl KindlePlatform {
 
     pub(crate) fn first_frame_signal_handle(&self) -> FirstFrameSignalHandle {
         self.first_frame_signal.clone()
+    }
+
+    pub(crate) fn direct_reader_frame_handle(&self) -> DirectReaderFrameHandle {
+        self.direct_reader_frame.clone()
     }
 
     fn begin_frame_trace(&self, framebuffer: &crate::framebuffer::Framebuffer,
@@ -255,6 +262,8 @@ impl Platform for KindlePlatform {
         let mut rgb_buffer: Vec<Rgb8Pixel> = Vec::new();
         let mut gray_buffer = Vec::new();
         let mut last_render_was_rgb = false;
+        let mut last_render_was_direct_gray = false;
+        let mut last_direct_revision: u64 = 0;
         let mut render_offset = 0;
         let mut initial_fill = true;
         let mut applied_rotation = self.rotation.load(Ordering::Relaxed);
@@ -527,13 +536,34 @@ impl Platform for KindlePlatform {
                 .take();
             let complete_frame_replacement = pending.requires_complete_frame();
             let use_rgb = self.performance_trace.rgb_fingerprints_enabled();
+            let pixel_count = panel_width as usize * panel_height as usize;
+            let effective_rotation = (applied_rotation + render_offset) % 360;
+            let (direct_revision, direct_candidate) = self.direct_reader_frame.snapshot();
+            let direct_gray = (!use_rgb
+                && !initial_fill
+                && sleep_token.is_none()
+                && !dithering_changed
+                && matches!(effective_rotation, 0 | 180)
+                && self.lifecycle.shelf_render_candidate().is_none())
+                .then_some(direct_candidate)
+                .flatten()
+                .filter(|frame| {
+                    frame.width == panel_width
+                        && frame.height == panel_height
+                        && frame.luma.len() == pixel_count
+                });
+            let use_direct_gray = direct_gray.is_some();
+            let direct_frame_changed = use_direct_gray && direct_revision != last_direct_revision;
+            let left_direct_gray = !initial_fill && !use_direct_gray && last_render_was_direct_gray;
             let buffer_kind_changed = !initial_fill && use_rgb != last_render_was_rgb;
             let full_repaint = rotation_changed || force_full || dithering_changed
                 || complete_frame_replacement || buffer_kind_changed;
-            if !pending.is_empty() || force_full || dithering_changed || buffer_kind_changed {
+            let slint_new_buffer = full_repaint || left_direct_gray;
+            if !pending.is_empty() || force_full || dithering_changed || buffer_kind_changed
+                || left_direct_gray || direct_frame_changed
+            {
                 self.window.request_redraw();
             }
-            let pixel_count = panel_width as usize * panel_height as usize;
             if use_rgb && rgb_buffer.len() != pixel_count {
                 rgb_buffer.resize(pixel_count, Rgb8Pixel::default());
             }
@@ -557,10 +587,88 @@ impl Platform for KindlePlatform {
                 frame_buffer.set_dithering(self.dithering.clone(), black_and_white);
                 let mut draw_error = None;
                 self.window.draw_if_needed(|renderer| {
+                    if let Some(direct) = direct_gray.as_ref() {
+                        if !direct_frame_changed && pending.is_empty() && !force_full
+                            && !rotation_changed && !dithering_changed
+                        {
+                            return;
+                        }
+                        did_draw = true;
+                        frame_trace = self.begin_frame_trace(frame_buffer, false, false,
+                            full_repaint, effective_rotation, black_and_white);
+                        if let Some(trace) = frame_trace.as_mut() {
+                            trace.sample.complete_frame_replacement = complete_frame_replacement;
+                        }
+                        initial_draw = initial_fill;
+                        let width = panel_width as usize;
+                        let height = panel_height as usize;
+                        let order = startup_draw.order(&pending, frame_buffer);
+                        draw_error = render_with_settled_mapping(order, frame_buffer, &mut gray_frame_buffer, &mut frame_trace, |_pixels, frame_trace| {
+                            if let Some(trace) = frame_trace.as_mut() {
+                                trace.sample.rendered = true;
+                                trace.sample.initial_frame = initial_draw;
+                                trace.sample.stages.slint_render = None;
+                            }
+                            ()
+                        }, |frame_buffer, _pixels, (), frame_trace| {
+                            let write_started = frame_trace.as_ref().map(|_| ClockSample::now());
+                            let luma = direct.luma.as_slice();
+                            if effective_rotation == 0 && !black_and_white {
+                                for row in 0..height {
+                                    let start = row * width;
+                                    frame_buffer.write_line(row, 0..width, &luma[start..start + width]);
+                                }
+                            } else if effective_rotation == 0 {
+                                let gray = &mut gray_buffer[..width];
+                                for row in 0..height {
+                                    let start = row * width;
+                                    for (g, &value) in gray.iter_mut().zip(&luma[start..start + width]) {
+                                        *g = if value < 128 { 0x00 } else { 0xff };
+                                    }
+                                    frame_buffer.write_line(row, 0..width, gray);
+                                }
+                            } else {
+                                let gray = &mut gray_buffer[..width];
+                                for row in 0..height {
+                                    let src_start = (height - 1 - row) * width;
+                                    let src_row = &luma[src_start..src_start + width];
+                                    if black_and_white {
+                                        for (g, &value) in gray.iter_mut().zip(src_row.iter().rev()) {
+                                            *g = if value < 128 { 0x00 } else { 0xff };
+                                        }
+                                    } else {
+                                        for (g, &value) in gray.iter_mut().zip(src_row.iter().rev()) {
+                                            *g = value;
+                                        }
+                                    }
+                                    frame_buffer.write_line(row, 0..width, gray);
+                                }
+                            }
+                            if let Some(trace) = frame_trace.as_mut() {
+                                trace.sample.stages.framebuffer_write = write_started.map(ClockSample::finish);
+                            }
+                            dirty_region = Some(PhysicalRect {
+                                x: 0,
+                                y: 0,
+                                width: panel_width,
+                                height: panel_height,
+                            });
+                            if let Some(trace) = frame_trace.as_mut() {
+                                trace.sample.dirty_region = dirty_region;
+                            }
+                        }).err();
+                        if draw_error.is_none() {
+                            initial_fill = false;
+                            last_render_was_rgb = false;
+                            last_render_was_direct_gray = true;
+                            last_direct_revision = direct_revision;
+                        }
+                        return;
+                    }
                     did_draw = true;
                     let shelf_candidate = self.lifecycle.shelf_render_candidate();
                     frame_trace = self.begin_frame_trace(frame_buffer, false, false,
-                        full_repaint, (applied_rotation + render_offset) % 360,
+                        full_repaint, effective_rotation,
                         black_and_white);
                     if let Some(trace) = frame_trace.as_mut() {
                         trace.sample.complete_frame_replacement = complete_frame_replacement;
@@ -568,7 +676,7 @@ impl Platform for KindlePlatform {
                     initial_draw = initial_fill;
                     let width = panel_width as usize;
                     let order = startup_draw.order(&pending, frame_buffer);
-                    let rotation = match (applied_rotation + render_offset) % 360 {
+                    let rotation = match effective_rotation {
                         90 => RenderingRotation::Rotate90,
                         180 => RenderingRotation::Rotate180,
                         270 => RenderingRotation::Rotate270,
@@ -578,7 +686,7 @@ impl Platform for KindlePlatform {
                         draw_error = render_with_settled_mapping(order, frame_buffer, &mut rgb_buffer, &mut frame_trace, |pixels, frame_trace| {
                             renderer.set_rendering_rotation(rotation);
                             let render_started = frame_trace.as_ref().map(|_| ClockSample::now());
-                            let dirty = crate::frame_render::render_scene(renderer, pixels, width, full_repaint);
+                            let dirty = crate::frame_render::render_scene(renderer, pixels, width, slint_new_buffer);
                             if let Some(candidate) = shelf_candidate {
                                 let rendered_ns = monotonic_ns();
                                 let origin = dirty.bounding_box_origin();
@@ -638,7 +746,7 @@ impl Platform for KindlePlatform {
                         draw_error = render_with_settled_mapping(order, frame_buffer, &mut gray_frame_buffer, &mut frame_trace, |pixels, frame_trace| {
                             renderer.set_rendering_rotation(rotation);
                             let render_started = frame_trace.as_ref().map(|_| ClockSample::now());
-                            let dirty = crate::frame_render::render_scene(renderer, pixels, width, full_repaint);
+                            let dirty = crate::frame_render::render_scene(renderer, pixels, width, slint_new_buffer);
                             if let Some(candidate) = shelf_candidate {
                                 let rendered_ns = monotonic_ns();
                                 let origin = dirty.bounding_box_origin();
@@ -698,12 +806,13 @@ impl Platform for KindlePlatform {
                     if draw_error.is_none() {
                         initial_fill = false;
                         last_render_was_rgb = use_rgb;
+                        last_render_was_direct_gray = false;
                     }
                 });
                 if let Some(error) = draw_error { return Err(error); }
                 if complete_frame_replacement && !did_draw {
                     frame_trace = self.begin_frame_trace(frame_buffer, false, false,
-                        true, (applied_rotation + render_offset) % 360, black_and_white);
+                        true, effective_rotation, black_and_white);
                     if let Some(trace) = frame_trace.as_mut() {
                         trace.sample.complete_frame_replacement = true;
                     }
@@ -715,7 +824,12 @@ impl Platform for KindlePlatform {
                 // Retain every mapping/dithering barrier, but allow an explicit
                 // DU scene replacement only after proving the whole new image
                 // is binary and no lifecycle or rotation protection applies.
-                let binary_du_repaint = did_draw && full_repaint && if use_rgb {
+                let binary_du_repaint = did_draw && full_repaint && if let Some(direct) = direct_gray.as_ref() {
+                    binary_du_repaint_allowed_bytes(
+                        &pending, &direct.luma, (panel_width, panel_height), rotation_changed,
+                        force_full, sleep_token.is_some(), self.dithering.requested(),
+                    )
+                } else if use_rgb {
                     binary_du_repaint_allowed(
                         &pending, &rgb_buffer, (panel_width, panel_height), rotation_changed,
                         force_full, sleep_token.is_some(), self.dithering.requested(),
@@ -901,9 +1015,9 @@ fn binary_du_repaint_allowed(
     })
 }
 
-fn binary_du_repaint_allowed_gray(
+fn binary_du_repaint_allowed_bytes(
     pending: &PendingRefresh,
-    pixels: &[crate::frame_render::Gray8Pixel],
+    bytes: &[u8],
     panel_size: (u32, u32),
     rotation_changed: bool,
     lifecycle_forced: bool,
@@ -915,8 +1029,27 @@ fn binary_du_repaint_allowed_gray(
     ) else {
         return false;
     };
-    let bytes = crate::frame_render::Gray8Pixel::as_bytes(pixels);
-    bytes.len() == expected && bytes.iter().all(|&b| b == 0 || b == 255)
+    bytes.len() == expected && all_binary_bytes(bytes)
+}
+
+fn binary_du_repaint_allowed_gray(
+    pending: &PendingRefresh,
+    pixels: &[crate::frame_render::Gray8Pixel],
+    panel_size: (u32, u32),
+    rotation_changed: bool,
+    lifecycle_forced: bool,
+    sleep_pending: bool,
+    hardware_y4_requested: bool,
+) -> bool {
+    binary_du_repaint_allowed_bytes(
+        pending,
+        crate::frame_render::Gray8Pixel::as_bytes(pixels),
+        panel_size,
+        rotation_changed,
+        lifecycle_forced,
+        sleep_pending,
+        hardware_y4_requested,
+    )
 }
 
 #[cfg(test)]

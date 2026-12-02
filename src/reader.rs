@@ -2056,7 +2056,23 @@ fn paint_spatial_canvas(source: &GrayImage, viewport: Viewport, left: u32, top: 
     Ok(Some((canvas, dark)))
 }
 
+fn allocate_luma_canvas(length: usize, full_cover: bool, cancellation: &RenderCancellation<'_>) -> Option<Vec<u8>> {
+    if full_cover {
+        // Every byte will be written by the fused image pass; `vec![0; length]`
+        // avoids a 4.6 MB pre-fill memset on large demand-zeroed allocations.
+        return Some(vec![0u8; length]);
+    }
+    let mut canvas = Vec::with_capacity(length);
+    while canvas.len() < length {
+        if cancellation.is_cancelled(RenderWork::CanvasFill, canvas.len()) { return None; }
+        canvas.resize((canvas.len() + RENDER_COPY_BLOCK_BYTES).min(length), 255);
+    }
+    Some(canvas)
+}
+
 /// Quantize into a 1-byte viewport grayscale canvas without RGBA expansion.
+/// Pointwise modes (Bayer8 and Off) fuse placement, LUT quantization, and dark
+/// pixel counting into a single pass over the image rectangle; margins remain 255.
 fn paint_spatial_canvas_luma(source: &GrayImage, viewport: Viewport, left: u32, top: u32,
     method: SpatialDither, cancellation: &RenderCancellation<'_>) -> Result<Option<(Vec<u8>, u64)>>
 {
@@ -2068,22 +2084,91 @@ fn paint_spatial_canvas_luma(source: &GrayImage, viewport: Viewport, left: u32, 
     { return Err(ReaderError::InvalidViewport); }
     let width = viewport.width as usize;
     let length = width * viewport.height as usize;
-    let mut gray = Vec::with_capacity(length);
-    while gray.len() < length {
-        if cancellation.is_cancelled(RenderWork::CanvasFill, gray.len()) { return Ok(None); }
-        gray.resize((gray.len() + RENDER_COPY_BLOCK_BYTES).min(length), 255);
-    }
     let source_width = source.width() as usize;
-    let source_length = source_width * source.height() as usize;
+    let source_height = source.height() as usize;
+    let source_length = source_width * source_height;
     let source_pixels = source.as_raw().get(..source_length).ok_or_else(||
         ReaderError::SpatialDither(anyhow::anyhow!("The prepared grayscale source storage is incomplete")))?;
+    let full_cover = left == 0 && top == 0 && source_width == width && source_height == viewport.height as usize;
+
+    match method {
+        SpatialDither::Bayer8 => {
+            let Some(mut gray) = allocate_luma_canvas(length, full_cover, cancellation) else { return Ok(None); };
+            let left_usize = left as usize;
+            let top_usize = top as usize;
+            let mut dark = 0u64;
+            for (y, src_row) in source_pixels.chunks_exact(source_width).enumerate() {
+                if y & 15 == 0 && cancellation.is_cancelled(RenderWork::CanvasPixels, y * source_width) {
+                    return Ok(None);
+                }
+                let row_base = ((top_usize + y) & 7) * 8;
+                let t0 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize) & 7)];
+                let t1 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize + 1) & 7)];
+                let t2 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize + 2) & 7)];
+                let t3 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize + 3) & 7)];
+                let t4 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize + 4) & 7)];
+                let t5 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize + 5) & 7)];
+                let t6 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize + 6) & 7)];
+                let t7 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize + 7) & 7)];
+                let start = (top_usize + y) * width + left_usize;
+                let dst_row = &mut gray[start..start + source_width];
+                let mut src_chunks = src_row.chunks_exact(8);
+                let mut dst_chunks = dst_row.chunks_exact_mut(8);
+                for (s, d) in (&mut src_chunks).zip(&mut dst_chunks) {
+                    let v0 = t0[usize::from(s[0])];
+                    let v1 = t1[usize::from(s[1])];
+                    let v2 = t2[usize::from(s[2])];
+                    let v3 = t3[usize::from(s[3])];
+                    let v4 = t4[usize::from(s[4])];
+                    let v5 = t5[usize::from(s[5])];
+                    let v6 = t6[usize::from(s[6])];
+                    let v7 = t7[usize::from(s[7])];
+                    d[0] = v0; d[1] = v1; d[2] = v2; d[3] = v3;
+                    d[4] = v4; d[5] = v5; d[6] = v6; d[7] = v7;
+                    dark += u64::from(v0 <= 68) + u64::from(v1 <= 68)
+                        + u64::from(v2 <= 68) + u64::from(v3 <= 68)
+                        + u64::from(v4 <= 68) + u64::from(v5 <= 68)
+                        + u64::from(v6 <= 68) + u64::from(v7 <= 68);
+                }
+                let tables = [t0, t1, t2, t3, t4, t5, t6, t7];
+                for (offset, (&s, d)) in src_chunks.remainder().iter().zip(dst_chunks.into_remainder()).enumerate() {
+                    let tone = tables[offset][usize::from(s)];
+                    *d = tone;
+                    dark += u64::from(tone <= 68);
+                }
+            }
+            if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
+            return Ok(Some((gray, dark)));
+        }
+        SpatialDither::Off => {
+            let Some(mut gray) = allocate_luma_canvas(length, full_cover, cancellation) else { return Ok(None); };
+            let left_usize = left as usize;
+            let top_usize = top as usize;
+            let mut dark = 0u64;
+            for (y, src_row) in source_pixels.chunks_exact(source_width).enumerate() {
+                if y & 15 == 0 && cancellation.is_cancelled(RenderWork::CanvasPixels, y * source_width) {
+                    return Ok(None);
+                }
+                let start = (top_usize + y) * width + left_usize;
+                for (&s, d) in src_row.iter().zip(&mut gray[start..start + source_width]) {
+                    let tone = spatial_dither::OFF_TABLE[usize::from(s)];
+                    *d = tone;
+                    dark += u64::from(tone <= 68);
+                }
+            }
+            if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
+            return Ok(Some((gray, dark)));
+        }
+        SpatialDither::FloydSteinberg => {}
+    }
+
+    let Some(mut gray) = allocate_luma_canvas(length, full_cover, cancellation) else { return Ok(None); };
     for (y, row) in source_pixels.chunks_exact(source_width).enumerate() {
         let start = (top as usize + y) * width + left as usize;
-        for first in (0..source_width).step_by(RENDER_PIXEL_BLOCK) {
-            if cancellation.is_cancelled(RenderWork::CanvasGrayCopy, y * source_width + first) { return Ok(None); }
-            let end = (first + RENDER_PIXEL_BLOCK).min(source_width);
-            gray[start + first..start + end].copy_from_slice(&row[first..end]);
+        if y & 15 == 0 && cancellation.is_cancelled(RenderWork::CanvasGrayCopy, y * source_width) {
+            return Ok(None);
         }
+        gray[start..start + source_width].copy_from_slice(row);
     }
     let mut gray = GrayImage::from_raw(viewport.width, viewport.height, gray)
         .expect("A validated viewport owns exactly one grayscale byte per pixel");
@@ -2095,9 +2180,9 @@ fn paint_spatial_canvas_luma(source: &GrayImage, viewport: Viewport, left: u32, 
     });
     if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
     applied.map_err(ReaderError::SpatialDither)?;
-    let mut dark = 0;
-    for (block, pixels) in gray.as_raw().chunks(RENDER_PIXEL_BLOCK).enumerate() {
-        if cancellation.is_cancelled(RenderWork::CanvasPixels, block * RENDER_PIXEL_BLOCK) { return Ok(None); }
+    let mut dark = 0u64;
+    for (block, pixels) in gray.as_raw().chunks(4096).enumerate() {
+        if cancellation.is_cancelled(RenderWork::CanvasPixels, block * 4096) { return Ok(None); }
         for &tone in pixels {
             dark += u64::from(tone <= 68);
         }
@@ -2168,22 +2253,44 @@ fn paint_quantized_canvas_luma_cancellable(source: &GrayImage, viewport: Viewpor
     if cancellation.is_cancelled(RenderWork::Boundary, 0) { return None; }
     let stride = viewport.width as usize;
     let length = stride * viewport.height as usize;
-    let mut canvas = Vec::with_capacity(length);
-    while canvas.len() < length {
-        if cancellation.is_cancelled(RenderWork::CanvasFill, canvas.len()) { return None; }
-        canvas.resize((canvas.len() + RENDER_COPY_BLOCK_BYTES).min(length), 255);
-    }
     let width = source.width() as usize;
-    let mut dark = 0;
-    for (y, row) in source.as_raw().chunks_exact(width).enumerate() {
-        let start = (top as usize + y) * stride + left as usize;
-        let output = &mut canvas[start..start + width];
-        for first in (0..width).step_by(RENDER_PIXEL_BLOCK) {
-            if cancellation.is_cancelled(RenderWork::CanvasPixels, y * width + first) { return None; }
-            let end = (first + RENDER_PIXEL_BLOCK).min(width);
-            for (offset, (&value, dst)) in row[first..end].iter().zip(&mut output[first..end]).enumerate() {
-                let x = first + offset;
-                let tone = canvas_tone(value, x, y, dither, hardware_dither, fast_mode);
+    let full_cover = left == 0 && top == 0 && width == stride && source.height() == viewport.height;
+    let mut canvas = allocate_luma_canvas(length, full_cover, cancellation)?;
+    let mut dark = 0u64;
+    if fast_mode {
+        for (y, row) in source.as_raw().chunks_exact(width).enumerate() {
+            if y & 15 == 0 && cancellation.is_cancelled(RenderWork::CanvasPixels, y * width) { return None; }
+            let row_base = (y & 3) * 4;
+            let t0 = &BINARY_TONE_TABLES[row_base];
+            let t1 = &BINARY_TONE_TABLES[row_base + 1];
+            let t2 = &BINARY_TONE_TABLES[row_base + 2];
+            let t3 = &BINARY_TONE_TABLES[row_base + 3];
+            let start = (top as usize + y) * stride + left as usize;
+            let output = &mut canvas[start..start + width];
+            let mut src_chunks = row.chunks_exact(4);
+            let mut dst_chunks = output.chunks_exact_mut(4);
+            for (s, d) in (&mut src_chunks).zip(&mut dst_chunks) {
+                let v0 = t0[usize::from(s[0])];
+                let v1 = t1[usize::from(s[1])];
+                let v2 = t2[usize::from(s[2])];
+                let v3 = t3[usize::from(s[3])];
+                d[0] = v0; d[1] = v1; d[2] = v2; d[3] = v3;
+                dark += u64::from(v0 == 0) + u64::from(v1 == 0) + u64::from(v2 == 0) + u64::from(v3 == 0);
+            }
+            let tables = [t0, t1, t2, t3];
+            for (offset, (&s, d)) in src_chunks.remainder().iter().zip(dst_chunks.into_remainder()).enumerate() {
+                let tone = tables[offset][usize::from(s)];
+                *d = tone;
+                dark += u64::from(tone == 0);
+            }
+        }
+    } else {
+        for (y, row) in source.as_raw().chunks_exact(width).enumerate() {
+            if y & 15 == 0 && cancellation.is_cancelled(RenderWork::CanvasPixels, y * width) { return None; }
+            let start = (top as usize + y) * stride + left as usize;
+            let output = &mut canvas[start..start + width];
+            for (x, (&value, dst)) in row.iter().zip(output.iter_mut()).enumerate() {
+                let tone = canvas_tone(value, x, y, dither, hardware_dither, false);
                 dark += u64::from(tone <= 68);
                 *dst = tone;
             }
@@ -2315,6 +2422,38 @@ mod tests {
         let reopened_view = reopened.render(&path, Viewport::new(100, 100)).unwrap();
         assert_eq!(reopened_view.crop, final_view.crop);
         assert_eq!(reopened_view.rgba, final_view.rgba);
+    }
+
+    #[test]
+    fn fused_luma_canvas_matches_reference_rgba_canvas_bit_for_bit() {
+        let cancel = RenderCancellation::never();
+        for (src_w, src_h, vp_w, vp_h, left, top) in [
+            (37u32, 29u32, 37u32, 29u32, 0u32, 0u32),
+            (23u32, 19u32, 37u32, 31u32, 5u32, 7u32),
+            (16u32, 16u32, 16u32, 16u32, 0u32, 0u32),
+        ] {
+            let source = GrayImage::from_fn(src_w, src_h, |x, y| {
+                image::Luma([((x.wrapping_mul(17) ^ y.wrapping_mul(31)) & 0xff) as u8])
+            });
+            let viewport = Viewport::new(vp_w, vp_h);
+            for method in [SpatialDither::Bayer8, SpatialDither::Off, SpatialDither::FloydSteinberg] {
+                let (rgba, dark_ref) = paint_spatial_canvas(&source, viewport, left, top, method, &cancel)
+                    .unwrap().unwrap();
+                let (luma, dark_luma) = paint_spatial_canvas_luma(&source, viewport, left, top, method, &cancel)
+                    .unwrap().unwrap();
+                let ref_luma: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0]).collect();
+                assert_eq!(luma, ref_luma, "spatial luma mismatch for {method:?} ({src_w}x{src_h} at {left},{top})");
+                assert_eq!(dark_luma, dark_ref, "spatial dark count mismatch for {method:?}");
+            }
+            for fast_mode in [true, false] {
+                let (rgba, dark_ref) = paint_quantized_canvas(&source, viewport, left, top, true, false, fast_mode);
+                let (luma, dark_luma) = paint_quantized_canvas_luma_cancellable(
+                    &source, viewport, left, top, true, false, fast_mode, &cancel).unwrap();
+                let ref_luma: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0]).collect();
+                assert_eq!(luma, ref_luma, "quantized luma mismatch for fast_mode={fast_mode}");
+                assert_eq!(dark_luma, dark_ref, "quantized dark count mismatch for fast_mode={fast_mode}");
+            }
+        }
     }
 
     #[test]

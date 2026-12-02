@@ -485,6 +485,24 @@ fn run(arguments: Arguments) -> Result<()> {
         bilicomics::performance::startup("backend_installed", &());
     }
     #[cfg(all(feature = "kindle", target_os = "linux"))]
+    if !arguments.demo {
+        if let Some(backend) = native_backend.as_ref() {
+            struct KindleDirectReaderSink(slint_backend_kindle::DirectReaderFrameHandle);
+            impl bilicomics::platform::DirectReaderFrameSink for KindleDirectReaderSink {
+                fn set_direct_reader_frame(&self, frame: Option<bilicomics::platform::DirectReaderFrame>) {
+                    self.0.set(frame.map(|frame| slint_backend_kindle::DirectGrayFrame {
+                        width: frame.width,
+                        height: frame.height,
+                        luma: frame.luma,
+                    }));
+                }
+            }
+            platform.set_direct_reader_frame_sink(Arc::new(KindleDirectReaderSink(
+                backend.direct_reader_frame_handle(),
+            )))?;
+        }
+    }
+    #[cfg(all(feature = "kindle", target_os = "linux"))]
     if bilicomics::performance::enabled() {
         if let Some(backend) = native_backend.as_ref() {
             let trace = backend.performance_trace_handle();

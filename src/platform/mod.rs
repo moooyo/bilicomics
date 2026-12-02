@@ -129,6 +129,19 @@ impl DeviceControl for DesktopControl {
     }
 }
 
+/// Immutable viewport-sized 8-bit grayscale reading frame for unobstructed
+/// content-only direct framebuffer presentation on Kindle.
+#[derive(Clone, Debug)]
+pub struct DirectReaderFrame {
+    pub width: u32,
+    pub height: u32,
+    pub luma: Arc<Vec<u8>>,
+}
+
+pub trait DirectReaderFrameSink: Send + Sync {
+    fn set_direct_reader_frame(&self, frame: Option<DirectReaderFrame>);
+}
+
 pub struct Platform {
     pub profile: DeviceProfile,
     pub is_kindle: bool,
@@ -136,6 +149,7 @@ pub struct Platform {
     refresh: Mutex<RefreshScheduler>,
     refresh_sink: Mutex<Option<Arc<dyn RefreshSink>>>,
     dithering_sink: Mutex<Option<Arc<dyn DitheringSink>>>,
+    direct_reader_sink: Mutex<Option<Arc<dyn DirectReaderFrameSink>>>,
     reader_hardware_y4: AtomicBool,
     reader_refresh_scene: AtomicU8,
     #[cfg(all(feature = "kindle", target_os = "linux"))]
@@ -172,6 +186,7 @@ impl Platform {
             refresh: Mutex::new(RefreshScheduler::default()),
             refresh_sink: Mutex::new(None),
             dithering_sink: Mutex::new(None),
+            direct_reader_sink: Mutex::new(None),
             reader_hardware_y4: AtomicBool::new(false),
             reader_refresh_scene: AtomicU8::new(ReaderRefreshScene::Normal as u8),
             #[cfg(all(feature = "kindle", target_os = "linux"))]
@@ -277,6 +292,22 @@ impl Platform {
         *self.dithering_sink.lock()
             .map_err(|_| PlatformError::Operation("dithering sink lock was poisoned".into()))? = Some(sink);
         Ok(())
+    }
+
+    pub fn set_direct_reader_frame_sink(&self, sink: Arc<dyn DirectReaderFrameSink>) -> Result<(), PlatformError> {
+        *self.direct_reader_sink.lock()
+            .map_err(|_| PlatformError::Operation("direct reader sink lock was poisoned".into()))? = Some(sink);
+        Ok(())
+    }
+
+    pub fn supports_direct_reader_frame(&self) -> bool {
+        self.direct_reader_sink.lock().is_ok_and(|sink| sink.is_some())
+    }
+
+    pub fn set_direct_reader_frame(&self, frame: Option<DirectReaderFrame>) {
+        if let Some(sink) = self.direct_reader_sink.lock().ok().and_then(|sink| sink.clone()) {
+            sink.set_direct_reader_frame(frame);
+        }
     }
 
     pub fn hardware_y4_available(&self) -> bool {

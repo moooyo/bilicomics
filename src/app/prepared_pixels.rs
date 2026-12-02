@@ -1,51 +1,134 @@
-//! Immutable worker-prepared opaque RGB pixels for constant-size UI attachment.
+//! Immutable worker-prepared reader pixel storage for constant-size UI and
+//! direct Kindle framebuffer attachment.
 //!
-//! Storing opaque `Rgb8Pixel` instead of `Rgba8Pixel` cuts Reader memory
-//! bandwidth by 25% and routes full-screen comic draws through Slint's
-//! non-blending `TexturePixelFormat::Rgb` fast path without per-pixel alpha
-//! division. Conversion happens on the worker before delivery, never during UI
-//! import.
+//! On Kindle production runs with content-only direct Gray8 presentation,
+//! primary reader frames stay as their finalized 1-byte `Arc<Vec<u8>>` luma
+//! buffer (zero RGB8 expansion on the worker and zero Slint compositing on the
+//! UI thread), lazily materializing an opaque `SharedPixelBuffer<Rgb8Pixel>`
+//! only if an overlay or menu needs Slint to composite over the page.
+//! Desktop, demo, spread, and thumbnail frames materialize opaque `Rgb8Pixel`
+//! on the worker before delivery.
+
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, ensure};
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 
 #[derive(Clone, Debug)]
+enum Storage {
+    /// Worker-materialized opaque RGB8 buffer (desktop, demo, spreads, thumbnails).
+    Rgb(SharedPixelBuffer<Rgb8Pixel>),
+    /// Zero-copy 1-byte luma buffer for Kindle direct Gray8 presentation, with
+    /// lazy RGB8 materialization when an overlay or Slint consumer requires it.
+    DeferredLuma {
+        width: u32,
+        height: u32,
+        luma: Arc<Vec<u8>>,
+        rgb: Arc<OnceLock<SharedPixelBuffer<Rgb8Pixel>>>,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct PreparedPixels {
-    pixels: SharedPixelBuffer<Rgb8Pixel>,
+    storage: Storage,
 }
 
 impl PreparedPixels {
     /// Expand finalized 8-bit grayscale bytes directly into an opaque Slint
-    /// `SharedPixelBuffer<Rgb8Pixel>` without allocating an intermediate RGBA8
-    /// canvas. Cancellation is checked before and after expansion, and cancelled
-    /// payloads are discarded.
+    /// `SharedPixelBuffer<Rgb8Pixel>` on the worker thread.
     pub(super) fn from_luma_owned(
         luma: Vec<u8>, width: u32, height: u32, mut cancelled: impl FnMut() -> bool,
     ) -> Result<Option<Self>> {
         if cancelled() { return Ok(None); }
-        let count = u64::from(width).checked_mul(u64::from(height));
-        ensure!(width > 0 && height > 0 && count.is_some_and(|count|
-            count <= crate::reader::MAX_VIEWPORT_PIXELS), "Invalid prepared pixel dimensions");
-        let length = usize::try_from(count.unwrap())?;
-        ensure!(luma.len() == length, "Prepared grayscale length does not match its dimensions");
-        let mut pixels = SharedPixelBuffer::<Rgb8Pixel>::new(width, height);
-        expand_luma_to_rgb8(&luma, pixels.make_mut_bytes());
+        validate_luma(&luma, width, height)?;
+        let pixels = build_rgb8_buffer(&luma, width, height);
         if cancelled() { return Ok(None); }
-        // Retain only the Slint allocation; drop the 1-byte luma buffer immediately.
         drop(luma);
-        Ok(Some(Self { pixels }))
+        Ok(Some(Self { storage: Storage::Rgb(pixels) }))
     }
 
-    pub(super) fn width(&self) -> u32 { self.pixels.width() }
-    pub(super) fn height(&self) -> u32 { self.pixels.height() }
-    pub(super) fn byte_len(&self) -> usize { self.pixels.as_bytes().len() }
-    pub(super) fn as_bytes(&self) -> &[u8] { self.pixels.as_bytes() }
+    /// Retain finalized 8-bit grayscale bytes without expanding to RGB8 until
+    /// needed by Slint (e.g. when a menu or overlay opens over the page).
+    pub(super) fn from_luma_deferred(
+        luma: Vec<u8>, width: u32, height: u32, mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Option<Self>> {
+        if cancelled() { return Ok(None); }
+        validate_luma(&luma, width, height)?;
+        Ok(Some(Self {
+            storage: Storage::DeferredLuma {
+                width,
+                height,
+                luma: Arc::new(luma),
+                rgb: Arc::new(OnceLock::new()),
+            },
+        }))
+    }
+
+    pub(super) fn width(&self) -> u32 {
+        match &self.storage {
+            Storage::Rgb(pixels) => pixels.width(),
+            Storage::DeferredLuma { width, .. } => *width,
+        }
+    }
+
+    pub(super) fn height(&self) -> u32 {
+        match &self.storage {
+            Storage::Rgb(pixels) => pixels.height(),
+            Storage::DeferredLuma { height, .. } => *height,
+        }
+    }
+
+    pub(super) fn is_deferred_luma(&self) -> bool {
+        matches!(self.storage, Storage::DeferredLuma { .. })
+    }
+
+    /// Return the underlying 1-byte Gray8 buffer when stored in deferred mode.
+    pub(super) fn luma_arc(&self) -> Option<Arc<Vec<u8>>> {
+        match &self.storage {
+            Storage::DeferredLuma { luma, .. } => Some(luma.clone()),
+            Storage::Rgb(_) => None,
+        }
+    }
+
+    /// Live memory footprint of the currently allocated pixel buffer(s).
+    pub(super) fn byte_len(&self) -> usize {
+        match &self.storage {
+            Storage::Rgb(pixels) => pixels.as_bytes().len(),
+            Storage::DeferredLuma { luma, rgb, .. } => {
+                luma.len().saturating_add(rgb.get().map_or(0, |buf| buf.as_bytes().len()))
+            }
+        }
+    }
+
+    /// Return RGB8 bytes, materializing lazily if stored as deferred luma.
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        self.rgb_buffer().as_bytes()
+    }
 
     /// Call on the UI thread after all generation and geometry checks pass.
-    pub(super) fn into_image(self) -> Image { Image::from_rgb8(self.pixels) }
+    pub(super) fn into_image(self) -> Image {
+        match self.storage {
+            Storage::Rgb(pixels) => Image::from_rgb8(pixels),
+            Storage::DeferredLuma { width, height, luma, rgb } => {
+                let buf = rgb.get_or_init(|| build_rgb8_buffer(&luma, width, height)).clone();
+                Image::from_rgb8(buf)
+            }
+        }
+    }
 
     /// Attach another UI reference without making the payload mutable or copied.
-    pub(super) fn image(&self) -> Image { Image::from_rgb8(self.pixels.clone()) }
+    pub(super) fn image(&self) -> Image {
+        Image::from_rgb8(self.rgb_buffer().clone())
+    }
+
+    fn rgb_buffer(&self) -> &SharedPixelBuffer<Rgb8Pixel> {
+        match &self.storage {
+            Storage::Rgb(pixels) => pixels,
+            Storage::DeferredLuma { width, height, luma, rgb } => {
+                rgb.get_or_init(|| build_rgb8_buffer(luma, *width, *height))
+            }
+        }
+    }
 
     #[cfg(test)]
     pub(super) fn same_allocation(&self, other: &Self) -> bool {
@@ -53,8 +136,26 @@ impl PreparedPixels {
     }
 
     fn allocation_key(&self) -> (usize, usize) {
-        (self.pixels.as_bytes().as_ptr() as usize, self.byte_len())
+        match &self.storage {
+            Storage::Rgb(pixels) => (pixels.as_bytes().as_ptr() as usize, pixels.as_bytes().len()),
+            Storage::DeferredLuma { luma, .. } => (luma.as_ptr() as usize, self.byte_len()),
+        }
     }
+}
+
+fn validate_luma(luma: &[u8], width: u32, height: u32) -> Result<()> {
+    let count = u64::from(width).checked_mul(u64::from(height));
+    ensure!(width > 0 && height > 0 && count.is_some_and(|count|
+        count <= crate::reader::MAX_VIEWPORT_PIXELS), "Invalid prepared pixel dimensions");
+    let length = usize::try_from(count.unwrap())?;
+    ensure!(luma.len() == length, "Prepared grayscale length does not match its dimensions");
+    Ok(())
+}
+
+fn build_rgb8_buffer(luma: &[u8], width: u32, height: u32) -> SharedPixelBuffer<Rgb8Pixel> {
+    let mut pixels = SharedPixelBuffer::<Rgb8Pixel>::new(width, height);
+    expand_luma_to_rgb8(luma, pixels.make_mut_bytes());
+    pixels
 }
 
 /// Expand 1-byte grayscale values into packed 3-byte RGB triples, writing
@@ -107,6 +208,19 @@ mod tests {
     }
 
     #[test]
+    fn deferred_luma_avoids_rgb_allocation_until_image_is_requested() {
+        let pixels = PreparedPixels::from_luma_deferred(vec![17, 255, 136], 3, 1, || false).unwrap().unwrap();
+        assert!(pixels.is_deferred_luma());
+        assert_eq!(pixels.byte_len(), 3);
+        let luma = pixels.luma_arc().unwrap();
+        assert_eq!(luma.as_slice(), &[17, 255, 136]);
+        let img = pixels.image();
+        let rgb = img.to_rgb8().unwrap();
+        assert_eq!(rgb.as_bytes(), &[17, 17, 17, 255, 255, 255, 136, 136, 136]);
+        assert_eq!(pixels.byte_len(), 3 + 9);
+    }
+
+    #[test]
     fn ui_images_and_shared_clones_keep_the_worker_allocation() {
         let pixels = prepared(vec![17, 255], 2, 1);
         let address = pixels.as_bytes().as_ptr();
@@ -122,6 +236,8 @@ mod tests {
         assert!(PreparedPixels::from_luma_owned(vec![0; 1], 2, 1, || false).is_err());
         assert!(PreparedPixels::from_luma_owned(Vec::new(), 0, 1, || false).is_err());
         assert!(PreparedPixels::from_luma_owned(vec![0; 2], 2, 1, || true).unwrap().is_none());
+        assert!(PreparedPixels::from_luma_deferred(vec![0; 1], 2, 1, || false).is_err());
+        assert!(PreparedPixels::from_luma_deferred(vec![0; 2], 2, 1, || true).unwrap().is_none());
     }
 
     #[test]

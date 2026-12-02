@@ -19,6 +19,7 @@
 
 mod clipboard;
 mod command;
+mod direct_reader;
 mod dithering;
 mod first_frame_signal;
 mod framebuffer;
@@ -38,6 +39,7 @@ mod touch;
 mod wakeup;
 
 pub use command::run_bounded_command;
+pub use direct_reader::{DirectGrayFrame, DirectReaderFrameHandle};
 pub use dithering::DitheringHandle;
 pub use first_frame_signal::{FirstFrameNotice, FirstFrameSignalError, FirstFrameSignalHandle};
 pub use lifecycle::DisplayLifecycleHandle;
@@ -148,10 +150,16 @@ pub struct KindleBackend<State = NoSchedule> {
     lifecycle_handle: DisplayLifecycleHandle,
     performance_trace: PerformanceTraceHandle,
     first_frame_signal: FirstFrameSignalHandle,
+    direct_reader_frame: DirectReaderFrameHandle,
     _state: PhantomData<State>,
 }
 
 impl<State> KindleBackend<State> {
+    /// Publish unobstructed content-only Gray8 comic pages directly to `/dev/fb0`.
+    pub fn direct_reader_frame_handle(&self) -> DirectReaderFrameHandle {
+        self.direct_reader_frame.clone()
+    }
+
     /// Admit background byte or metadata preparation after the initial full SEND.
     /// This never advances UI attachment, display completion, or input readiness.
     pub fn first_frame_signal_handle(&self) -> FirstFrameSignalHandle {
@@ -236,6 +244,7 @@ impl<State> KindleBackend<State> {
             lifecycle_handle: self.lifecycle_handle,
             performance_trace: self.performance_trace,
             first_frame_signal: self.first_frame_signal,
+            direct_reader_frame: self.direct_reader_frame,
             _state: PhantomData,
         }
     }
@@ -330,6 +339,7 @@ pub fn install(font_data: &[u8]) -> Result<KindleBackend, slint::PlatformError> 
     let lifecycle_handle = platform.lifecycle_handle();
     let performance_trace = platform.performance_trace_handle();
     let first_frame_signal = platform.first_frame_signal_handle();
+    let direct_reader_frame = platform.direct_reader_frame_handle();
     slint::platform::set_platform(Box::new(platform))
         .map_err(|e| slint::PlatformError::Other(format!("{e}")))?;
     Ok(KindleBackend {
@@ -343,6 +353,7 @@ pub fn install(font_data: &[u8]) -> Result<KindleBackend, slint::PlatformError> 
         lifecycle_handle,
         performance_trace,
         first_frame_signal,
+        direct_reader_frame,
         _state: PhantomData,
     })
 }
