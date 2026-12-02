@@ -693,12 +693,13 @@ startup_snapshot_is_fresh() {
 
 startup_snapshot_pause() {
     startup_snapshot_is_fresh && [ "$startup_elapsed_cs" -lt 298 ] || return 1
+    startup_pause_us=${1:-2000}
     # Close the handoff ends inside the child. Some shells temporarily apply
     # foreground command redirections in M itself, hiding the live endpoints
     # from O even while M retains them in its internal redirection stack.
     (
         exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
-        exec usleep 2000 </dev/null >/dev/null 2>&1
+        exec usleep "$startup_pause_us" </dev/null >/dev/null 2>&1
     )
 }
 
@@ -772,6 +773,7 @@ native_startup_snapshot() {
     NATIVE_READ_SEQUENCE=$((NATIVE_READ_SEQUENCE + 1))
     startup_owner_birth=''
     startup_attached=0
+    startup_post_attach_polls=0
     startup_receipt_attempted=0
     startup_retire_checks=500
     startup_retire_cs=''
@@ -826,7 +828,16 @@ native_startup_snapshot() {
             fi
         fi
         startup_checks=$((startup_checks - 1))
-        startup_snapshot_pause || break
+        if [ "$startup_attached" -eq 1 ]; then
+            startup_post_attach_polls=$((startup_post_attach_polls + 1))
+            if [ "$startup_post_attach_polls" -le 8 ]; then
+                startup_snapshot_pause 10000 || break
+            else
+                startup_snapshot_pause 3000 || break
+            fi
+        else
+            startup_snapshot_pause 2000 || break
+        fi
     done
     # The extra polls may prove closure, but cannot admit a snapshot after
     # consuming the original observation budget.

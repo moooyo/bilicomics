@@ -300,7 +300,6 @@ impl StartupReadPermit {
         ensure!(Instant::now() < self.deadline(), "Startup native-read deadline elapsed");
         self.lineage.recheck(&self.writer, self.binding, self.executable)?;
         self.grant.recheck(&self.writer.records)?;
-        self.writer.records.ensure_current()?;
         // The launch window also counts time spent in system suspend.
         startup_window_remaining(self.binding.scope.begin_cs, clock_ns(libc::CLOCK_BOOTTIME)?)?;
         ensure!(Instant::now() < self.deadline(), "Startup native-read deadline elapsed");

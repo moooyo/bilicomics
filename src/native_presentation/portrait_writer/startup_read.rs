@@ -19,9 +19,9 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::{self, File, Metadata},
     io::{self, Read, Write},
-    os::{fd::{AsRawFd, FromRawFd, RawFd}, unix::{fs::{FileTypeExt, MetadataExt, OpenOptionsExt}, process::CommandExt}},
+    os::{fd::{AsRawFd, FromRawFd, RawFd}, unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt}},
     path::PathBuf,
-    process::{Child, Command, ExitCode, Stdio},
+    process::ExitCode,
 };
 
 const FLAG: &str = "--native-startup-snapshot";
@@ -224,14 +224,19 @@ fn peer_pipe(pipe: &File, pid: u32, fd: RawFd, access: libc::c_int) -> Result<bo
         pipe.metadata().is_ok_and(|held| same_identity(&held, &meta))))
 }
 
-fn child_command(role: &str, profile: DeviceProfile, scope: Scope, owner: Member, until: u64) -> Command {
-    // This is the same running program, not a new lookup of the USB path.
-    let mut child = Command::new("/proc/self/exe");
-    child.args([FLAG, role, profile.id()]).args([
-        scope.master.pid.to_string(), scope.master.birth.to_string(), scope.sequence.to_string(),
-        scope.begin_cs.to_string(), owner.pid.to_string(), owner.birth.to_string(), until.to_string(),
-    ]);
-    child
+fn redirect_dev_null(fd: RawFd, flags: libc::c_int) {
+    // SAFETY: static c-string and valid target descriptor in a forked child.
+    unsafe {
+        let null = libc::open(c"/dev/null".as_ptr(), flags);
+        if null >= 0 {
+            if null != fd {
+                let _ = libc::dup2(null, fd);
+                libc::close(null);
+            }
+        } else {
+            libc::close(fd);
+        }
+    }
 }
 
 fn leader(writer: &Writer, profile: DeviceProfile, scope: Scope, owner: Member, until: u64) -> Result<()> {
@@ -253,16 +258,65 @@ fn leader(writer: &Writer, profile: DeviceProfile, scope: Scope, owner: Member, 
     let ["G", pid, birth, directory_dev, directory_ino, dev, ino] = fields.as_slice() else { bail!("Invalid startup grant channel"); };
     ensure!(parse_member(pid, birth)? == mine, "Startup grant is for another reader");
     let directory = &writer.records.identity;
-    ensure!((decimal(directory_dev)?, decimal(directory_ino)?) == (directory.dev(), directory.ino()),
+    let directory_dev = decimal(directory_dev)?;
+    let directory_ino = decimal(directory_ino)?;
+    let dev = decimal(dev)?;
+    let ino = decimal(ino)?;
+    ensure!((directory_dev, directory_ino) == (directory.dev(), directory.ino()),
         "Startup grant names a different lock directory");
     writer.records.ensure_current()?;
     remaining(until)?;
-    // A successful L exit is a faithful witness of the actual sampler's zero
-    // exit. No code path maps a signaled or failed sampler to success.
-    let status = child_command("sample", profile, scope, owner, until)
-        .args([pid, birth, directory_dev, directory_ino, dev, ino])
-        .stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::null()).status()?;
-    ensure!(status.success(), "Startup sampler failed");
+    let binding = StartupReadBinding {
+        scope,
+        owner,
+        leader: mine,
+        cutoff_ns: until,
+        directory_dev,
+        directory_ino,
+        dev,
+        ino,
+    };
+    // Fork the sampler directly from this single-threaded leader so the exact
+    // M/O/L/sampler lineage and executable identity are preserved without a
+    // redundant ELF reload. A successful L exit remains a faithful witness of
+    // the sampler's zero exit status.
+    // SAFETY: L is single-threaded with no locks held across fork.
+    let sampler_pid = syscall(unsafe { libc::fork() })?;
+    if sampler_pid == 0 {
+        drop(gate);
+        unsafe { libc::close(writer.records.directory.as_raw_fd()); }
+        redirect_dev_null(libc::STDIN_FILENO, libc::O_RDONLY);
+        redirect_dev_null(libc::STDERR_FILENO, libc::O_WRONLY);
+        let code = match (|| -> Result<()> {
+            let record = sample(profile, binding, local_deadline(until)?)?;
+            let body = format!("{record}\n");
+            remaining(until)?;
+            write_frame(libc::STDOUT_FILENO, body.as_bytes())?;
+            Ok(())
+        })() {
+            Ok(()) => 0,
+            Err(_) => 1,
+        };
+        unsafe { libc::_exit(code) };
+    }
+    drop(gate);
+    // Close leader's copy of stdout so O observes EOF immediately when sampler exits.
+    unsafe { libc::close(libc::STDOUT_FILENO) };
+    let mut status: libc::c_int = 0;
+    loop {
+        let rc = unsafe { libc::waitpid(sampler_pid, &mut status, 0) };
+        if rc == sampler_pid {
+            break;
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+    }
+    ensure!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "Startup sampler failed");
     Ok(())
 }
 
@@ -321,7 +375,7 @@ impl Grant {
 
 #[derive(Default)]
 struct Transaction {
-    leader: Option<Child>,
+    leader: Option<libc::pid_t>,
     bound_group: bool,
     grant: Option<Grant>,
 }
@@ -337,30 +391,80 @@ impl Transaction {
         ensure!(writer.records.read_optional(GRANT)?.is_none(), "Startup grant slot is not empty");
         remaining(until)?;
         ensure!(channels.active(scope)?, "Launcher cancelled startup");
-        let mut command = child_command("leader", profile, scope, owner, until);
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        // SAFETY: setsid is called before executing the private group leader,
-        // using only async-signal-safe calls in the pre-exec function.
-        unsafe { command.pre_exec(|| syscall(libc::setsid()).map(|_| ())); }
-        let child = self.leader.insert(command.spawn()?);
-        let pid = child.id();
-        // Pin the group before waiting for readiness, so cancellation at the
-        // gate can still retire the original group without guessing its identity.
-        let pin = leader_identity(writer, owner, pid)?;
-        self.bound_group = true;
-        let output = child.stdout.take().context("Startup reader output is unavailable")?;
-        let output = File::from(std::os::fd::OwnedFd::from(output));
-        nonblocking(output.as_raw_fd())?;
-        let mut armed = Vec::new();
-        loop {
+        let (gate_r, gate_w) = pipe()?;
+        let (out_r, out_w) = pipe()?;
+        // Fork the private session leader directly from this single-threaded
+        // owner to preserve exact M/O/L isolation and executable identity
+        // without reloading the ELF image.
+        // SAFETY: O is single-threaded with no locks held across fork.
+        let pid = syscall(unsafe { libc::fork() })?;
+        if pid == 0 {
+            // Close O's handoff pipes, directory fd, and unused pipe ends before setsid/watchdog.
+            unsafe {
+                libc::close(channels.control.as_raw_fd());
+                libc::close(channels.result.as_raw_fd());
+                libc::close(writer.records.directory.as_raw_fd());
+                libc::close(gate_w.as_raw_fd());
+                libc::close(out_r.as_raw_fd());
+                if libc::dup2(gate_r.as_raw_fd(), libc::STDIN_FILENO) < 0 {
+                    libc::_exit(1);
+                }
+                if libc::dup2(out_w.as_raw_fd(), libc::STDOUT_FILENO) < 0 {
+                    libc::_exit(1);
+                }
+                if gate_r.as_raw_fd() != libc::STDIN_FILENO {
+                    libc::close(gate_r.as_raw_fd());
+                }
+                if out_w.as_raw_fd() != libc::STDOUT_FILENO {
+                    libc::close(out_w.as_raw_fd());
+                }
+                redirect_dev_null(libc::STDERR_FILENO, libc::O_WRONLY);
+                if libc::setsid() < 0 {
+                    libc::_exit(1);
+                }
+            }
+            // Release leaked pipe File wrappers without closing fds twice.
+            std::mem::forget(gate_r);
+            std::mem::forget(gate_w);
+            std::mem::forget(out_r);
+            std::mem::forget(out_w);
+            let code = match (|| -> Result<()> {
+                write_frame(libc::STDOUT_FILENO, b"S")?;
+                let leader_writer = Writer::from_environment()?;
+                leader(&leader_writer, profile, scope, owner, until)
+            })() {
+                Ok(()) => 0,
+                Err(_) => 1,
+            };
+            unsafe { libc::_exit(code) };
+        }
+        drop(gate_r);
+        drop(out_w);
+        self.leader = Some(pid);
+        let output = out_r;
+        // Wait for setsid confirmation ("S") before pinning the new session leader.
+        let mut ready = Vec::with_capacity(2);
+        while ready.is_empty() {
             remaining(until)?;
             ensure!(channels.active(scope)?, "Launcher cancelled startup");
-            ensure!(!drain(&output, &mut armed, 1)?, "Startup reader closed before its grant");
-            if armed == b"A" { break; }
-            ensure!(armed.is_empty(), "Invalid startup watchdog acknowledgement");
+            ensure!(!drain(&output, &mut ready, 2)?, "Startup reader closed before setsid");
+            if !ready.is_empty() { break; }
             poll_readable(output.as_raw_fd(), until)?;
         }
-        ensure!(leader_identity(writer, owner, pid)? == pin
+        ensure!(ready[0] == b'S', "Invalid startup leader session acknowledgement");
+        // Pin the group before waiting for watchdog readiness, so cancellation at
+        // the gate can still retire the original group without guessing its identity.
+        let pin = leader_identity(writer, owner, pid as u32)?;
+        self.bound_group = true;
+        while ready.len() < 2 {
+            remaining(until)?;
+            ensure!(channels.active(scope)?, "Launcher cancelled startup");
+            ensure!(!drain(&output, &mut ready, 2)?, "Startup reader closed before its grant");
+            if ready.len() >= 2 { break; }
+            poll_readable(output.as_raw_fd(), until)?;
+        }
+        ensure!(ready == b"SA", "Invalid startup watchdog acknowledgement");
+        ensure!(leader_identity(writer, owner, pid as u32)? == pin
             && member(&owner_identity(writer, scope, owner.pid)?) == owner, "Startup grant lineage changed");
         ensure!(channels.active(scope)?, "Launcher cancelled startup");
         remaining(until)?;
@@ -373,8 +477,7 @@ impl Transaction {
             dev: meta.dev(), ino: meta.ino(),
         };
         grant.publish(writer, binding)?;
-        let gate = child.stdin.take().context("Startup reader gate is unavailable")?;
-        nonblocking(gate.as_raw_fd())?;
+        let gate = gate_w;
         remaining(until)?;
         ensure!(channels.active(scope)?, "Launcher cancelled startup");
         let token = format!("G:{}:{}:{}:{}:{}:{}\n", pin.pid, pin.birth,
@@ -388,7 +491,7 @@ impl Transaction {
             remaining(until)?;
             ensure!(channels.active(scope)?, "Launcher cancelled startup");
             if !eof { eof = drain(&output, &mut bytes, BODY_LIMIT)?; }
-            match observe_child(pid as libc::pid_t)? {
+            match observe_child(pid)? {
                 Some(false) => bail!("Startup reader did not exit successfully"),
                 Some(true) if eof => {
                     ensure!(!bytes.is_empty(), "Startup reader returned no body");
@@ -422,7 +525,7 @@ impl Transaction {
                 Ok(())
             }),
         };
-        let pid = self.leader.as_ref().map(|child| child.id() as libc::pid_t);
+        let pid = self.leader;
         // Authorization could fail before confirming the group's identity. In
         // that case stop only the direct unreaped child, not an assumed group.
         // An elapsed deadline disallows further waiting or a terminal, but not
@@ -642,6 +745,7 @@ fn receive(writer: &Writer, scope: Scope, owner: Member) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn startup_wire_numbers_and_raw_hex_are_exact() {

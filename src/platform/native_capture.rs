@@ -57,8 +57,15 @@ fn record_text(raw: &str) -> Result<&str, PlatformError> {
     Ok(value)
 }
 
+fn remaining_budget(source: &impl CaptureSource) -> Result<Duration, PlatformError> {
+    CAPTURE_TIMEOUT
+        .checked_sub(source.elapsed())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(timeout)
+}
+
 fn read_query(source: &mut impl CaptureSource, query: Query) -> Result<String, PlatformError> {
-    let remaining = checkpoint(source)?;
+    let remaining = remaining_budget(source)?;
     let raw = source.query(query, remaining)?;
     checkpoint(source)?;
     record_text(&raw)?;
@@ -66,7 +73,7 @@ fn read_query(source: &mut impl CaptureSource, query: Query) -> Result<String, P
 }
 
 fn read_metadata(source: &mut impl CaptureSource) -> Result<PortraitMetadata, PlatformError> {
-    let remaining = checkpoint(source)?;
+    let remaining = remaining_budget(source)?;
     let metadata = source.metadata(remaining)?;
     checkpoint(source)?;
     if metadata.rotation > 3 {
@@ -89,6 +96,7 @@ fn capture_with(
     profile: DeviceProfile,
     source: &mut impl CaptureSource,
 ) -> Result<String, PlatformError> {
+    checkpoint(source)?;
     let power = read_query(source, Query::Power)?;
     if record_text(&power)? != "active" {
         return Ok("not-active".into());

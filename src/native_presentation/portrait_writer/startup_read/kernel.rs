@@ -178,7 +178,7 @@ fn wait_nohang(pid: libc::pid_t) -> io::Result<libc::pid_t> {
 
 pub(super) fn retire(leader: Option<libc::pid_t>, until: u64) -> Result<()> {
     let mut unreaped = leader;
-    for _ in 0..50 {
+    for _ in 0..500 {
         remaining(until)?;
         if let Some(pid) = unreaped {
             match wait_nohang(pid)? {
@@ -209,7 +209,7 @@ pub(super) fn retire(leader: Option<libc::pid_t>, until: u64) -> Result<()> {
                 }
             }
         }
-        std::thread::sleep(remaining(until)?.min(Duration::from_millis(20)));
+        std::thread::sleep(remaining(until)?.min(POLL));
     }
     anyhow::bail!("Startup reader subtree did not retire")
 }
