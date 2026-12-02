@@ -173,16 +173,16 @@ fn assert_no_y4(fixture: &Fixture) {
     assert_eq!(fixture.hardware.enabled_requests.load(Ordering::Acquire), 0);
 }
 
-fn assert_palette(rgba: &[u8]) {
-    for pixel in rgba.chunks_exact(4) {
-        assert_eq!(pixel, &[pixel[0], pixel[0], pixel[0], 255]);
+fn assert_palette(rgb: &[u8]) {
+    for pixel in rgb.chunks_exact(3) {
+        assert_eq!(pixel, &[pixel[0], pixel[0], pixel[0]]);
         assert_eq!(pixel[0] % 17, 0);
     }
 }
 
-fn assert_binary(rgba: &[u8]) {
-    assert_palette(rgba);
-    assert!(rgba.chunks_exact(4).all(|pixel| matches!(pixel[0], 0 | 255)));
+fn assert_binary(rgb: &[u8]) {
+    assert_palette(rgb);
+    assert!(rgb.chunks_exact(3).all(|pixel| matches!(pixel[0], 0 | 255)));
 }
 
 fn is_du(kind: RefreshKind) -> bool { matches!(kind, RefreshKind::Fast | RefreshKind::FastFull) }
@@ -533,7 +533,7 @@ async fn fast_remembers_cpu_choices_without_gray_settlement_and_keeps_manual_ful
     fixture.app.change_reader_setting("refresh-mode:normal")?;
     let pixels = import_target(&mut fixture)?;
     assert_palette(&pixels);
-    assert!(pixels.chunks_exact(4).any(|pixel| !matches!(pixel[0], 0 | 255)));
+    assert!(pixels.chunks_exact(3).any(|pixel| !matches!(pixel[0], 0 | 255)));
     let state = fixture.app.reading.as_ref().unwrap();
     assert_eq!(state.saved.dither_method, "floyd_steinberg");
     assert_product_method(state.presented_core.as_ref().unwrap().settings(), SpatialDither::FloydSteinberg);

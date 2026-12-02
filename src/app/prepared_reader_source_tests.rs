@@ -136,7 +136,7 @@ fn ordinary_and_predicted_workers_finalize_shared_pixels_before_delivery() -> Re
     let expected = ready(prepare_reader_frame_profiled(&mut ordinary, &fixture.files,
         viewport(), (7, 9), &AtomicBool::new(false), Some(&mut ordinary_profile))?)?;
     assert_single_stage(&ordinary_profile, "worker_pixel_prepare");
-    assert_eq!(expected.pixel_bytes(), u64::from(viewport().width) * u64::from(viewport().height) * 4);
+    assert_eq!(expected.pixel_bytes(), u64::from(viewport().width) * u64::from(viewport().height) * 3);
 
     let mut prediction_profile = ReaderPreparationProfile::default();
     let next = prepare_next_frame(inputs.target, inputs.key, &fixture.files,

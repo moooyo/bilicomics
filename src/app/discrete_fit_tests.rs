@@ -428,7 +428,7 @@ fn pixel_fixture(directory: &Path, source: &image::GrayImage, viewport: Viewport
 
 fn ink_bounds(raster: &Raster) -> Option<(u32, u32, u32, u32)> {
     let (mut left, mut top, mut right, mut bottom) = (raster.width, raster.height, 0, 0);
-    for (position, pixel) in raster.pixels.as_bytes().chunks_exact(4).enumerate() {
+    for (position, pixel) in raster.pixels.as_bytes().chunks_exact(3).enumerate() {
         // The threshold isolates the black marker from interpolation fringes.
         if pixel[0] >= 128 { continue; }
         let x = position as u32 % raster.width;
@@ -469,7 +469,7 @@ fn assert_stored_fit_pixels(source: &image::GrayImage, viewport: Viewport, fit: 
     app.apply_prepared_reader(generation, version, None, Ok(prepared));
     let state = app.reading.as_ref().unwrap();
     let presented = state.presented_core.as_ref().unwrap();
-    let imported = state.page.to_rgba8().context("Read back the pixels actually imported by the application")?;
+    let imported = state.page.to_rgb8().context("Read back the pixels actually imported by the application")?;
     assert_eq!((imported.width(), imported.height()), (viewport.width, viewport.height));
     assert_eq!(imported.as_bytes(), expected_pixels.as_slice());
     assert_eq!(state.metadata, expected_metadata);

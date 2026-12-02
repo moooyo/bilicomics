@@ -248,7 +248,7 @@ async fn a_real_next_navigation_consumes_the_slot_under_its_new_render_version()
     let state = app.reading.as_ref().unwrap();
     assert_eq!(state.presented_core.as_ref().unwrap().anchor(0), expected_anchor);
     assert_eq!(state.metadata, expected_metadata);
-    assert_eq!(state.page.to_rgba8().unwrap().as_bytes().as_ptr(), expected_pixels.as_bytes().as_ptr());
+    assert_eq!(state.page.to_rgb8().unwrap().as_bytes().as_ptr(), expected_pixels.as_bytes().as_ptr());
     assert_eq!(state.performance_presented.map(Operation::id), Some(91));
     assert!(matches!(state.next_frame, NextFrameSlot::Empty));
     app.save_reading_position()?;
@@ -292,7 +292,7 @@ async fn next_input_collects_a_completed_mailbox_prediction_before_changing_its_
     let state = app.reading.as_ref().unwrap();
     assert_eq!(state.presented_core.as_ref().unwrap().anchor(0), expected_anchor);
     assert_eq!(state.metadata, expected_metadata);
-    assert_eq!(state.page.to_rgba8().unwrap().as_bytes().as_ptr(), expected_pixels.as_bytes().as_ptr());
+    assert_eq!(state.page.to_rgb8().unwrap().as_bytes().as_ptr(), expected_pixels.as_bytes().as_ptr());
     assert_eq!(callbacks.load(Ordering::SeqCst), 1);
     app.close_reader()?;
     Ok(())
@@ -320,7 +320,7 @@ async fn a_queued_prediction_still_rechecks_changed_png_bytes_before_reusing_pix
     assert_eq!(app.reading.as_ref().unwrap().displayed_anchor(0).unwrap().0, previous_anchor);
     finish_render(&mut app).await?;
     let state = app.reading.as_ref().unwrap();
-    let actual = state.page.to_rgba8().unwrap();
+    let actual = state.page.to_rgb8().unwrap();
     assert_eq!(state.presented_core.as_ref().unwrap().anchor(0), expected_anchor);
     assert_ne!(actual.as_bytes().as_ptr(), old_pixels.as_bytes().as_ptr());
     assert_ne!(actual.as_bytes(), old_pixels.as_bytes());
@@ -352,7 +352,7 @@ async fn cancelled_or_stale_viewport_mailbox_predictions_are_not_collected_by_ne
         finish_render(&mut app).await?;
         let state = app.reading.as_ref().unwrap();
         assert_eq!(state.presented_core.as_ref().unwrap().anchor(0), expected_anchor);
-        assert_ne!(state.page.to_rgba8().unwrap().as_bytes().as_ptr(), old_pixels.as_bytes().as_ptr(),
+        assert_ne!(state.page.to_rgb8().unwrap().as_bytes().as_ptr(), old_pixels.as_bytes().as_ptr(),
             "The fallback reused a {guard} queued allocation");
         app.close_reader()?;
     }
@@ -564,6 +564,7 @@ async fn shared_payload_accounting_counts_aliases_once_and_rejects_distinct_over
     frame.frame.second = Some(large);
     assert!(frame.retained_bytes() < NEXT_FRAME_BYTES, "Two handles must count their one allocation once");
     frame.frame.second = Some(rgba_raster(vec![255; 1860 * 2480 * 4], 1860, 2480));
+    frame.frame.overview = Some(rgba_raster(vec![255; 1860 * 2480 * 4], 1860, 2480));
     assert!(frame.retained_bytes() > NEXT_FRAME_BYTES);
     publish_candidate(&mut app, frame);
     assert!(matches!(app.reading.as_ref().unwrap().next_frame, NextFrameSlot::Empty));

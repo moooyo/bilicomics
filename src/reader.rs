@@ -317,6 +317,21 @@ pub struct RenderedPage {
     pub dark_fraction: f32,
 }
 
+/// Finalized viewport-sized 8-bit grayscale raster without RGBA expansion.
+/// Application workers expand this directly into an opaque `Rgb8Pixel` Slint
+/// buffer so full-screen draws bypass alpha blending and intermediate RGBA
+/// allocations.
+pub(crate) struct RenderedLumaPage {
+    pub luma: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub crop: SourceRect,
+    pub overlap_from_previous: bool,
+    pub dark_fraction: f32,
+}
+
 /// Optional stage totals for worker-side image preparation, in microseconds.
 ///
 /// The counters may cover several source loads and frames (for example a spread
@@ -974,13 +989,39 @@ impl ReaderCore {
             &RenderCancellation::for_flag(cancelled), profile)
     }
 
+    pub(crate) fn render_validated_source_luma_cancellable(&mut self, source: &ValidatedGraySource, viewport: Viewport,
+        cancelled: &AtomicBool, profile: Option<&mut ReaderPreparationProfile>) -> Result<Option<RenderedLumaPage>>
+    {
+        self.render_source_identity_with_completer(&source.pixels, viewport,
+            Some(source.proof.sha256()), Some(&source.proof), ReaderResources::shared(),
+            &RenderCancellation::for_flag(cancelled), profile, Self::complete_rendered_luma_frame)
+    }
+
     pub(crate) fn render_prepared_source_cancellable(&mut self, source: &PreparedGraySource,
-        viewport: Viewport, cancelled: &AtomicBool, mut profile: Option<&mut ReaderPreparationProfile>)
+        viewport: Viewport, cancelled: &AtomicBool, profile: Option<&mut ReaderPreparationProfile>)
         -> Result<Option<RenderedPage>>
+    {
+        self.render_prepared_source_with_completer(source, viewport, cancelled, profile, Self::complete_rendered_frame)
+    }
+
+    pub(crate) fn render_prepared_source_luma_cancellable(&mut self, source: &PreparedGraySource,
+        viewport: Viewport, cancelled: &AtomicBool, profile: Option<&mut ReaderPreparationProfile>)
+        -> Result<Option<RenderedLumaPage>>
+    {
+        self.render_prepared_source_with_completer(source, viewport, cancelled, profile, Self::complete_rendered_luma_frame)
+    }
+
+    fn render_prepared_source_with_completer<T>(&mut self, source: &PreparedGraySource,
+        viewport: Viewport, cancelled: &AtomicBool, mut profile: Option<&mut ReaderPreparationProfile>,
+        complete: fn(&mut Self, &GrayImage, Viewport, FrameLayout, &RenderCancellation<'_>,
+            Option<&mut ReaderPreparationProfile>, Option<Span>) -> Result<Option<T>>)
+        -> Result<Option<T>>
     {
         let PreparedGraySource::Scaled(source) = source else {
             let PreparedGraySource::Original(source) = source else { unreachable!() };
-            return self.render_validated_source_cancellable(source, viewport, cancelled, profile);
+            return self.render_source_identity_with_completer(&source.pixels, viewport,
+                Some(source.proof.sha256()), Some(&source.proof), ReaderResources::shared(),
+                &RenderCancellation::for_flag(cancelled), profile, complete);
         };
         let cancellation = RenderCancellation::for_flag(cancelled);
         if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
@@ -1003,7 +1044,7 @@ impl ReaderCore {
         let layout = layout?;
         if layout.geometry != source.key.geometry { return Err(ReaderError::InvalidSettings); }
         let started = profile_start(&profile);
-        self.complete_rendered_frame(&source.pixels, viewport, layout, &cancellation, profile, started)
+        complete(self, &source.pixels, viewport, layout, &cancellation, profile, started)
     }
 
     fn render_source_identity(&mut self, source: &GrayImage, viewport: Viewport, identity: Option<&str>,
@@ -1022,7 +1063,17 @@ impl ReaderCore {
 
     fn render_source_identity_cancellable_with_resources(&mut self, source: &GrayImage,
         viewport: Viewport, identity: Option<&str>, proof: Option<&ValidatedImage>, resources: &ReaderResources,
-        cancellation: &RenderCancellation<'_>, mut profile: Option<&mut ReaderPreparationProfile>) -> Result<Option<RenderedPage>>
+        cancellation: &RenderCancellation<'_>, profile: Option<&mut ReaderPreparationProfile>) -> Result<Option<RenderedPage>>
+    {
+        self.render_source_identity_with_completer(source, viewport, identity, proof, resources,
+            cancellation, profile, Self::complete_rendered_frame)
+    }
+
+    fn render_source_identity_with_completer<T>(&mut self, source: &GrayImage,
+        viewport: Viewport, identity: Option<&str>, proof: Option<&ValidatedImage>, resources: &ReaderResources,
+        cancellation: &RenderCancellation<'_>, mut profile: Option<&mut ReaderPreparationProfile>,
+        complete: fn(&mut Self, &GrayImage, Viewport, FrameLayout, &RenderCancellation<'_>,
+            Option<&mut ReaderPreparationProfile>, Option<Span>) -> Result<Option<T>>) -> Result<Option<T>>
     {
         if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
         let started = profile_start(&profile);
@@ -1074,7 +1125,7 @@ impl ReaderCore {
                 }
                 let started = profile_start(&profile);
                 drop(grayscale);
-                return self.complete_rendered_frame(&cached, viewport, layout, cancellation, profile, started);
+                return complete(self, &cached, viewport, layout, cancellation, profile, started);
             }
         }
         let started = profile_start(&profile);
@@ -1099,7 +1150,7 @@ impl ReaderCore {
         }
         let started = profile_start(&profile);
         drop(grayscale);
-        self.complete_rendered_frame(&resized, viewport, layout, cancellation, profile, started)
+        complete(self, &resized, viewport, layout, cancellation, profile, started)
     }
 
     /// Software and native pixels share the same source-sized layout and anchor.
@@ -1204,6 +1255,35 @@ impl ReaderCore {
         }))
     }
 
+    fn complete_rendered_luma_frame(&mut self, resized: &GrayImage, viewport: Viewport, layout: FrameLayout,
+        cancellation: &RenderCancellation<'_>, mut profile: Option<&mut ReaderPreparationProfile>, started: Option<Span>)
+        -> Result<Option<RenderedLumaPage>>
+    {
+        let FrameLayout { width, height, geometry, overlap_from_previous, .. } = layout;
+        let FitGeometry { crop, width: target_width, height: target_height, origin_x, origin_y, .. } = geometry;
+        let left = (viewport.width - target_width) / 2;
+        let top = (viewport.height - target_height) / 2;
+        let painted = self.paint_canvas_luma_cancellable(resized, viewport, left, top, cancellation);
+        let completed = matches!(&painted, Ok(Some(_)));
+        profile_elapsed(&mut profile, started, "canvas", completed,
+            completed.then_some(|profile: &mut ReaderPreparationProfile| &mut profile.canvas_us));
+        let Some((luma, dark_pixels)) = painted? else { return Ok(None); };
+        if let Some(profile) = profile.as_deref_mut() {
+            profile.rendered_frames = profile.rendered_frames.saturating_add(1);
+            profile.resized_pixels = profile.resized_pixels.saturating_add(u64::from(target_width) * u64::from(target_height));
+            profile.output_bytes = profile.output_bytes.saturating_add(u64::from(viewport.width) * u64::from(viewport.height));
+        }
+        let (source_x, source_y) = unrotate_point(
+            origin_x / f64::from(width), origin_y / f64::from(height), self.settings.rotation);
+        self.source_x = source_x;
+        self.source_y = source_y;
+        Ok(Some(RenderedLumaPage {
+            luma, width: viewport.width, height: viewport.height,
+            source_width: width, source_height: height, crop, overlap_from_previous,
+            dark_fraction: dark_pixels as f32 / (u64::from(viewport.width) * u64::from(viewport.height)) as f32,
+        }))
+    }
+
     fn resize_crop_cancellable(&self, source: &GrayImage, crop: SourceRect, width: u32, height: u32,
         cancellation: &RenderCancellation<'_>) -> Option<GrayImage>
     {
@@ -1269,6 +1349,16 @@ impl ReaderCore {
             return Ok((!cancellation.is_cancelled(RenderWork::Boundary, 0)).then_some(canvas));
         }
         Ok(paint_quantized_canvas_cancellable(source, viewport, left, top, self.settings.dither,
+            self.settings.uses_hardware_dither(), self.settings.fast_mode, cancellation))
+    }
+
+    fn paint_canvas_luma_cancellable(&self, source: &GrayImage, viewport: Viewport, left: u32, top: u32,
+        cancellation: &RenderCancellation<'_>) -> Result<Option<(Vec<u8>, u64)>>
+    {
+        if !self.settings.fast_mode && let Some(method) = self.settings.effective_spatial_dither() {
+            return paint_spatial_canvas_luma(source, viewport, left, top, method, cancellation);
+        }
+        Ok(paint_quantized_canvas_luma_cancellable(source, viewport, left, top, self.settings.dither,
             self.settings.uses_hardware_dither(), self.settings.fast_mode, cancellation))
     }
 
@@ -1966,6 +2056,56 @@ fn paint_spatial_canvas(source: &GrayImage, viewport: Viewport, left: u32, top: 
     Ok(Some((canvas, dark)))
 }
 
+/// Quantize into a 1-byte viewport grayscale canvas without RGBA expansion.
+fn paint_spatial_canvas_luma(source: &GrayImage, viewport: Viewport, left: u32, top: u32,
+    method: SpatialDither, cancellation: &RenderCancellation<'_>) -> Result<Option<(Vec<u8>, u64)>>
+{
+    viewport.validate()?;
+    if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
+    if source.width() == 0 || source.height() == 0
+        || left.checked_add(source.width()).is_none_or(|right| right > viewport.width)
+        || top.checked_add(source.height()).is_none_or(|bottom| bottom > viewport.height)
+    { return Err(ReaderError::InvalidViewport); }
+    let width = viewport.width as usize;
+    let length = width * viewport.height as usize;
+    let mut gray = Vec::with_capacity(length);
+    while gray.len() < length {
+        if cancellation.is_cancelled(RenderWork::CanvasFill, gray.len()) { return Ok(None); }
+        gray.resize((gray.len() + RENDER_COPY_BLOCK_BYTES).min(length), 255);
+    }
+    let source_width = source.width() as usize;
+    let source_length = source_width * source.height() as usize;
+    let source_pixels = source.as_raw().get(..source_length).ok_or_else(||
+        ReaderError::SpatialDither(anyhow::anyhow!("The prepared grayscale source storage is incomplete")))?;
+    for (y, row) in source_pixels.chunks_exact(source_width).enumerate() {
+        let start = (top as usize + y) * width + left as usize;
+        for first in (0..source_width).step_by(RENDER_PIXEL_BLOCK) {
+            if cancellation.is_cancelled(RenderWork::CanvasGrayCopy, y * source_width + first) { return Ok(None); }
+            let end = (first + RENDER_PIXEL_BLOCK).min(source_width);
+            gray[start + first..start + end].copy_from_slice(&row[first..end]);
+        }
+    }
+    let mut gray = GrayImage::from_raw(viewport.width, viewport.height, gray)
+        .expect("A validated viewport owns exactly one grayscale byte per pixel");
+    let mut checks = 0usize;
+    let applied = spatial_dither::apply_with_cancel(&mut gray, method, || {
+        let cancelled = cancellation.is_cancelled(RenderWork::SpatialDither, checks);
+        checks = checks.saturating_add(1);
+        if cancelled { Err(anyhow::anyhow!("Reader spatial preparation was cancelled")) } else { Ok(()) }
+    });
+    if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
+    applied.map_err(ReaderError::SpatialDither)?;
+    let mut dark = 0;
+    for (block, pixels) in gray.as_raw().chunks(RENDER_PIXEL_BLOCK).enumerate() {
+        if cancellation.is_cancelled(RenderWork::CanvasPixels, block * RENDER_PIXEL_BLOCK) { return Ok(None); }
+        for &tone in pixels {
+            dark += u64::from(tone <= 68);
+        }
+    }
+    if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
+    Ok(Some((gray.into_raw(), dark)))
+}
+
 /// Paint complete, opaque RGBA rows without changing the crop-local Bayer phase.
 fn paint_quantized_canvas(source: &GrayImage, viewport: Viewport, left: u32, top: u32,
     dither: bool, hardware_dither: bool, fast_mode: bool) -> (Vec<u8>, u64)
@@ -2014,6 +2154,38 @@ fn paint_quantized_canvas_cancellable(source: &GrayImage, viewport: Viewport, le
                 let tone = canvas_tone(value, x, y, dither, hardware_dither, fast_mode);
                 dark += u64::from(tone <= 68);
                 output.copy_from_slice(&[tone, tone, tone, 255]);
+            }
+        }
+    }
+    if cancellation.is_cancelled(RenderWork::Boundary, 0) { return None; }
+    Some((canvas, dark))
+}
+
+/// Paint a 1-byte viewport grayscale canvas directly for application workers.
+fn paint_quantized_canvas_luma_cancellable(source: &GrayImage, viewport: Viewport, left: u32, top: u32,
+    dither: bool, hardware_dither: bool, fast_mode: bool, cancellation: &RenderCancellation<'_>) -> Option<(Vec<u8>, u64)>
+{
+    if cancellation.is_cancelled(RenderWork::Boundary, 0) { return None; }
+    let stride = viewport.width as usize;
+    let length = stride * viewport.height as usize;
+    let mut canvas = Vec::with_capacity(length);
+    while canvas.len() < length {
+        if cancellation.is_cancelled(RenderWork::CanvasFill, canvas.len()) { return None; }
+        canvas.resize((canvas.len() + RENDER_COPY_BLOCK_BYTES).min(length), 255);
+    }
+    let width = source.width() as usize;
+    let mut dark = 0;
+    for (y, row) in source.as_raw().chunks_exact(width).enumerate() {
+        let start = (top as usize + y) * stride + left as usize;
+        let output = &mut canvas[start..start + width];
+        for first in (0..width).step_by(RENDER_PIXEL_BLOCK) {
+            if cancellation.is_cancelled(RenderWork::CanvasPixels, y * width + first) { return None; }
+            let end = (first + RENDER_PIXEL_BLOCK).min(width);
+            for (offset, (&value, dst)) in row[first..end].iter().zip(&mut output[first..end]).enumerate() {
+                let x = first + offset;
+                let tone = canvas_tone(value, x, y, dither, hardware_dither, fast_mode);
+                dark += u64::from(tone <= 68);
+                *dst = tone;
             }
         }
     }

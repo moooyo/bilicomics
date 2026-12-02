@@ -526,8 +526,7 @@ impl Platform for KindlePlatform {
                 .expect("refresh queue poisoned")
                 .take();
             let complete_frame_replacement = pending.requires_complete_frame();
-            let use_rgb = self.performance_trace.rgb_fingerprints_enabled()
-                || pending.is_nonflashing_du_repaint();
+            let use_rgb = self.performance_trace.rgb_fingerprints_enabled();
             let buffer_kind_changed = !initial_fill && use_rgb != last_render_was_rgb;
             let full_repaint = rotation_changed || force_full || dithering_changed
                 || complete_frame_replacement || buffer_kind_changed;
@@ -716,9 +715,17 @@ impl Platform for KindlePlatform {
                 // Retain every mapping/dithering barrier, but allow an explicit
                 // DU scene replacement only after proving the whole new image
                 // is binary and no lifecycle or rotation protection applies.
-                let binary_du_repaint = did_draw && full_repaint && use_rgb && binary_du_repaint_allowed(
-                    &pending, &rgb_buffer, (panel_width, panel_height), rotation_changed,
-                    force_full, sleep_token.is_some(), self.dithering.requested());
+                let binary_du_repaint = did_draw && full_repaint && if use_rgb {
+                    binary_du_repaint_allowed(
+                        &pending, &rgb_buffer, (panel_width, panel_height), rotation_changed,
+                        force_full, sleep_token.is_some(), self.dithering.requested(),
+                    )
+                } else {
+                    binary_du_repaint_allowed_gray(
+                        &pending, &gray_frame_buffer, (panel_width, panel_height), rotation_changed,
+                        force_full, sleep_token.is_some(), self.dithering.requested(),
+                    )
+                };
                 if did_draw && full_repaint && !binary_du_repaint {
                     let fast_startup_du = initial_draw && !complete_frame_replacement
                         && sleep_token.is_none() && self.lifecycle.take_fast_initial_startup_du();
@@ -859,6 +866,22 @@ impl Platform for KindlePlatform {
     }
 }
 
+fn binary_du_repaint_guard(
+    pending: &PendingRefresh,
+    panel_size: (u32, u32),
+    rotation_changed: bool,
+    lifecycle_forced: bool,
+    sleep_pending: bool,
+    hardware_y4_requested: bool,
+) -> Option<usize> {
+    if rotation_changed || lifecycle_forced || sleep_pending || hardware_y4_requested
+        || !pending.is_nonflashing_du_repaint()
+    {
+        return None;
+    }
+    (panel_size.0 as usize).checked_mul(panel_size.1 as usize).filter(|&expected| expected != 0)
+}
+
 fn binary_du_repaint_allowed(
     pending: &PendingRefresh,
     pixels: &[Rgb8Pixel],
@@ -868,17 +891,32 @@ fn binary_du_repaint_allowed(
     sleep_pending: bool,
     hardware_y4_requested: bool,
 ) -> bool {
-    if rotation_changed || lifecycle_forced || sleep_pending || hardware_y4_requested
-        || !pending.is_nonflashing_du_repaint()
-    {
-        return false;
-    }
-    let Some(expected) = (panel_size.0 as usize).checked_mul(panel_size.1 as usize) else {
+    let Some(expected) = binary_du_repaint_guard(
+        pending, panel_size, rotation_changed, lifecycle_forced, sleep_pending, hardware_y4_requested,
+    ) else {
         return false;
     };
-    expected != 0 && pixels.len() == expected && pixels.iter().all(|pixel| {
+    pixels.len() == expected && pixels.iter().all(|pixel| {
         pixel.r == pixel.g && pixel.g == pixel.b && matches!(pixel.r, 0 | 255)
     })
+}
+
+fn binary_du_repaint_allowed_gray(
+    pending: &PendingRefresh,
+    pixels: &[crate::frame_render::Gray8Pixel],
+    panel_size: (u32, u32),
+    rotation_changed: bool,
+    lifecycle_forced: bool,
+    sleep_pending: bool,
+    hardware_y4_requested: bool,
+) -> bool {
+    let Some(expected) = binary_du_repaint_guard(
+        pending, panel_size, rotation_changed, lifecycle_forced, sleep_pending, hardware_y4_requested,
+    ) else {
+        return false;
+    };
+    let bytes = crate::frame_render::Gray8Pixel::as_bytes(pixels);
+    bytes.len() == expected && bytes.iter().all(|&b| b == 0 || b == 255)
 }
 
 #[cfg(test)]
@@ -904,6 +942,16 @@ mod binary_du_tests {
     #[test]
     fn complete_binary_pixels_allow_du_for_dirty_and_complete_rewrites() {
         for area in [RefreshArea::Dirty, RefreshArea::Full] {
+            let binary_gray = [
+                crate::frame_render::Gray8Pixel(0),
+                crate::frame_render::Gray8Pixel(255),
+                crate::frame_render::Gray8Pixel(255),
+                crate::frame_render::Gray8Pixel(0),
+            ];
+            assert!(binary_du_repaint_allowed_gray(&pending(area), &binary_gray, (2, 2), false, false, false, false));
+            let mut non_binary = binary_gray;
+            non_binary[1] = crate::frame_render::Gray8Pixel(128);
+            assert!(!binary_du_repaint_allowed_gray(&pending(area), &non_binary, (2, 2), false, false, false, false));
             assert!(allowed(&pending(area), &pixels()));
         }
     }

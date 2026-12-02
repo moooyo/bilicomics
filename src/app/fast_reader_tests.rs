@@ -172,7 +172,7 @@ async fn mode_switch_waits_for_matching_pixels_before_changing_y4_and_du_scene()
     assert!(app.platform.reader_hardware_y4_requested(), "The explicit retained Gray8 research frame still needs Y4");
     refreshes.take();
     let binary = import_target(&mut app)?;
-    assert!(binary.chunks_exact(4).all(|pixel| matches!(pixel[0], 0 | 255)));
+    assert!(binary.chunks_exact(3).all(|pixel| matches!(pixel[0], 0 | 255)));
     assert_eq!(app.platform.reader_refresh_scene(), ReaderRefreshScene::FastContent);
     assert!(!app.platform.reader_hardware_y4_requested());
     assert!(refreshes.take().iter().all(|plan| is_du(plan.kind)));
@@ -182,7 +182,7 @@ async fn mode_switch_waits_for_matching_pixels_before_changing_y4_and_du_scene()
     assert_eq!(app.platform.reader_refresh_scene(), ReaderRefreshScene::FastContent);
     assert!(!app.platform.reader_hardware_y4_requested());
     let gray = import_target(&mut app)?;
-    assert!(gray.chunks_exact(4).any(|pixel| !matches!(pixel[0], 0 | 255)));
+    assert!(gray.chunks_exact(3).any(|pixel| !matches!(pixel[0], 0 | 255)));
     assert_eq!(app.platform.reader_refresh_scene(), ReaderRefreshScene::Normal);
     assert!(!app.platform.reader_hardware_y4_requested(), "Normal product output is CPU-quantized, not raw Y4 input");
     assert!(refreshes.take().iter().any(|plan| plan.kind == RefreshKind::Full));
@@ -208,20 +208,20 @@ async fn fast_overrides_saved_dithering_and_rejects_period_edits() -> Result<()>
     assert_eq!(app.preferences.every, "6");
     assert_eq!(app.reading.as_ref().unwrap().saved.every, "6");
     app.change_reader_setting("dither-method:floyd_steinberg")?;
-    assert!(import_target(&mut app)?.chunks_exact(4).all(|p| matches!(p[0], 0 | 255)));
+    assert!(import_target(&mut app)?.chunks_exact(3).all(|p| matches!(p[0], 0 | 255)));
     assert_eq!(app.reading.as_ref().unwrap().saved.dither_method, "floyd_steinberg");
     app.change_reader_setting("dither-method:off")?;
-    assert!(import_target(&mut app)?.chunks_exact(4).all(|p| matches!(p[0], 0 | 255)));
+    assert!(import_target(&mut app)?.chunks_exact(3).all(|p| matches!(p[0], 0 | 255)));
     assert!(!app.reading.as_ref().unwrap().saved.dither);
     assert_eq!(app.reading.as_ref().unwrap().saved.dither_method, "floyd_steinberg");
     assert_eq!(app.reading.as_ref().unwrap().core.as_ref().unwrap().settings().spatial_dither, Some(SpatialDither::Off));
     app.change_reader_setting("dither-method:floyd_steinberg")?;
-    assert!(import_target(&mut app)?.chunks_exact(4).all(|p| matches!(p[0], 0 | 255)));
+    assert!(import_target(&mut app)?.chunks_exact(3).all(|p| matches!(p[0], 0 | 255)));
     assert!(app.reading.as_ref().unwrap().saved.dither);
     assert!(!app.platform.reader_hardware_y4_requested());
     app.change_reader_setting("refresh-mode:normal")?;
     let normal = import_target(&mut app)?;
-    assert!(normal.chunks_exact(4).any(|p| !matches!(p[0], 0 | 255)));
+    assert!(normal.chunks_exact(3).any(|p| !matches!(p[0], 0 | 255)));
     assert_eq!(app.reading.as_ref().unwrap().core.as_ref().unwrap().settings().spatial_dither,
         Some(SpatialDither::FloydSteinberg));
     assert_eq!(app.reading.as_ref().unwrap().saved.dither_method, "floyd_steinberg");
@@ -340,7 +340,7 @@ async fn a_normal_prepared_frame_cannot_short_circuit_a_fast_target() -> Result<
     let key = NextFrameKey { epoch: 1, generation: 1, origin_version: 1,
         origin: FrameInput::new(&origin), target: FrameInput::new(&target), viewport: Viewport::new(64, 96), landscape: false };
     let next = prepare_next_frame(target.clone(), key, &files, &AtomicBool::new(false), None)?.unwrap();
-    assert!(next.frame.page.pixels.as_bytes().chunks_exact(4).any(|p| !matches!(p[0], 0 | 255)));
+    assert!(next.frame.page.pixels.as_bytes().chunks_exact(3).any(|p| !matches!(p[0], 0 | 255)));
     let preparation = target.source_preparation(Viewport::new(64, 96));
     let mut settings = target.settings().clone();
     settings.fast_mode = true;
@@ -350,7 +350,7 @@ async fn a_normal_prepared_frame_cannot_short_circuit_a_fast_target() -> Result<
     let outcome = reuse_next_frame(&mut target, next, &files, Viewport::new(64, 96), (1, 1),
         &AtomicBool::new(false), Some(&mut profile), None)?;
     let PreparedOutcome::Ready(frame) = outcome else { anyhow::bail!("A complete source must render"); };
-    assert!(frame.page.pixels.as_bytes().chunks_exact(4).all(|p| matches!(p[0], 0 | 255)));
+    assert!(frame.page.pixels.as_bytes().chunks_exact(3).all(|p| matches!(p[0], 0 | 255)));
     assert!(target.settings().fast_mode);
     assert_eq!(profile.unchanged_sources, 0);
     assert_eq!(profile.rendered_frames, 1);

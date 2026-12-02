@@ -155,14 +155,14 @@ fn panel_width_fit_keeps_the_complete_source_centered_in_the_canvas() -> Result<
         (58, 84), &AtomicBool::new(false))?
         else { anyhow::bail!("A complete synthetic panel must render"); };
     assert_eq!((frame.page.width, frame.page.height), (320, 240));
-    let canvas = image::RgbaImage::from_raw(frame.page.width, frame.page.height, frame.page.pixels.as_bytes().to_vec())
+    let canvas = image::RgbImage::from_raw(frame.page.width, frame.page.height, frame.page.pixels.as_bytes().to_vec())
         .context("Read the complete centered panel canvas")?;
     assert_eq!(canvas.get_pixel(0, 80)[0], 17);
     assert_eq!(canvas.get_pixel(319, 80)[0], 68);
     assert_eq!(canvas.get_pixel(0, 159)[0], 136);
     assert_eq!(canvas.get_pixel(319, 159)[0], 204);
     assert!(canvas.enumerate_pixels().filter(|(_, y, _)| *y < 80 || *y >= 160)
-        .all(|(_, _, pixel)| pixel.0 == [255; 4]));
+        .all(|(_, _, pixel)| pixel.0 == [255; 3]));
     assert_eq!((frame.metadata.focus_x, frame.metadata.focus_y), (0.0, 0.0));
     assert_eq!((frame.metadata.focus_width, frame.metadata.focus_height), (1.0, 1.0));
     assert_eq!(core.crop_count(), 1);
@@ -170,7 +170,7 @@ fn panel_width_fit_keeps_the_complete_source_centered_in_the_canvas() -> Result<
     assert_eq!((anchor.source_x, anchor.source_y), (0.0, 0.0));
     let overview = frame.overview.context("Retain the complete source overview")?;
     assert_eq!((overview.width, overview.height), (58, 84));
-    assert!(overview.pixels.as_bytes().chunks_exact(4).any(|pixel| pixel[0] != 255));
+    assert!(overview.pixels.as_bytes().chunks_exact(3).any(|pixel| pixel[0] != 255));
     Ok(())
 }
 
@@ -272,13 +272,13 @@ fn fullscreen_spread_slots_preserve_cover_blanks_direction_and_selected_source()
                 assert_eq!(numbers[slot], source as i32 + 1);
                 let raster = leaves[slot].context("Keep the occupied spread slot")?;
                 assert_eq!((raster.width, raster.height), (viewport.width, viewport.height));
-                let center = ((raster.height / 2 * raster.width + raster.width / 2) * 4) as usize;
+                let center = ((raster.height / 2 * raster.width + raster.width / 2) * 3) as usize;
                 assert_eq!(raster.pixels.as_bytes()[center], tones[source]);
             } else {
                 assert_eq!(numbers[slot], if page == 0 { 0 } else { 5 });
                 if let Some(blank) = leaves[slot] {
                     assert_eq!((blank.width, blank.height), (1, 1));
-                    assert_eq!(blank.pixels.as_bytes(), [255; 4]);
+                    assert_eq!(blank.pixels.as_bytes(), [255; 3]);
                 }
             }
         }

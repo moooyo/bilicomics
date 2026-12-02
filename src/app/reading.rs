@@ -24,7 +24,7 @@ use crate::{
     performance::{Operation, Span},
     platform::{ReaderRefreshScene, RefreshKind, RefreshPlan, RefreshReason, RefreshRect},
     reader::{DisplayMode, FitMode, NormalizedRect, PageDirection, ReaderCore, ReaderMove, ReaderSettings,
-        RenderedPage, SpatialDither, Viewport},
+        RenderedLumaPage, SpatialDither, Viewport},
     source::ErrorKind,
     store::{DownloadRecord, DownloadStatus},
     ui::{AppWindow, AuthModel, ReaderChapter, ReaderModel, ReaderThumbnail, ShellModel},
@@ -303,7 +303,7 @@ struct FrameMetadata {
 #[derive(Clone)]
 struct Raster { pixels: PreparedPixels, width: u32, height: u32 }
 
-struct RawRaster { rgba: Vec<u8>, width: u32, height: u32 }
+struct RawRaster { luma: Vec<u8>, width: u32, height: u32 }
 
 fn reader_trace_geometry(core: &ReaderCore) -> serde_json::Value {
     serde_json::json!({
@@ -384,9 +384,9 @@ struct RawFrame {
 
 impl RawFrame {
     fn pixel_capacity(&self) -> u64 {
-        (self.page.rgba.capacity() as u64)
-            .saturating_add(self.second.as_ref().map_or(0, |raster| raster.rgba.capacity() as u64))
-            .saturating_add(self.overview.as_ref().map_or(0, |raster| raster.rgba.capacity() as u64))
+        (self.page.luma.len() as u64).saturating_mul(3)
+            .saturating_add(self.second.as_ref().map_or(0, |raster| (raster.luma.len() as u64).saturating_mul(3)))
+            .saturating_add(self.overview.as_ref().map_or(0, |raster| (raster.luma.len() as u64).saturating_mul(3)))
     }
 }
 
@@ -1733,7 +1733,7 @@ impl App {
         // The exact allocation is checked again after rendering. This lower
         // bound rejects oversized canvases before pixel work or source I/O.
         let planned_bytes = u64::from(viewport.width).saturating_mul(u64::from(viewport.height))
-            .saturating_mul(4).saturating_add(std::mem::size_of::<NextFrame>() as u64)
+            .saturating_mul(3).saturating_add(std::mem::size_of::<NextFrame>() as u64)
             .saturating_add(key.allocated_bytes())
             .saturating_add(core.retained_preparation_metadata_bytes());
         if planned_bytes > NEXT_FRAME_BYTES { return; }
@@ -2283,7 +2283,7 @@ impl App {
                 let raster = if let Some(raster) = prepared.get(proof.sha256()) { raster.clone() }
                     else {
                         core.set_page(position)?;
-                        let Some(frame) = core.render_validated_source_cancellable(&source,
+                        let Some(frame) = core.render_validated_source_luma_cancellable(&source,
                             Viewport::new(size.0, size.1), &cancelled, None)? else { break; };
                         if cancelled.load(Ordering::Acquire) { break; }
                         drop(source);
@@ -3140,7 +3140,7 @@ fn render_reader_sources(core: &mut ReaderCore,
     let source = &sources.iter().find(|(position, _)| *position == primary_index).or_else(|| sources.first())
         .context("The visible page has no verified source")?.1;
     if cancelled.load(Ordering::Acquire) { return Ok(RawOutcome::Cancelled); }
-    let Some(rendered) = core.render_prepared_source_cancellable(&source, viewport, cancelled,
+    let Some(rendered) = core.render_prepared_source_luma_cancellable(&source, viewport, cancelled,
         profile.as_deref_mut())? else { return Ok(RawOutcome::Cancelled); };
     if cancelled.load(Ordering::Acquire) { return Ok(RawOutcome::Cancelled); }
     let mut metadata = FrameMetadata { overlap: rendered.overlap_from_previous, ratio: rendered.crop.width as f32 / rendered.crop.height.max(1) as f32,
@@ -3164,7 +3164,7 @@ fn render_reader_sources(core: &mut ReaderCore,
                     leaf.set_landscape(false);
                     leaf.set_page(position)?;
                     if cancelled.load(Ordering::Acquire) { return Ok(RawOutcome::Cancelled); }
-                    let Some(rendered) = leaf.render_prepared_source_cancellable(leaf_source, viewport, cancelled,
+                    let Some(rendered) = leaf.render_prepared_source_luma_cancellable(leaf_source, viewport, cancelled,
                         profile.as_deref_mut())? else { return Ok(RawOutcome::Cancelled); };
                     Some(raw_raster(rendered))
                 }
@@ -3180,13 +3180,13 @@ fn render_reader_sources(core: &mut ReaderCore,
             hardware_dither: core.settings().hardware_dither, ..Default::default() })?;
         overview.set_page(primary_index)?;
         let size = Viewport::new(overview_size.0, overview_size.1);
-        let Some(rendered) = overview.render_prepared_source_cancellable(&source, size, cancelled,
+        let Some(rendered) = overview.render_prepared_source_luma_cancellable(&source, size, cancelled,
             profile.as_deref_mut())? else { return Ok(RawOutcome::Cancelled); };
         Some(raw_raster(rendered))
     } else { None };
     if cancelled.load(Ordering::Acquire) { return Ok(RawOutcome::Cancelled); }
     // An empty physical spread leaf still occupies its own source-independent slot.
-    let page = page.unwrap_or_else(|| RawRaster { rgba: vec![255; 4], width: 1, height: 1 });
+    let page = page.unwrap_or_else(|| RawRaster { luma: vec![255], width: 1, height: 1 });
     Ok(RawOutcome::Ready(RawFrame { page, second, overview, metadata, dark_fraction }))
 }
 
@@ -3258,12 +3258,12 @@ fn reuse_next_frame(core: &mut ReaderCore, next: NextFrame, files: &ReaderFiles,
     }
 }
 
-fn raw_raster(rendered: RenderedPage) -> RawRaster {
-    RawRaster { rgba: rendered.rgba, width: rendered.width, height: rendered.height }
+fn raw_raster(rendered: RenderedLumaPage) -> RawRaster {
+    RawRaster { luma: rendered.luma, width: rendered.width, height: rendered.height }
 }
 
 fn prepare_raster(raw: RawRaster, cancelled: &AtomicBool) -> Result<Option<Raster>> {
-    let Some(pixels) = PreparedPixels::from_rgba_owned(raw.rgba, raw.width, raw.height,
+    let Some(pixels) = PreparedPixels::from_luma_owned(raw.luma, raw.width, raw.height,
         || cancelled.load(Ordering::Acquire))? else { return Ok(None); };
     Ok(Some(Raster { width: pixels.width(), height: pixels.height(), pixels }))
 }
@@ -3306,19 +3306,22 @@ fn record_pixel_prepare(trace: Operation, profile: Option<&crate::reader::Reader
     trace.record("worker_pixel_prepare", &serde_json::json!({
         "attempted": stage.is_some(), "stage": stage,
         "completed_copy_bytes": if stage.is_some_and(|stage| stage.completed > 0) { pixel_bytes } else { 0 },
-        "retained_pixel_bytes": pixel_bytes, "format": "shared_rgba8",
+        "retained_pixel_bytes": pixel_bytes, "format": "shared_rgb8",
         "ready_frame_reused": frame.is_some() && stage.is_none(),
     }));
 }
 
 #[cfg(test)]
-fn rendered_raster(rendered: RenderedPage) -> Raster {
-    prepare_raster(raw_raster(rendered), &AtomicBool::new(false)).unwrap().unwrap()
+fn rendered_raster(rendered: crate::reader::RenderedPage) -> Raster {
+    let luma = rendered.rgba.chunks_exact(4).map(|px| px[0]).collect();
+    prepare_raster(RawRaster { luma, width: rendered.width, height: rendered.height },
+        &AtomicBool::new(false)).unwrap().unwrap()
 }
 
 #[cfg(test)]
 fn rgba_raster(rgba: Vec<u8>, width: u32, height: u32) -> Raster {
-    prepare_raster(RawRaster { rgba, width, height }, &AtomicBool::new(false)).unwrap().unwrap()
+    let luma = rgba.chunks_exact(4).map(|px| px[0]).collect();
+    prepare_raster(RawRaster { luma, width, height }, &AtomicBool::new(false)).unwrap().unwrap()
 }
 
 fn raster_image(raster: Raster) -> slint::Image {
