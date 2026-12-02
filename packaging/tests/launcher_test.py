@@ -1280,21 +1280,21 @@ class LauncherLifecycleTests(unittest.TestCase):
 
     def assert_library_preflights(self, expected_roles):
         self.env.update(TEST_HOLD="1", TEST_PREFLIGHT_READS=str(self.root / "preflight-reads"))
-        real_sed, real_awk = shutil.which("sed"), shutil.which("awk")
-        self.assertTrue(real_sed and real_awk)
-        self.script(self.bin / "sed", 'case "${3:-}" in\n'
-                    '  "$BILICOMICS_HOME/data/device-profile") printf "profile:%s\\n" "$TEST_PREFLIGHT_ROLE" >>"$TEST_PREFLIGHT_READS" ;;\n'
-                    f'  "{self.root}/firmware") printf "firmware:%s\\n" "$TEST_PREFLIGHT_ROLE" >>"$TEST_PREFLIGHT_READS" ;;\n'
-                    f'esac\nexec "{real_sed}" "$@"')
-        self.script(self.bin / "awk", 'if [ "${6:-}" = "$BILICOMICS_HOME/data/device-allowlist" ]; then\n'
-                    '  printf "allowlist:%s\\n" "$TEST_PREFLIGHT_ROLE" >>"$TEST_PREFLIGHT_READS"\nfi\n'
-                    f'exec "{real_awk}" "$@"')
-        anchor = 'mkdir "$LOCK_DIR" 2>/dev/null || fail'
+        profile_anchor = 'IFS= read -r PROFILE <"$PROFILE_FILE" || :'
+        firmware_anchor = f'done <{self.root / "firmware"}'
+        allowlist_anchor = 'done <"$allow_file"'
+        lock_anchor = 'mkdir "$LOCK_DIR" 2>/dev/null || fail'
         source = self.launcher.read_text()
-        self.assertEqual(source.count(anchor), 1)
-        self.assertEqual(source.count('set -eu\n'), 1)
-        self.launcher.write_text(source.replace('set -eu\n', 'set -eu\nexport TEST_PREFLIGHT_ROLE=${1:-background}\n').replace(
-            anchor, 'printf "lock:%s\\n" "$$" >>"$TEST_PREFLIGHT_READS"\n' + anchor))
+        for anchor in ('set -eu\n', profile_anchor, firmware_anchor, allowlist_anchor, lock_anchor):
+            self.assertEqual(source.count(anchor), 1, f"Missing unique anchor: {anchor}")
+        self.launcher.write_text(
+            source
+            .replace('set -eu\n', 'set -eu\nexport TEST_PREFLIGHT_ROLE=${1:-background}\n')
+            .replace(profile_anchor, f'{profile_anchor}\nprintf "profile:%s\\n" "$TEST_PREFLIGHT_ROLE" >>"$TEST_PREFLIGHT_READS"')
+            .replace(firmware_anchor, f'{firmware_anchor}\nprintf "firmware:%s\\n" "$TEST_PREFLIGHT_ROLE" >>"$TEST_PREFLIGHT_READS"')
+            .replace(allowlist_anchor, f'{allowlist_anchor}\nprintf "allowlist:%s\\n" "$TEST_PREFLIGHT_ROLE" >>"$TEST_PREFLIGHT_READS"')
+            .replace(lock_anchor, f'printf "lock:%s\\n" "$$" >>"$TEST_PREFLIGHT_READS"\n{lock_anchor}')
+        )
 
         def drive(child):
             self.ready()

@@ -300,6 +300,11 @@ impl CoverState {
         self.touches.insert(file_name.to_owned(), touched);
     }
 
+    pub(super) fn defer_startup_maintenance(&mut self, delay: Duration) {
+        let target = Instant::now() + delay;
+        self.maintenance_due = Some(self.maintenance_due.map_or(target, |due| due.max(target)));
+    }
+
     fn maintenance_request(&mut self, force: bool, now: Instant) -> Option<disk::MaintenanceRequest> {
         if self.maintenance_pending || !force && self.maintenance_due.is_some_and(|due| now < due) { return None; }
         self.maintenance_pending = true;
@@ -400,6 +405,9 @@ impl App {
             let image = cached.image.clone();
             if self.demo.is_none() { self.cover_state.touch(&comic.id, &file_name, Instant::now()); }
             return image;
+        }
+        if self.startup_stage.is_some() && self.platform.is_kindle && self.demo.is_none() {
+            return slint::Image::default();
         }
         if self.route == "reader" {
             if !observation.blocked { self.cover_state.failed(&token, NegativeReason::Deferred, Instant::now()); }

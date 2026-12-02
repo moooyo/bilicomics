@@ -43,6 +43,24 @@ pub(super) fn pause(until: u64) -> Result<()> {
     Ok(())
 }
 
+/// Wait for a nonblocking pipe descriptor to become readable (or HUP/EOF),
+/// bounded by both `POLL` and the transaction deadline so cancellation checks
+/// stay responsive while data/EOF wake immediately without sleeping a full slice.
+pub(super) fn poll_readable(fd: RawFd, until: u64) -> Result<()> {
+    let wait = remaining(until)?.min(POLL);
+    let timeout_ms = wait.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+    let mut entry = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: entry is a valid 1-element pollfd slice for the call duration.
+    let rc = unsafe { libc::poll(&mut entry, 1, timeout_ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn syscall(ret: libc::c_int) -> io::Result<libc::c_int> {
     if ret == -1 { Err(io::Error::last_os_error()) } else { Ok(ret) }
 }
@@ -239,6 +257,6 @@ pub(super) fn arm_watchdog(group: libc::pid_t, directory: RawFd, until: u64) -> 
             remaining(until)?;
             return Ok(());
         }
-        pause(until)?;
+        poll_readable(armed.as_raw_fd(), until)?;
     }
 }

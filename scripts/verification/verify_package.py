@@ -15,6 +15,14 @@ import sys
 import zipfile
 
 
+EXTERNAL_FONT_FILES = frozenset({
+    "bilicomics/assets/fonts/NotoSansSC-Regular.otf",
+    "bilicomics/assets/fonts/NotoSansSC-Medium.otf",
+    "bilicomics/assets/fonts/NotoSansSC-Bold.otf",
+    "bilicomics/assets/fonts/NotoSerifSC-Regular.otf",
+    "bilicomics/assets/fonts/NotoSerifSC-Bold.otf",
+})
+
 # Keep this exact pre-Library schema available only to the controlled rebundler.
 LEGACY_ALLOWED_FILES = frozenset({
     "README.md",
@@ -63,7 +71,7 @@ LEGACY_ALLOWED_FILES = frozenset({
     "notices/aidoku-startup-sequence/LICENSE.AIDOKU",
     "notices/aidoku-startup-sequence/README.md",
     "notices/aidoku-startup-sequence/UPSTREAM_FILES.json",
-})
+}) | EXTERNAL_FONT_FILES
 LIBRARY_DOCUMENT = "documents/bilicomics.sh"
 LIBRARY_DOCUMENT_SOURCE = "packaging/kindle/document-launcher.sh"
 LIBRARY_COVER = "bilicomics/assets/bilicomics-library-cover.png"

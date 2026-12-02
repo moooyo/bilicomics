@@ -183,8 +183,10 @@ impl Channels {
                     remaining(until)?;
                     return self.active(scope);
                 }
+                poll_readable(self.control.as_raw_fd(), until)?;
+            } else {
+                pause(until)?;
             }
-            pause(until)?;
         }
     }
 
@@ -244,7 +246,7 @@ fn leader(writer: &Writer, profile: DeviceProfile, scope: Scope, owner: Member, 
     loop {
         remaining(until)?;
         if drain(&gate, &mut wire, 128)? { break; }
-        pause(until)?;
+        poll_readable(gate.as_raw_fd(), until)?;
     }
     let text = std::str::from_utf8(&wire)?.strip_suffix('\n').context("Incomplete startup grant")?;
     let fields: Vec<_> = text.split(':').collect();
@@ -356,7 +358,7 @@ impl Transaction {
             ensure!(!drain(&output, &mut armed, 1)?, "Startup reader closed before its grant");
             if armed == b"A" { break; }
             ensure!(armed.is_empty(), "Invalid startup watchdog acknowledgement");
-            pause(until)?;
+            poll_readable(output.as_raw_fd(), until)?;
         }
         ensure!(leader_identity(writer, owner, pid)? == pin
             && member(&owner_identity(writer, scope, owner.pid)?) == owner, "Startup grant lineage changed");
@@ -400,7 +402,13 @@ impl Transaction {
                     ensure!(result.sealed_ns < until, "Startup snapshot sealed too late");
                     return Ok(result);
                 }
-                _ => pause(until)?,
+                _ => {
+                    if !eof {
+                        poll_readable(output.as_raw_fd(), until)?;
+                    } else {
+                        pause(until)?;
+                    }
+                }
             }
         }
     }

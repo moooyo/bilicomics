@@ -15,9 +15,13 @@ const BUNDLED_FONT_FILES: &[&str] = &[
 fn prepare_bundled_fonts(output: &std::path::Path) {
     let directory = output.join("fonts");
     fs::create_dir_all(&directory).expect("Create generated font directory");
+    let mut meta = String::from("static BUNDLED_FONTS: &[BundledFont] = &[\n");
     for name in BUNDLED_FONT_FILES {
         let input = format!("assets/fonts/{name}.gz");
         println!("cargo:rerun-if-changed={input}");
+        let compressed_bytes = fs::metadata(&input)
+            .expect("Stat a bundled font source")
+            .len() as usize;
         let compressed = fs::File::open(&input).expect("Open a bundled font source");
         let mut bytes = Vec::new();
         flate2::read::GzDecoder::new(compressed)
@@ -28,7 +32,18 @@ fn prepare_bundled_fonts(output: &std::path::Path) {
             "The bundled font exceeds the font size limit: {name}");
         write_if_changed(&directory.join(name), &bytes)
             .expect("Write a generated font payload");
+        let prewarm = matches!(
+            *name,
+            "NotoSansSC-Regular.otf" | "NotoSansSC-Bold.otf" | "NotoSerifSC-Bold.otf"
+        );
+        meta.push_str(&format!(
+            "    BundledFont {{ file_name: {name:?}, encoded_bytes: {compressed_bytes}, decoded_bytes: {}, prewarm_on_shelf: {prewarm} }},\n",
+            bytes.len()
+        ));
     }
+    meta.push_str("];\n");
+    write_if_changed(&output.join("bundled_fonts_meta.rs"), meta.as_bytes())
+        .expect("Write bundled font metadata");
 }
 
 fn main() {

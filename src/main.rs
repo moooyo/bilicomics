@@ -809,6 +809,12 @@ fn run(arguments: Arguments) -> Result<()> {
                 .context("Arm background preparation after the first native full SEND")?;
             startup_workers.wait_for_initial_send(&mut startup_lifetime, first_frame_receiver)
                 .context("Start the cancelable first-frame receiver")?;
+            // Ordinary native launches overlap pure background font mapping and
+            // SQLite metadata preparation with initial framebuffer setup and the
+            // loading frame; the UI still yields until the loading frame renders.
+            if !arguments.demo && arguments.capture_startup.is_none() {
+                startup_workers.start();
+            }
         }
     }
     let trace_demo_ui = arguments.demo;
@@ -1415,6 +1421,7 @@ fn start_overlapped_startup_workers(
         let availability = bilicomics::native_media::initialize(native);
         startup_profile::finish(probe, availability.reason());
     });
+    let is_demo = options.demo;
     let metadata_sender = sender.clone();
     let metadata_wake = wake.clone();
     let metadata_cancelled = cancelled.clone();
@@ -1456,21 +1463,50 @@ fn start_overlapped_startup_workers(
     let completion_sender = sender.clone();
     let completion_wake = wake.clone();
     let state_worker = handle.spawn(async move {
-        let prepared = complete_after_cover_admission(&completion_handle, metadata_worker, covers,
-            cancelled.clone(), |metadata| {
-                bilicomics::performance::startup("state_cover_worker_begin", &());
-                let measured = bilicomics::performance::enabled().then(bilicomics::performance::Span::start);
-                let result = metadata.prepare_covers();
-                if let Some(measured) = measured {
-                    bilicomics::performance::startup("state_cover_worker_end", &serde_json::json!({
-                        "elapsed": measured.finish(), "success": result.is_ok(),
-                    }));
-                }
+        let prepared = if !is_demo {
+            let metadata = metadata_worker.await;
+            if cancelled.load(Ordering::Acquire) { return Ok(()); }
+            let Some(metadata) = metadata.context("Startup metadata worker stopped")?? else {
+                return Ok(());
+            };
+            if metadata.starts_on_shelf() {
+                // Shelf placeholders qualify for first-frame readiness; cached
+                // covers load asynchronously right after the first Shelf render.
+                Some(metadata.into_prepared_without_covers())
+            } else {
+                let metadata_ready = tokio::spawn(async move { Ok(Some(metadata)) });
+                let result = complete_after_cover_admission(&completion_handle, metadata_ready, covers,
+                    cancelled.clone(), |metadata| {
+                        bilicomics::performance::startup("state_cover_worker_begin", &());
+                        let measured = bilicomics::performance::enabled().then(bilicomics::performance::Span::start);
+                        let result = metadata.prepare_covers();
+                        if let Some(measured) = measured {
+                            bilicomics::performance::startup("state_cover_worker_end", &serde_json::json!({
+                                "elapsed": measured.finish(), "success": result.is_ok(),
+                            }));
+                        }
+                        result
+                    }).await?;
+                let _ = jpeg_worker.await;
                 result
-            }).await?;
+            }
+        } else {
+            let result = complete_after_cover_admission(&completion_handle, metadata_worker, covers,
+                cancelled.clone(), |metadata| {
+                    bilicomics::performance::startup("state_cover_worker_begin", &());
+                    let measured = bilicomics::performance::enabled().then(bilicomics::performance::Span::start);
+                    let result = metadata.prepare_covers();
+                    if let Some(measured) = measured {
+                        bilicomics::performance::startup("state_cover_worker_end", &serde_json::json!({
+                            "elapsed": measured.finish(), "success": result.is_ok(),
+                        }));
+                    }
+                    result
+                }).await?;
+            let _ = jpeg_worker.await;
+            result
+        };
         let Some(prepared) = prepared else { return Ok(()); };
-        if cancelled.load(Ordering::Acquire) { return Ok(()); }
-        let _ = jpeg_worker.await;
         if cancelled.load(Ordering::Acquire) { return Ok(()); }
         let produced = trace_moment();
         startup_profile::mark_at("state_produced", produced.monotonic_ns);

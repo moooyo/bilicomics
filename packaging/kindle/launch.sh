@@ -45,23 +45,68 @@ esac
 [ -r "$PROFILE_FILE" ] || fail 'Configure data/device-profile before launching.'
 [ -r "$ALLOWLIST_FILE" ] || fail 'Configure data/device-allowlist before launching.'
 
-PROFILE=$(sed -n '1{s/\r$//;p;}' "$PROFILE_FILE")
+CR=$(printf '\r')
+PROFILE=''
+IFS= read -r PROFILE <"$PROFILE_FILE" || :
+PROFILE=${PROFILE%"$CR"}
 case "$PROFILE" in
     pw5|pw6|scribe|scribe2025) ;;
     *) fail 'Unknown configured device profile.' ;;
 esac
 
 [ -r /etc/prettyversion.txt ] || fail 'Kindle firmware information is unavailable.'
-FIRMWARE=$(sed -n 's/^Kindle[[:space:]]*\([0-9][0-9.]*\).*$/\1/p' /etc/prettyversion.txt | head -n 1)
+FIRMWARE=''
+while IFS= read -r version_line || [ -n "$version_line" ]; do
+    version_line=${version_line%"$CR"}
+    case "$version_line" in
+        Kindle*)
+            version_rest=${version_line#Kindle}
+            while :; do
+                case "$version_rest" in
+                    ' '*|'	'*) version_rest=${version_rest#?} ;;
+                    *) break ;;
+                esac
+            done
+            case "$version_rest" in
+                [0-9]*)
+                    FIRMWARE=${version_rest%%[!0-9.]*}
+                    break
+                    ;;
+            esac
+            ;;
+    esac
+done </etc/prettyversion.txt
 [ -n "$FIRMWARE" ] || fail 'The firmware version could not be determined.'
 
 # Match two literal fields; do not evaluate configuration as shell code.
-if ! awk -v profile="$PROFILE" -v firmware="$FIRMWARE" '
-    { sub(/\r$/, "") }
-    /^[[:space:]]*#/ { next }
-    NF == 2 && $1 == profile && $2 == firmware { found = 1 }
-    END { exit !found }
-' "$ALLOWLIST_FILE"; then
+check_allowlist() {
+    allow_profile=$1
+    allow_firmware=$2
+    allow_file=$3
+    allow_found=0
+    while IFS= read -r allow_line || [ -n "$allow_line" ]; do
+        allow_line=${allow_line%"$CR"}
+        allow_trim=$allow_line
+        while :; do
+            case "$allow_trim" in
+                ' '*|'	'*) allow_trim=${allow_trim#?} ;;
+                *) break ;;
+            esac
+        done
+        case "$allow_trim" in ''|'#'*) continue ;; esac
+        set -f
+        # shellcheck disable=SC2086
+        set -- $allow_trim
+        set +f
+        if [ "$#" -eq 2 ] && [ "$1" = "$allow_profile" ] && [ "$2" = "$allow_firmware" ]; then
+            allow_found=1
+            break
+        fi
+    done <"$allow_file"
+    [ "$allow_found" -eq 1 ]
+}
+
+if ! check_allowlist "$PROFILE" "$FIRMWARE" "$ALLOWLIST_FILE"; then
     fail "The configured profile/firmware combination has not been accepted: $PROFILE $FIRMWARE."
 fi
 
@@ -653,7 +698,7 @@ startup_snapshot_pause() {
     # from O even while M retains them in its internal redirection stack.
     (
         exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
-        exec usleep 5000 </dev/null >/dev/null 2>&1
+        exec usleep 2000 </dev/null >/dev/null 2>&1
     )
 }
 
@@ -728,9 +773,9 @@ native_startup_snapshot() {
     startup_owner_birth=''
     startup_attached=0
     startup_receipt_attempted=0
-    startup_retire_checks=200
+    startup_retire_checks=500
     startup_retire_cs=''
-    startup_checks=400
+    startup_checks=1000
     startup_snapshot_clock || return 1
     startup_begin_seconds=$startup_now_seconds
     startup_begin_fraction=$startup_now_cs
@@ -1125,10 +1170,15 @@ take_display() {
     if command -v status >/dev/null 2>&1 && command -v stop >/dev/null 2>&1 && command -v start >/dev/null 2>&1; then
         case "$(status statusbar 2>/dev/null || :)" in
             *start/running*)
-                if stop statusbar >/dev/null 2>&1; then
+                if stop_statusbar_out=$(stop statusbar 2>/dev/null); then
                     STATUSBAR_STOPPED=1
-                    case "$(status statusbar 2>/dev/null || :)" in
+                    case "$stop_statusbar_out" in
                         *stop/waiting*) STATUSBAR_QUIESCED=1 ;;
+                        *)
+                            case "$(status statusbar 2>/dev/null || :)" in
+                                *stop/waiting*) STATUSBAR_QUIESCED=1 ;;
+                            esac
+                            ;;
                     esac
                 fi
                 ;;

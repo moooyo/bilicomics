@@ -1,41 +1,143 @@
-//! Incremental registration of build-expanded, immutable bundled fonts.
+//! Incremental registration of externally staged, read-only mapped bundled fonts.
 
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use slint::{ComponentHandle, fontique_010::fontique};
 
 use crate::ui::{AppWindow, Theme};
 
 pub const STARTUP_FONT_FAMILY: &str = "BiliComics Startup";
+const SHELF_FONT_PREWARM_BYTES: usize = 512 * 1024;
 
 struct BundledFont {
+    file_name: &'static str,
     encoded_bytes: usize,
-    bytes: &'static [u8],
+    decoded_bytes: usize,
+    prewarm_on_shelf: bool,
 }
 
-static BUNDLED_FONTS: &[BundledFont] = &[
-    BundledFont {
-        encoded_bytes: include_bytes!("../assets/fonts/NotoSansSC-Regular.otf.gz").len(),
-        bytes: include_bytes!(concat!(env!("OUT_DIR"), "/fonts/NotoSansSC-Regular.otf")),
-    },
-    BundledFont {
-        encoded_bytes: include_bytes!("../assets/fonts/NotoSansSC-Medium.otf.gz").len(),
-        bytes: include_bytes!(concat!(env!("OUT_DIR"), "/fonts/NotoSansSC-Medium.otf")),
-    },
-    BundledFont {
-        encoded_bytes: include_bytes!("../assets/fonts/NotoSansSC-Bold.otf.gz").len(),
-        bytes: include_bytes!(concat!(env!("OUT_DIR"), "/fonts/NotoSansSC-Bold.otf")),
-    },
-    BundledFont {
-        encoded_bytes: include_bytes!("../assets/fonts/NotoSerifSC-Regular.otf.gz").len(),
-        bytes: include_bytes!(concat!(env!("OUT_DIR"), "/fonts/NotoSerifSC-Regular.otf")),
-    },
-    BundledFont {
-        encoded_bytes: include_bytes!("../assets/fonts/NotoSerifSC-Bold.otf.gz").len(),
-        bytes: include_bytes!(concat!(env!("OUT_DIR"), "/fonts/NotoSerifSC-Bold.otf")),
-    },
-];
+include!(concat!(env!("OUT_DIR"), "/bundled_fonts_meta.rs"));
+
+#[cfg(unix)]
+struct MappedFont {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+#[cfg(unix)]
+// SAFETY: the mapping is PROT_READ + MAP_PRIVATE and immutable for its lifetime.
+unsafe impl Send for MappedFont {}
+#[cfg(unix)]
+unsafe impl Sync for MappedFont {}
+
+#[cfg(unix)]
+impl AsRef<[u8]> for MappedFont {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: ptr is a valid read-only mmap of `len` bytes until Drop.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MappedFont {
+    fn drop(&mut self) {
+        // SAFETY: ptr and len came from a successful libc::mmap call.
+        unsafe {
+            let _ = libc::munmap(self.ptr, self.len);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl MappedFont {
+    fn open(path: &Path, expected_len: usize, prewarm: bool) -> Result<Self> {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+        ensure!(expected_len > 0, "Bundled font has zero expected length");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .with_context(|| format!("Open external font {}", path.display()))?;
+        let meta = file.metadata().context("Inspect external font metadata")?;
+        ensure!(meta.is_file(), "External font must be a regular file");
+        ensure!(
+            meta.len() == expected_len as u64,
+            "External font size mismatch for {} (expected {}, found {})",
+            path.display(),
+            expected_len,
+            meta.len()
+        );
+        // SAFETY: fd is a live regular file of exact length `expected_len`.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                expected_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("Map external font {}", path.display()));
+        }
+        if prewarm {
+            let advise_len = expected_len.min(SHELF_FONT_PREWARM_BYTES);
+            // SAFETY: [ptr, ptr + advise_len) lies within the live mapping.
+            unsafe {
+                let _ = libc::madvise(ptr, advise_len, libc::MADV_WILLNEED);
+            }
+        }
+        Ok(Self { ptr, len: expected_len })
+    }
+}
+
+#[cfg(not(unix))]
+struct MappedFont(Vec<u8>);
+
+#[cfg(not(unix))]
+impl AsRef<[u8]> for MappedFont {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[cfg(not(unix))]
+impl MappedFont {
+    fn open(path: &Path, expected_len: usize, _prewarm: bool) -> Result<Self> {
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("Inspect external font {}", path.display()))?;
+        ensure!(meta.is_file() && !meta.file_type().is_symlink(), "External font must be a regular file");
+        ensure!(meta.len() == expected_len as u64, "External font size mismatch for {}", path.display());
+        let bytes = fs::read(path).with_context(|| format!("Read external font {}", path.display()))?;
+        ensure!(bytes.len() == expected_len, "External font length changed during read");
+        Ok(Self(bytes))
+    }
+}
+
+fn resolve_font_path(file_name: &str) -> Result<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(app_dir) = exe.parent()
+        && let Some(home_dir) = app_dir.parent()
+    {
+        let staged = home_dir.join("assets").join("fonts").join(file_name);
+        if staged.is_file() {
+            return Ok(staged);
+        }
+    }
+    let build_out = Path::new(concat!(env!("OUT_DIR"), "/fonts")).join(file_name);
+    if build_out.is_file() {
+        return Ok(build_out);
+    }
+    bail!("Bundled external font is missing: {file_name}")
+}
 
 type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
@@ -73,21 +175,24 @@ impl Fonts {
         Ok(fonts)
     }
 
-    /// Share static ELF-backed faces without runtime expansion or full copies.
+    /// Map external read-only font files without copying into the heap and
+    /// asynchronously advise the kernel to prewarm Shelf face headers.
     /// Registration remains ordered and leaves UI families unchanged until finish.
     pub fn prepare_faces(cancelled: &AtomicBool, mut deliver: impl FnMut(PreparedFont) -> Result<()>) -> Result<()> {
         for (index, font) in BUNDLED_FONTS.iter().enumerate() {
             if cancelled.load(Ordering::Acquire) { return Ok(()); }
             let span = crate::performance::enabled().then(crate::performance::Span::start);
-            let bytes: FontBytes = Arc::new(font.bytes);
+            let path = resolve_font_path(font.file_name)?;
+            let mapped = MappedFont::open(&path, font.decoded_bytes, font.prewarm_on_shelf)?;
+            let bytes: FontBytes = Arc::new(mapped);
             if let Some(span) = span {
                 let sample = span.finish();
                 // Delivery and event-loop notification are outside this span.
                 crate::performance::startup("font-face-prepare", &serde_json::json!({
                     "face_index": index,
                     "encoded_bytes": font.encoded_bytes,
-                    "decoded_bytes": font.bytes.len(),
-                    "storage": "static-embedded",
+                    "decoded_bytes": font.decoded_bytes,
+                    "storage": "mmap-external",
                     "wall_us": sample.wall_us,
                     "cpu_us": sample.cpu_us,
                     "outcome": "prepared",
@@ -237,18 +342,20 @@ mod tests {
                 .read_to_end(&mut original).unwrap();
             assert!(original.len() <= 64 * 1024 * 1024);
             assert_eq!(font.encoded_bytes, compressed.len());
-            assert!(font.bytes == original.as_slice(), "Expanded font bytes changed at index {index}");
+            assert_eq!(font.decoded_bytes, original.len());
+            let path = resolve_font_path(font.file_name).unwrap();
+            let mapped = MappedFont::open(&path, font.decoded_bytes, false).unwrap();
+            assert!(mapped.as_ref() == original.as_slice(), "Expanded font bytes changed at index {index}");
         }
     }
 
     #[test]
-    fn prepared_faces_share_the_embedded_payloads() {
+    fn prepared_faces_map_the_external_payloads() {
         let mut deliveries = 0;
         Fonts::prepare_faces(&AtomicBool::new(false), |face| {
             let bytes = face.bytes.as_ref().as_ref();
-            let embedded = BUNDLED_FONTS[face.index].bytes;
-            assert_eq!(bytes.as_ptr(), embedded.as_ptr());
-            assert_eq!(bytes.len(), embedded.len());
+            assert_eq!(bytes.len(), BUNDLED_FONTS[face.index].decoded_bytes);
+            assert!(bytes.starts_with(b"OTTO"));
             deliveries += 1;
             Ok(())
         }).unwrap();

@@ -32,6 +32,20 @@ pub struct PreparedAppMetadata {
 }
 
 impl PreparedAppMetadata {
+    pub fn starts_on_shelf(&self) -> bool {
+        startup_screen(
+            &self.prepared.options.initial_screen,
+            &self.prepared.preferences,
+            self.prepared.resume_comic.is_some(),
+        ) == "shelf"
+    }
+
+    /// Hand off ready metadata immediately so the first Shelf frame renders
+    /// with placeholders while cached covers decode asynchronously afterward.
+    pub fn into_prepared_without_covers(self) -> PreparedApp {
+        self.prepared
+    }
+
     /// Finish on a worker after the caller's display-admission boundary.
     pub fn prepare_covers(self) -> Result<PreparedApp> {
         let Self { mut prepared, pending_cover_comics } = self;
@@ -394,7 +408,11 @@ impl App {
                 }
                 AttachStage::Downloads => {
                     self.initialize_downloads()?;
-                    self.prepare_download_manager();
+                    if self.platform.is_kindle {
+                        self.prepare_download_manager_after(Duration::from_millis(250));
+                    } else {
+                        self.prepare_download_manager();
+                    }
                     self.startup_stage = Some(AttachStage::Route);
                 }
                 AttachStage::Route => {
@@ -402,9 +420,21 @@ impl App {
                     self.startup_stage = Some(AttachStage::Views);
                 }
                 AttachStage::Views => {
-                    self.schedule_cover_maintenance(true);
+                    let defer_kindle_io = self.platform.is_kindle && self.demo.is_none();
+                    if defer_kindle_io {
+                        self.cover_state.defer_startup_maintenance(Duration::from_millis(500));
+                    } else {
+                        self.schedule_cover_maintenance(true);
+                    }
                     self.refresh_views()?;
                     self.startup_stage = None;
+                    if defer_kindle_io && self.route == "shelf" && self.cover_images.is_empty() {
+                        // Start cached cover decoding right after the first Shelf
+                        // software render finishes so workers do not contend on CPU.
+                        self.background_after("startup:load-covers", Duration::from_millis(150), || Ok(()), |app, _| {
+                            app.dirty = true;
+                        });
+                    }
                     if self.route != "search" {
                         self.background_after("catalog:input-dictionary", Duration::from_millis(250), || {
                             let _ = crate::input::PinyinInput::default().candidates();
@@ -428,6 +458,10 @@ impl App {
     }
 
     pub(super) fn prepare_download_manager(&mut self) {
+        self.prepare_download_manager_after(Duration::ZERO);
+    }
+
+    fn prepare_download_manager_after(&mut self, delay: Duration) {
         if self.demo.is_some() { return; }
         let trace = Operation::new("startup-manager");
         let data_dir = self.data_dir.clone();
@@ -446,7 +480,15 @@ impl App {
             }
         };
         if let Some(trace) = trace { trace.mark("manager-source-ready"); }
-        self.background_traced("startup-download-manager", trace, move || {
+        let admission = match self.begin_job("startup-download-manager", false) {
+            Ok(job) => job,
+            Err(error) => {
+                eprintln!("bilicomics: download manager preparation failed: {error:#}");
+                self.toast("common_storage_error");
+                return;
+            }
+        };
+        self.background_reserved_after_traced("startup-download-manager", admission, delay, trace, move || {
             let span = trace.map(|trace| { trace.mark("manager-construct-begin"); Span::start() });
             let result = DownloadManager::new(&data_dir, account, epoch, Arc::new(source), handle);
             if let (Some(trace), Some(span)) = (trace, span) {
