@@ -453,6 +453,7 @@ dependencies = [
  "libc",
  "qrcode",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

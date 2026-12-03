@@ -379,3 +379,42 @@ fn continuous_atomic_replacement_is_bounded_and_never_drops_the_receipt() {
     assert_eq!(fixture.current(), Some(fixture.receipt.clone()));
     assert_eq!(fixture.history_count(), 1);
 }
+
+#[test]
+fn streaming_unchanged_verification_skips_prepare_and_detects_tampering() {
+    let fixture = Fixture::new();
+    let cancellation = AtomicBool::new(false);
+    let initial = fixture.read(&cancellation).unwrap().unwrap();
+    let proof = initial.proof().clone();
+
+    let mut profile = ReaderPreparationProfile::default();
+    let mut prepare_calls = 0usize;
+    let before_hashes = identity_computation_count();
+    let result = fixture.resolver.with_verified_page_or_unchanged_profiled(
+        &fixture.receipt.episode_id, &fixture.receipt.revision, &fixture.receipt.page_id,
+        Some(&proof), &cancellation, &mut profile, |p| &mut p.stages,
+        |input, p| {
+            prepare_calls += 1;
+            load_hashed_source_profiled(input, Some(&proof), &cancellation, p)
+        },
+    ).unwrap();
+    assert!(matches!(result, Some(None)), "unchanged page must stream-verify as Some(None)");
+    assert_eq!(prepare_calls, 0, "matching proof must not allocate or invoke prepare");
+    assert_eq!(identity_computation_count(), before_hashes + 1);
+    for stage in ["receipt_lookup", "source_read", "source_hash", "aggregate_receipt_prepare", "receipt_recheck"] {
+        assert_eq!(profile.stages[stage].attempts, 1, "stage {stage} attempts");
+        assert_eq!(profile.stages[stage].completed, 1, "stage {stage} completed");
+    }
+
+    // Flip one byte in-place (same file length) -> streaming SHA-256 must reject and invalidate.
+    let mut tampered = fixture.encoded.clone();
+    tampered[0] ^= 0xff;
+    fs::write(&fixture.path, &tampered).unwrap();
+    let rejected = fixture.resolver.with_verified_page_or_unchanged(
+        &fixture.receipt.episode_id, &fixture.receipt.revision, &fixture.receipt.page_id,
+        Some(&proof), &cancellation,
+        |input| load_hashed_source(input, Some(&proof), &cancellation),
+    ).unwrap();
+    assert!(rejected.is_none());
+    assert!(fixture.current().is_none());
+}

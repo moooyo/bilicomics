@@ -5,9 +5,12 @@ use super::{
     PageReceipt, ReceiptValidationUnavailable, Store, VALIDATION_VERSION, cancelled,
     mark_unverifiable_records, now, publication_lock, receipt_path, same_receipt_identity,
 };
-use crate::image_integrity::{HashedImage, IntegrityError, ValidatedImage};
-use crate::{image_integrity::profile, performance::{Span, StageMap}};
+use crate::image_integrity::{
+    HashedImage, IntegrityError, ValidatedImage, format_sha256_hex, record_identity_computation,
+};
+use crate::{image_integrity::profile, performance::{Span, SpanSample, StageMap}};
 use anyhow::{Context, Result, anyhow, ensure};
+use ring::digest::{Context as DigestContext, SHA256};
 use std::{
     fs::{self, File, OpenOptions},
     io::Read,
@@ -71,6 +74,31 @@ impl LocalPageResolver {
             None::<&mut StageMap>, |profile| profile, |input, _| prepare(input))
     }
 
+    /// Verify a page against an already-prepared proof by streaming bytes directly
+    /// into SHA-256 without allocating a full-page buffer when the receipt identity
+    /// still matches. Falls back to the full read/prepare path whenever the receipt
+    /// points to a different digest or dimensions.
+    pub(crate) fn with_verified_page_or_unchanged<T>(
+        &self, episode_id: &str, revision: &str, page_id: &str, previous: Option<&ValidatedImage>,
+        cancellation: &AtomicBool,
+        mut prepare: impl FnMut(&HashedImage) -> std::result::Result<Option<(ValidatedImage, Option<T>)>, IntegrityError>,
+    ) -> Result<Option<Option<T>>> {
+        self.with_verified_page_or_unchanged_with_profile(episode_id, revision, page_id, previous,
+            cancellation, None::<&mut StageMap>, |profile| profile, |input, _| prepare(input))
+    }
+
+    /// Profiled counterpart of `with_verified_page_or_unchanged`.
+    pub(crate) fn with_verified_page_or_unchanged_profiled<T, P>(
+        &self, episode_id: &str, revision: &str, page_id: &str, previous: Option<&ValidatedImage>,
+        cancellation: &AtomicBool, context: &mut P, stages: fn(&mut P) -> &mut StageMap,
+        mut prepare: impl FnMut(&HashedImage, &mut P) -> std::result::Result<Option<(ValidatedImage, Option<T>)>, IntegrityError>,
+    ) -> Result<Option<Option<T>>> {
+        self.with_verified_page_or_unchanged_with_profile(episode_id, revision, page_id, previous,
+            cancellation, Some(context), stages, |input, context| {
+                prepare(input, context.expect("The profiled resolver owns its context"))
+            })
+    }
+
     /// Keep the caller's profile context separate from the resolver layer.
     /// The callback can add reader stages to that same operation-local context
     /// without borrowing it concurrently with receipt and input measurement.
@@ -85,11 +113,11 @@ impl LocalPageResolver {
             })
     }
 
-    fn with_verified_page_with_profile<T, P>(
-        &self, episode_id: &str, revision: &str, page_id: &str, cancellation: &AtomicBool,
-        mut context: Option<&mut P>, stages: fn(&mut P) -> &mut StageMap,
-        mut prepare: impl FnMut(&HashedImage, Option<&mut P>) -> std::result::Result<Option<(ValidatedImage, T)>, IntegrityError>,
-    ) -> Result<Option<T>> {
+    fn with_verified_page_or_unchanged_with_profile<T, P>(
+        &self, episode_id: &str, revision: &str, page_id: &str, previous: Option<&ValidatedImage>,
+        cancellation: &AtomicBool, mut context: Option<&mut P>, stages: fn(&mut P) -> &mut StageMap,
+        mut prepare: impl FnMut(&HashedImage, Option<&mut P>) -> std::result::Result<Option<(ValidatedImage, Option<T>)>, IntegrityError>,
+    ) -> Result<Option<Option<T>>> {
         for _ in 0..2 {
             check_cancelled(cancellation)?;
             let publication = publication_lock();
@@ -106,46 +134,65 @@ impl LocalPageResolver {
             }?;
             let Some(mut opened) = opened else { return Ok(None); };
 
-            // Unix provides stable opened-file identities. Other desktop
-            // platforms retain the existing serialized publication boundary.
             #[cfg(unix)]
             drop(publication_guard);
             #[cfg(test)]
             run_opened_hook();
 
-            let prepared = match read_page(&mut opened.file, &opened.receipt, cancellation,
-                context.as_deref_mut().map(stages))? {
-                None => PreparedPage::Rejected,
-                Some(input) => {
+            let matches_previous = previous.filter(|proof| {
+                proof.validation_version() == VALIDATION_VERSION
+                    && proof.byte_len() == opened.receipt.bytes
+                    && proof.width() == opened.receipt.width
+                    && proof.height() == opened.receipt.height
+                    && proof.sha256().eq_ignore_ascii_case(&opened.receipt.sha256)
+            });
+
+            let prepared = if let Some(proof) = matches_previous {
+                let verified = stream_verify_page(&mut opened.file, &opened.receipt, cancellation,
+                    context.as_deref_mut().map(stages))?;
+                if verified {
                     let prepare_started = context.as_ref().map(|_| Span::start());
-                    let prepared = (|| -> Result<PreparedPage<T>> {
-                        let result = prepare(&input, context.as_deref_mut());
-                        check_cancelled(cancellation)?;
-                        Ok(match result {
-                            Ok(Some((proof, value))) => {
-                                ensure!(proof.sha256() == input.sha256() && proof.byte_len() == input.byte_len()
-                                    && proof.validation_version() == VALIDATION_VERSION,
-                                    "The prepared page proof belongs to different encoded bytes");
-                                if proof.width() != opened.receipt.width || proof.height() != opened.receipt.height {
-                                    PreparedPage::Rejected
-                                } else { PreparedPage::Ready(proof, value) }
-                            },
-                            Ok(None) => return Err(cancelled().into()),
-                            Err(error) => {
-                                ensure!(error.kind != IntegrityFailureKind::Corrupt || error.encoding_evidence().is_some(),
-                                    "The prepared corrupt failure has no encoded-byte evidence");
-                                if let Some(evidence) = error.encoding_evidence() {
-                                    ensure!(evidence.sha256() == input.sha256() && evidence.byte_len() == input.byte_len(),
-                                        "The prepared failure belongs to different encoded bytes");
-                                }
-                                PreparedPage::Invalid(error)
-                            },
-                        })
-                    })();
-                    let completed = matches!(&prepared, Ok(PreparedPage::Ready(_, _)));
-                    finish_resolver_stage(&mut context, stages, "aggregate_receipt_prepare", prepare_started, completed);
-                    prepared?
-                },
+                    check_cancelled(cancellation)?;
+                    finish_resolver_stage(&mut context, stages, "aggregate_receipt_prepare", prepare_started, true);
+                    PreparedPage::Ready(proof.clone(), None)
+                } else {
+                    PreparedPage::Rejected
+                }
+            } else {
+                match read_page(&mut opened.file, &opened.receipt, cancellation,
+                    context.as_deref_mut().map(stages))? {
+                    None => PreparedPage::Rejected,
+                    Some(input) => {
+                        let prepare_started = context.as_ref().map(|_| Span::start());
+                        let prepared = (|| -> Result<PreparedPage<Option<T>>> {
+                            let result = prepare(&input, context.as_deref_mut());
+                            check_cancelled(cancellation)?;
+                            Ok(match result {
+                                Ok(Some((proof, value))) => {
+                                    ensure!(proof.sha256() == input.sha256() && proof.byte_len() == input.byte_len()
+                                        && proof.validation_version() == VALIDATION_VERSION,
+                                        "The prepared page proof belongs to different encoded bytes");
+                                    if proof.width() != opened.receipt.width || proof.height() != opened.receipt.height {
+                                        PreparedPage::Rejected
+                                    } else { PreparedPage::Ready(proof, value) }
+                                },
+                                Ok(None) => return Err(cancelled().into()),
+                                Err(error) => {
+                                    ensure!(error.kind != IntegrityFailureKind::Corrupt || error.encoding_evidence().is_some(),
+                                        "The prepared corrupt failure has no encoded-byte evidence");
+                                    if let Some(evidence) = error.encoding_evidence() {
+                                        ensure!(evidence.sha256() == input.sha256() && evidence.byte_len() == input.byte_len(),
+                                            "The prepared failure belongs to different encoded bytes");
+                                    }
+                                    PreparedPage::Invalid(error)
+                                },
+                            })
+                        })();
+                        let completed = matches!(&prepared, Ok(PreparedPage::Ready(_, _)));
+                        finish_resolver_stage(&mut context, stages, "aggregate_receipt_prepare", prepare_started, completed);
+                        prepared?
+                    },
+                }
             };
             check_cancelled(cancellation)?;
 
@@ -172,7 +219,6 @@ impl LocalPageResolver {
                 if !opened.is_current_object()? { return Ok(FinalizedPage::Retry); }
                 match prepared {
                     PreparedPage::Ready(proof, value) => {
-                        // Current proofs do not need another FULL SQLite write.
                         if current.decode_validation_version != VALIDATION_VERSION
                             && store.promote_page_validation(&self.account, &current, &proof, now())?.is_none() {
                             return Ok(FinalizedPage::Retry);
@@ -207,8 +253,7 @@ impl LocalPageResolver {
                 }
             });
             finish_resolver_stage(&mut context, stages, "receipt_recheck", recheck_started, finalized.is_ok());
-            let finalized = finalized?;
-            match finalized {
+            match finalized? {
                 FinalizedPage::Ready(value) => return Ok(Some(value)),
                 FinalizedPage::Missing => return Ok(None),
                 FinalizedPage::Retry => {},
@@ -217,6 +262,17 @@ impl LocalPageResolver {
             // the bounded retry allocates another image.
         }
         Err(anyhow!("The page object changed repeatedly during local preparation"))
+    }
+
+    fn with_verified_page_with_profile<T, P>(
+        &self, episode_id: &str, revision: &str, page_id: &str, cancellation: &AtomicBool,
+        context: Option<&mut P>, stages: fn(&mut P) -> &mut StageMap,
+        mut prepare: impl FnMut(&HashedImage, Option<&mut P>) -> std::result::Result<Option<(ValidatedImage, T)>, IntegrityError>,
+    ) -> Result<Option<T>> {
+        self.with_verified_page_or_unchanged_with_profile(
+            episode_id, revision, page_id, None, cancellation, context, stages,
+            |input, context| Ok(prepare(input, context)?.map(|(proof, value)| (proof, Some(value)))),
+        ).map(|result| result.and_then(|value| value))
     }
 
     fn with_store<T>(&self, apply: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
@@ -280,22 +336,111 @@ fn open_page(store: &Store, account: &str, root: &Path,
     Ok(Some(OpenedPage { receipt, #[cfg(unix)] path, file, #[cfg(unix)] stamp }))
 }
 
+fn add_span_sample(total: &mut SpanSample, delta: SpanSample) {
+    total.wall_us = total.wall_us.saturating_add(delta.wall_us);
+    total.cpu_us = match (total.cpu_us, delta.cpu_us) {
+        (Some(a), Some(b)) => a.checked_add(b),
+        _ => None,
+    };
+}
+
+/// Stream-read and SHA-256 verify a receipt-backed page through a 64 KiB stack
+/// buffer without allocating a full-page `Vec<u8>`.
+fn stream_verify_page(file: &mut File, receipt: &PageReceipt, cancellation: &AtomicBool,
+    mut timing: Option<&mut StageMap>) -> Result<bool>
+{
+    let profiled = timing.is_some();
+    let mut read_total = SpanSample { wall_us: 0, cpu_us: Some(0) };
+    let mut hash_total = SpanSample { wall_us: 0, cpu_us: Some(0) };
+    let mut ctx = DigestContext::new(&SHA256);
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total_bytes = 0u64;
+    loop {
+        if let Err(err) = check_cancelled(cancellation) {
+            if let Some(stages) = timing.as_deref_mut() {
+                stages.entry("source_read").or_default().record(read_total, false);
+            }
+            return Err(err);
+        }
+        let rspan = profiled.then(Span::start);
+        let read_res = file.read(&mut buffer).context("Read the local page object");
+        if let Some(span) = rspan {
+            add_span_sample(&mut read_total, span.finish());
+        }
+        let count = match read_res {
+            Ok(n) => n,
+            Err(err) => {
+                if let Some(stages) = timing.as_deref_mut() {
+                    stages.entry("source_read").or_default().record(read_total, false);
+                }
+                return Err(err);
+            }
+        };
+        if count == 0 { break; }
+        total_bytes = total_bytes.saturating_add(count as u64);
+        if total_bytes > receipt.bytes {
+            if let Some(stages) = timing.as_deref_mut() {
+                stages.entry("source_read").or_default().record(read_total, false);
+            }
+            return Ok(false);
+        }
+        let hspan = profiled.then(Span::start);
+        ctx.update(&buffer[..count]);
+        if let Some(span) = hspan {
+            add_span_sample(&mut hash_total, span.finish());
+        }
+    }
+    if let Err(err) = check_cancelled(cancellation) {
+        if let Some(stages) = timing.as_deref_mut() {
+            stages.entry("source_read").or_default().record(read_total, false);
+        }
+        return Err(err);
+    }
+    if total_bytes != receipt.bytes {
+        if let Some(stages) = timing.as_deref_mut() {
+            stages.entry("source_read").or_default().record(read_total, false);
+        }
+        return Ok(false);
+    }
+    if let Some(stages) = timing.as_deref_mut() {
+        stages.entry("source_read").or_default().record(read_total, true);
+    }
+    let hspan = profiled.then(Span::start);
+    record_identity_computation();
+    let digest = format_sha256_hex(ctx.finish().as_ref());
+    if let Some(span) = hspan {
+        add_span_sample(&mut hash_total, span.finish());
+    }
+    if let Some(stages) = timing.as_deref_mut() {
+        stages.entry("source_hash").or_default().record(hash_total, true);
+    }
+    check_cancelled(cancellation)?;
+    Ok(digest.eq_ignore_ascii_case(&receipt.sha256))
+}
+
 fn read_page(file: &mut File, receipt: &PageReceipt, cancellation: &AtomicBool,
     mut timing: Option<&mut StageMap>) -> Result<Option<HashedImage>>
 {
     let encoded = profile::measure(&mut timing, "source_read", || -> Result<_> {
         check_cancelled(cancellation)?;
-        let mut encoded = Vec::with_capacity(receipt.bytes as usize);
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
+        let expected_len = usize::try_from(receipt.bytes)
+            .context("Local page object exceeds the address space")?;
+        let mut encoded = Vec::new();
+        encoded.try_reserve_exact(expected_len).context("Allocate buffer for the local page object")?;
+        encoded.resize(expected_len, 0);
+        let mut filled = 0usize;
+        while filled < expected_len {
             check_cancelled(cancellation)?;
-            let count = file.read(&mut buffer).context("Read the local page object")?;
-            if count == 0 { break; }
-            if encoded.len() as u64 + count as u64 > receipt.bytes { return Ok(None); }
-            encoded.extend_from_slice(&buffer[..count]);
+            let end = (filled + 64 * 1024).min(expected_len);
+            let count = file.read(&mut encoded[filled..end]).context("Read the local page object")?;
+            if count == 0 { return Ok(None); }
+            filled += count;
         }
         check_cancelled(cancellation)?;
-        if encoded.len() as u64 != receipt.bytes { return Ok(None); }
+        let mut extra = [0u8; 1];
+        if file.read(&mut extra).context("Read the local page object")? != 0 {
+            return Ok(None);
+        }
         Ok(Some(encoded))
     }, |result| matches!(result, Ok(Some(_))))?;
     let Some(encoded) = encoded else { return Ok(None); };

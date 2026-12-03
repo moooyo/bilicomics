@@ -618,12 +618,20 @@ impl ReaderFiles {
             (Self::Demo { .. }, profile) => self.local_page(index, position)?
                 .map(|path| crate::reader::prepare_changed_source(&path, previous, preparation, cancelled, profile)
                     .map_err(anyhow::Error::new)).transpose(),
-            (Self::Account(resolver), Some(profile)) => resolver.with_verified_page_profiled(
-                &index.episode_id, &index.revision, &page.id, cancelled, profile,
-                |profile| &mut profile.stages,
-                |input, profile| crate::reader::prepare_hashed_source(input, previous, preparation, cancelled, Some(profile))),
-            (Self::Account(resolver), None) => resolver.with_verified_page(&index.episode_id, &index.revision,
-                &page.id, cancelled, |input| crate::reader::prepare_hashed_source(input, previous, preparation, cancelled, None)),
+            (Self::Account(resolver), Some(profile)) => {
+                let before = profile.unchanged_sources;
+                let result = resolver.with_verified_page_or_unchanged_profiled(
+                    &index.episode_id, &index.revision, &page.id, previous, cancelled, profile,
+                    |profile| &mut profile.stages,
+                    |input, profile| crate::reader::prepare_hashed_source(input, previous, preparation, cancelled, Some(profile)))?;
+                if matches!(result, Some(None)) && profile.unchanged_sources == before {
+                    profile.unchanged_sources = profile.unchanged_sources.saturating_add(1);
+                }
+                Ok(result)
+            },
+            (Self::Account(resolver), None) => resolver.with_verified_page_or_unchanged(
+                &index.episode_id, &index.revision, &page.id, previous, cancelled,
+                |input| crate::reader::prepare_hashed_source(input, previous, preparation, cancelled, None)),
         }
     }
 }

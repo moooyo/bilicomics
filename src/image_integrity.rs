@@ -13,7 +13,7 @@ use std::{
 
 use flate2::{Decompress, FlushDecompress, Status};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
-use sha2::{Digest, Sha256};
+use ring::digest::{SHA256, digest as ring_digest};
 
 mod jpeg;
 pub(crate) mod profile;
@@ -188,6 +188,23 @@ thread_local! { static IDENTITY_COMPUTATIONS: std::cell::Cell<usize> = const { s
 #[cfg(test)]
 pub(crate) fn identity_computation_count() -> usize { IDENTITY_COMPUTATIONS.with(std::cell::Cell::get) }
 
+#[inline]
+pub(crate) fn record_identity_computation() {
+    #[cfg(test)]
+    IDENTITY_COMPUTATIONS.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+/// Format a 32-byte SHA-256 digest as lowercase hexadecimal without per-byte `format!`.
+pub(crate) fn format_sha256_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 fn record_decode_attempt() {
     #[cfg(test)]
     DECODE_ATTEMPTS.with(|attempts| attempts.set(attempts.get().saturating_add(1)));
@@ -341,9 +358,8 @@ fn input_identity(encoded: &[u8]) -> Result<(String, u64), IntegrityError> {
     if byte_len > MAX_ENCODED_BYTES {
         return Err(IntegrityError { kind: IntegrityFailureKind::ResourceLimit, code: "image_size_limit", evidence: None });
     }
-    #[cfg(test)]
-    IDENTITY_COMPUTATIONS.with(|count| count.set(count.get().saturating_add(1)));
-    let digest = format!("{:x}", Sha256::digest(encoded));
+    record_identity_computation();
+    let digest = format_sha256_hex(ring_digest(&SHA256, encoded).as_ref());
     if encoded.is_empty() {
         return Err(Fault::corrupt("image_empty").with_evidence(&digest, byte_len));
     }
