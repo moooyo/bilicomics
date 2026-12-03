@@ -172,3 +172,49 @@ fn cancellation_rejects_work_at_entry_inside_wide_rows_and_after_processing() {
     assert!(result.is_err());
     assert_eq!(image.get_pixel(0, 0)[0], 136);
 }
+
+#[test]
+fn threshold_row_quantization_matches_bayer8_and_off_tables_exhaustively() {
+    let all_values: Vec<u8> = (0u8..=255).collect();
+    let mut dst = vec![0u8; 256];
+    for phase in 0..64 {
+        let thresh = [BAYER8_THRESHOLDS[phase]; 16];
+        let dark = quantize_row_with_thresholds(&all_values, &mut dst, &thresh);
+        let mut expected_dark = 0u64;
+        for v in 0..256 {
+            let expected = BAYER8_TABLES[phase][v];
+            assert_eq!(dst[v], expected, "Bayer8 mismatch at phase={phase} v={v}");
+            expected_dark += u64::from(expected <= 68);
+        }
+        assert_eq!(dark, expected_dark, "Bayer8 dark count mismatch at phase={phase}");
+    }
+    // Check non-multiple-of-16 remainder handling with mixed phase row and Off thresholds.
+    let mut row_src = Vec::with_capacity(275);
+    for i in 0..275 {
+        row_src.push((i * 73) as u8);
+    }
+    let mut row_dst = vec![0u8; 275];
+    let mut bayer_thresh = [0u8; 16];
+    for i in 0..8 {
+        let t = BAYER8_THRESHOLDS[24 + ((3 + i) & 7)];
+        bayer_thresh[i] = t;
+        bayer_thresh[i + 8] = t;
+    }
+    let dark = quantize_row_with_thresholds(&row_src, &mut row_dst, &bayer_thresh);
+    let mut expected_dark = 0u64;
+    for (x, &v) in row_src.iter().enumerate() {
+        let expected = BAYER8_TABLES[24 + ((3 + x) & 7)][usize::from(v)];
+        assert_eq!(row_dst[x], expected, "mixed-phase mismatch at x={x}");
+        expected_dark += u64::from(expected <= 68);
+    }
+    assert_eq!(dark, expected_dark);
+
+    let off_dark = quantize_row_with_thresholds(&row_src, &mut row_dst, &[9u8; 16]);
+    let mut expected_off_dark = 0u64;
+    for (x, &v) in row_src.iter().enumerate() {
+        let expected = OFF_TABLE[usize::from(v)];
+        assert_eq!(row_dst[x], expected, "Off mismatch at x={x}");
+        expected_off_dark += u64::from(expected <= 68);
+    }
+    assert_eq!(off_dark, expected_off_dark);
+}

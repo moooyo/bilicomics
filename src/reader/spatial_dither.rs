@@ -69,6 +69,85 @@ const fn make_off_table() -> [u8; 256] {
 
 pub(crate) const OFF_TABLE: [u8; 256] = make_off_table();
 
+const fn make_bayer8_thresholds() -> [u8; 64] {
+    let mut thresholds = [0u8; 64];
+    let mut phase = 0;
+    while phase < 64 {
+        let rank = bayer_rank(phase % 8, phase / 8);
+        // `rank < ((r * 64 + 8) / 17)` iff `r >= ceil((17 * rank + 9) / 64)`.
+        thresholds[phase] = ((17 * rank + 72) / 64) as u8;
+        phase += 1;
+    }
+    thresholds
+}
+
+pub(crate) const BAYER8_THRESHOLDS: [u8; 64] = make_bayer8_thresholds();
+
+/// Quantize one row of grayscale pixels into 16 native codes (`0, 17, ..., 255`)
+/// using 16-lane 8-bit arithmetic that matches `BAYER8_TABLES` / `OFF_TABLE`
+/// bit-for-bit while auto-vectorizing cleanly to ARMv7 NEON. Returns the count
+/// of dark pixels (`tone <= 68`, equivalently `level <= 4`).
+#[inline]
+pub(crate) fn quantize_row_with_thresholds(src: &[u8], dst: &mut [u8], thresh16: &[u8; 16]) -> u64 {
+    debug_assert_eq!(src.len(), dst.len());
+    let mut dark = 0u64;
+    let mut src_blocks = src.chunks_exact(256);
+    let mut dst_blocks = dst.chunks_exact_mut(256);
+    for (sb, db) in (&mut src_blocks).zip(&mut dst_blocks) {
+        let mut dark_lanes = [0u8; 16];
+        for (sc, dc) in sb.chunks_exact(16).zip(db.chunks_exact_mut(16)) {
+            for i in 0..16 {
+                let v = sc[i];
+                let hi = v >> 4;
+                let hi17 = (hi << 4) | hi;
+                let under = u8::from(v < hi17);
+                let q = hi - under;
+                let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
+                let lvl = q + u8::from(r >= thresh16[i]);
+                dc[i] = (lvl << 4) | lvl;
+                dark_lanes[i] += u8::from(lvl <= 4);
+            }
+        }
+        let mut block_sum = 0u32;
+        for &count in &dark_lanes {
+            block_sum += u32::from(count);
+        }
+        dark += u64::from(block_sum);
+    }
+    let mut src_chunks = src_blocks.remainder().chunks_exact(16);
+    let mut dst_chunks = dst_blocks.into_remainder().chunks_exact_mut(16);
+    let mut tail_lanes = [0u8; 16];
+    for (sc, dc) in (&mut src_chunks).zip(&mut dst_chunks) {
+        for i in 0..16 {
+            let v = sc[i];
+            let hi = v >> 4;
+            let hi17 = (hi << 4) | hi;
+            let under = u8::from(v < hi17);
+            let q = hi - under;
+            let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
+            let lvl = q + u8::from(r >= thresh16[i]);
+            dc[i] = (lvl << 4) | lvl;
+            tail_lanes[i] += u8::from(lvl <= 4);
+        }
+    }
+    let mut tail_sum = 0u32;
+    for &count in &tail_lanes {
+        tail_sum += u32::from(count);
+    }
+    dark += u64::from(tail_sum);
+    for (i, (&v, d)) in src_chunks.remainder().iter().zip(dst_chunks.into_remainder()).enumerate() {
+        let hi = v >> 4;
+        let hi17 = (hi << 4) | hi;
+        let under = u8::from(v < hi17);
+        let q = hi - under;
+        let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
+        let lvl = q + u8::from(r >= thresh16[i]);
+        *d = (lvl << 4) | lvl;
+        dark += u64::from(lvl <= 4);
+    }
+    dark
+}
+
 const fn tone_tables() -> [[u8; 256]; 64] {
     let mut tables = [[0; 256]; 64];
     let mut phase = 0;

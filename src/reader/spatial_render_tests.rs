@@ -255,3 +255,46 @@ fn every_spatial_canvas_phase_cancels_without_returning_a_partial_frame() {
     }
     assert_eq!(pixels.as_raw(), &original);
 }
+
+#[test]
+fn parallel_luma_canvas_matches_serial_and_reference_lut_bit_for_bit() {
+    // 773x701 exceeds CANVAS_PARALLEL_MIN_PIXELS and CANVAS_PARALLEL_MIN_HEIGHT
+    // while using non-multiple-of-16 dimensions and odd margins.
+    let pixels = source(773, 701);
+    let cases = [
+        (Viewport::new(773, 701), 0u32, 0u32),
+        (Viewport::new(805, 725), 13u32, 11u32),
+    ];
+    let flag = AtomicBool::new(false);
+    let parallel = RenderCancellation::for_flag(&flag);
+    let serial = RenderCancellation::never();
+    for (viewport, left, top) in cases {
+        for method in [SpatialDither::Bayer8, SpatialDither::Off] {
+            let (par_buf, par_dark) = paint_spatial_canvas_luma(&pixels, viewport, left, top, method, &parallel)
+                .unwrap().unwrap();
+            let (ser_buf, ser_dark) = paint_spatial_canvas_luma(&pixels, viewport, left, top, method, &serial)
+                .unwrap().unwrap();
+            let (ref_rgba, ref_dark) = paint_spatial_canvas(&pixels, viewport, left, top, method, &serial)
+                .unwrap().unwrap();
+            assert_eq!(par_buf, ser_buf, "parallel vs serial mismatch for {method:?} ({left},{top})");
+            assert_eq!(par_dark, ser_dark);
+            assert_eq!(par_dark, ref_dark);
+            for (i, &g) in par_buf.iter().enumerate() {
+                assert_eq!(ref_rgba[i * 4], g, "LUT reference mismatch at pixel {i} for {method:?}");
+            }
+        }
+        let (par_fast, par_fast_dark) = paint_quantized_canvas_luma_cancellable(
+            &pixels, viewport, left, top, true, false, true, &parallel,
+        ).unwrap();
+        let (ser_fast, ser_fast_dark) = paint_quantized_canvas_luma_cancellable(
+            &pixels, viewport, left, top, true, false, true, &serial,
+        ).unwrap();
+        let (ref_fast_rgba, ref_fast_dark) = paint_quantized_canvas(&pixels, viewport, left, top, true, false, true);
+        assert_eq!(par_fast, ser_fast, "parallel vs serial Fast mismatch ({left},{top})");
+        assert_eq!(par_fast_dark, ser_fast_dark);
+        assert_eq!(par_fast_dark, ref_fast_dark);
+        for (i, &g) in par_fast.iter().enumerate() {
+            assert_eq!(ref_fast_rgba[i * 4], g, "Fast LUT reference mismatch at pixel {i}");
+        }
+    }
+}

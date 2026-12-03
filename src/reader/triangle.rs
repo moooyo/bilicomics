@@ -331,6 +331,13 @@ fn finish_horizontal_u8(total: u32) -> u8 {
 }
 
 #[derive(Clone, Copy)]
+struct FastTap2 {
+    first: u32,
+    w0: u16,
+    w1: u16,
+}
+
+#[derive(Clone, Copy)]
 struct FastTap3 {
     first: u32,
     w0: u16,
@@ -348,50 +355,167 @@ struct FastTap4 {
 }
 
 enum FastHorizontal {
-    Tap3(Vec<FastTap3>),
-    Tap4(Vec<FastTap4>),
+    Tap2 { cols: Vec<FastTap2>, row_len: usize },
+    Tap3 { cols: Vec<FastTap3>, row_len: usize },
+    Tap4 { cols: Vec<FastTap4>, row_len: usize },
+}
+
+/// Strip leading and trailing zero Q15 weights while retaining at least one tap.
+/// Skipping `sample * 0` terms preserves bit-exact integer accumulation.
+#[inline]
+fn trim_zero_weights(first: usize, weights: &[u16]) -> (usize, &[u16]) {
+    let mut start = 0usize;
+    let mut end = weights.len();
+    while start + 1 < end && weights[start] == 0 {
+        start += 1;
+    }
+    while end > start + 1 && weights[end - 1] == 0 {
+        end -= 1;
+    }
+    (first + start, &weights[start..end])
 }
 
 #[inline]
-fn write_horizontal_fast3(row: &[u16], cols: &[FastTap3], output: &mut [u8]) {
-    for (col, dst) in cols.iter().zip(output.iter_mut()) {
-        let f = col.first as usize;
-        if let Some(&[r0, r1, r2]) = row.get(f..f + 3) {
-            let total = u32::from(r0) * u32::from(col.w0)
-                + u32::from(r1) * u32::from(col.w1)
-                + u32::from(r2) * u32::from(col.w2);
-            *dst = finish_horizontal_u8(total);
+fn write_horizontal_fast2(row: &[u16], row_len: usize, cols: &[FastTap2], output: &mut [u8]) {
+    assert!(row.len() >= row_len);
+    let mut col_chunks = cols.chunks_exact(4);
+    let mut out_chunks = output.chunks_exact_mut(4);
+    for (cc, dst) in (&mut col_chunks).zip(&mut out_chunks) {
+        let f0 = cc[0].first as usize;
+        let f1 = cc[1].first as usize;
+        let f2 = cc[2].first as usize;
+        let f3 = cc[3].first as usize;
+        // SAFETY: `build_fast` guarantees `first + 2 <= row_len`, and `row.len() >= row_len` was asserted above.
+        unsafe {
+            let t0 = u32::from(*row.get_unchecked(f0)) * u32::from(cc[0].w0)
+                + u32::from(*row.get_unchecked(f0 + 1)) * u32::from(cc[0].w1);
+            let t1 = u32::from(*row.get_unchecked(f1)) * u32::from(cc[1].w0)
+                + u32::from(*row.get_unchecked(f1 + 1)) * u32::from(cc[1].w1);
+            let t2 = u32::from(*row.get_unchecked(f2)) * u32::from(cc[2].w0)
+                + u32::from(*row.get_unchecked(f2 + 1)) * u32::from(cc[2].w1);
+            let t3 = u32::from(*row.get_unchecked(f3)) * u32::from(cc[3].w0)
+                + u32::from(*row.get_unchecked(f3 + 1)) * u32::from(cc[3].w1);
+            dst[0] = finish_horizontal_u8(t0);
+            dst[1] = finish_horizontal_u8(t1);
+            dst[2] = finish_horizontal_u8(t2);
+            dst[3] = finish_horizontal_u8(t3);
         }
+    }
+    for (col, dst) in col_chunks.remainder().iter().zip(out_chunks.into_remainder()) {
+        let f = col.first as usize;
+        // SAFETY: `build_fast` guarantees `first + 2 <= row_len`, and `row.len() >= row_len` was asserted above.
+        let total = unsafe {
+            u32::from(*row.get_unchecked(f)) * u32::from(col.w0)
+                + u32::from(*row.get_unchecked(f + 1)) * u32::from(col.w1)
+        };
+        *dst = finish_horizontal_u8(total);
     }
 }
 
 #[inline]
-fn write_horizontal_fast4(row: &[u16], cols: &[FastTap4], output: &mut [u8]) {
-    for (col, dst) in cols.iter().zip(output.iter_mut()) {
-        let f = col.first as usize;
-        if let Some(&[r0, r1, r2, r3]) = row.get(f..f + 4) {
-            let total = u32::from(r0) * u32::from(col.w0)
-                + u32::from(r1) * u32::from(col.w1)
-                + u32::from(r2) * u32::from(col.w2)
-                + u32::from(r3) * u32::from(col.w3);
-            *dst = finish_horizontal_u8(total);
+fn write_horizontal_fast3(row: &[u16], row_len: usize, cols: &[FastTap3], output: &mut [u8]) {
+    assert!(row.len() >= row_len);
+    let mut col_chunks = cols.chunks_exact(4);
+    let mut out_chunks = output.chunks_exact_mut(4);
+    for (cc, dst) in (&mut col_chunks).zip(&mut out_chunks) {
+        let f0 = cc[0].first as usize;
+        let f1 = cc[1].first as usize;
+        let f2 = cc[2].first as usize;
+        let f3 = cc[3].first as usize;
+        // SAFETY: `build_fast` guarantees `first + 3 <= row_len`, and `row.len() >= row_len` was asserted above.
+        unsafe {
+            let t0 = u32::from(*row.get_unchecked(f0)) * u32::from(cc[0].w0)
+                + u32::from(*row.get_unchecked(f0 + 1)) * u32::from(cc[0].w1)
+                + u32::from(*row.get_unchecked(f0 + 2)) * u32::from(cc[0].w2);
+            let t1 = u32::from(*row.get_unchecked(f1)) * u32::from(cc[1].w0)
+                + u32::from(*row.get_unchecked(f1 + 1)) * u32::from(cc[1].w1)
+                + u32::from(*row.get_unchecked(f1 + 2)) * u32::from(cc[1].w2);
+            let t2 = u32::from(*row.get_unchecked(f2)) * u32::from(cc[2].w0)
+                + u32::from(*row.get_unchecked(f2 + 1)) * u32::from(cc[2].w1)
+                + u32::from(*row.get_unchecked(f2 + 2)) * u32::from(cc[2].w2);
+            let t3 = u32::from(*row.get_unchecked(f3)) * u32::from(cc[3].w0)
+                + u32::from(*row.get_unchecked(f3 + 1)) * u32::from(cc[3].w1)
+                + u32::from(*row.get_unchecked(f3 + 2)) * u32::from(cc[3].w2);
+            dst[0] = finish_horizontal_u8(t0);
+            dst[1] = finish_horizontal_u8(t1);
+            dst[2] = finish_horizontal_u8(t2);
+            dst[3] = finish_horizontal_u8(t3);
         }
+    }
+    for (col, dst) in col_chunks.remainder().iter().zip(out_chunks.into_remainder()) {
+        let f = col.first as usize;
+        // SAFETY: `build_fast` guarantees `first + 3 <= row_len`, and `row.len() >= row_len` was asserted above.
+        let total = unsafe {
+            u32::from(*row.get_unchecked(f)) * u32::from(col.w0)
+                + u32::from(*row.get_unchecked(f + 1)) * u32::from(col.w1)
+                + u32::from(*row.get_unchecked(f + 2)) * u32::from(col.w2)
+        };
+        *dst = finish_horizontal_u8(total);
+    }
+}
+
+#[inline]
+fn write_horizontal_fast4(row: &[u16], row_len: usize, cols: &[FastTap4], output: &mut [u8]) {
+    assert!(row.len() >= row_len);
+    let mut col_chunks = cols.chunks_exact(4);
+    let mut out_chunks = output.chunks_exact_mut(4);
+    for (cc, dst) in (&mut col_chunks).zip(&mut out_chunks) {
+        let f0 = cc[0].first as usize;
+        let f1 = cc[1].first as usize;
+        let f2 = cc[2].first as usize;
+        let f3 = cc[3].first as usize;
+        // SAFETY: `build_fast` guarantees `first + 4 <= row_len`, and `row.len() >= row_len` was asserted above.
+        unsafe {
+            let t0 = u32::from(*row.get_unchecked(f0)) * u32::from(cc[0].w0)
+                + u32::from(*row.get_unchecked(f0 + 1)) * u32::from(cc[0].w1)
+                + u32::from(*row.get_unchecked(f0 + 2)) * u32::from(cc[0].w2)
+                + u32::from(*row.get_unchecked(f0 + 3)) * u32::from(cc[0].w3);
+            let t1 = u32::from(*row.get_unchecked(f1)) * u32::from(cc[1].w0)
+                + u32::from(*row.get_unchecked(f1 + 1)) * u32::from(cc[1].w1)
+                + u32::from(*row.get_unchecked(f1 + 2)) * u32::from(cc[1].w2)
+                + u32::from(*row.get_unchecked(f1 + 3)) * u32::from(cc[1].w3);
+            let t2 = u32::from(*row.get_unchecked(f2)) * u32::from(cc[2].w0)
+                + u32::from(*row.get_unchecked(f2 + 1)) * u32::from(cc[2].w1)
+                + u32::from(*row.get_unchecked(f2 + 2)) * u32::from(cc[2].w2)
+                + u32::from(*row.get_unchecked(f2 + 3)) * u32::from(cc[2].w3);
+            let t3 = u32::from(*row.get_unchecked(f3)) * u32::from(cc[3].w0)
+                + u32::from(*row.get_unchecked(f3 + 1)) * u32::from(cc[3].w1)
+                + u32::from(*row.get_unchecked(f3 + 2)) * u32::from(cc[3].w2)
+                + u32::from(*row.get_unchecked(f3 + 3)) * u32::from(cc[3].w3);
+            dst[0] = finish_horizontal_u8(t0);
+            dst[1] = finish_horizontal_u8(t1);
+            dst[2] = finish_horizontal_u8(t2);
+            dst[3] = finish_horizontal_u8(t3);
+        }
+    }
+    for (col, dst) in col_chunks.remainder().iter().zip(out_chunks.into_remainder()) {
+        let f = col.first as usize;
+        // SAFETY: `build_fast` guarantees `first + 4 <= row_len`, and `row.len() >= row_len` was asserted above.
+        let total = unsafe {
+            u32::from(*row.get_unchecked(f)) * u32::from(col.w0)
+                + u32::from(*row.get_unchecked(f + 1)) * u32::from(col.w1)
+                + u32::from(*row.get_unchecked(f + 2)) * u32::from(col.w2)
+                + u32::from(*row.get_unchecked(f + 3)) * u32::from(col.w3)
+        };
+        *dst = finish_horizontal_u8(total);
     }
 }
 
 #[inline]
 fn write_horizontal_fast_span(row: &[u16], fast: &FastHorizontal, first_x: usize, end_x: usize, output: &mut [u8]) {
     match fast {
-        FastHorizontal::Tap3(cols) => write_horizontal_fast3(row, &cols[first_x..end_x], output),
-        FastHorizontal::Tap4(cols) => write_horizontal_fast4(row, &cols[first_x..end_x], output),
+        FastHorizontal::Tap2 { cols, row_len } => write_horizontal_fast2(row, *row_len, &cols[first_x..end_x], output),
+        FastHorizontal::Tap3 { cols, row_len } => write_horizontal_fast3(row, *row_len, &cols[first_x..end_x], output),
+        FastHorizontal::Tap4 { cols, row_len } => write_horizontal_fast4(row, *row_len, &cols[first_x..end_x], output),
     }
 }
 
 #[inline]
 fn write_horizontal_planned(row: &[u16], plan: &HorizontalPlan, fast: Option<&FastHorizontal>, output: &mut [u8]) {
     match fast {
-        Some(FastHorizontal::Tap3(cols)) => write_horizontal_fast3(row, cols, output),
-        Some(FastHorizontal::Tap4(cols)) => write_horizontal_fast4(row, cols, output),
+        Some(FastHorizontal::Tap2 { cols, row_len }) => write_horizontal_fast2(row, *row_len, cols, output),
+        Some(FastHorizontal::Tap3 { cols, row_len }) => write_horizontal_fast3(row, *row_len, cols, output),
+        Some(FastHorizontal::Tap4 { cols, row_len }) => write_horizontal_fast4(row, *row_len, cols, output),
         None => write_horizontal_row(row, plan, output),
     }
 }
@@ -433,6 +557,8 @@ fn write_horizontal_row(row: &[u16], plan: &HorizontalPlan, output: &mut [u8]) {
 fn write_vertical_span(source: &[u8], source_stride: usize, source_start: usize,
     weights: &[u16], row: &mut [u16], first_x: usize, end_x: usize)
 {
+    let (row_offset, weights) = trim_zero_weights(0, weights);
+    let source_start = source_start + row_offset * source_stride;
     let dst = &mut row[first_x..end_x];
     let len = end_x - first_x;
     match weights {
@@ -669,27 +795,40 @@ impl HorizontalPlan {
     }
 
     fn build_fast(&self, row_len: usize) -> Option<FastHorizontal> {
-        let max_len = self.columns.iter().map(|c| c.length).max().unwrap_or(0);
-        if max_len <= 3 && row_len >= 3 {
+        let max_len = self.columns.iter()
+            .map(|c| trim_zero_weights(c.first, &self.coefficients[c.offset..c.offset + c.length]).1.len())
+            .max()
+            .unwrap_or(0);
+        if max_len <= 2 && row_len >= 2 {
+            let mut cols = Vec::new();
+            cols.try_reserve_exact(self.columns.len()).ok()?;
+            let max_first = row_len - 2;
+            for c in &self.columns {
+                let (first, w) = trim_zero_weights(c.first, &self.coefficients[c.offset..c.offset + c.length]);
+                let (first, p) = pad_taps::<2>(first, max_first, w);
+                cols.push(FastTap2 { first: first as u32, w0: p[0], w1: p[1] });
+            }
+            Some(FastHorizontal::Tap2 { cols, row_len })
+        } else if max_len <= 3 && row_len >= 3 {
             let mut cols = Vec::new();
             cols.try_reserve_exact(self.columns.len()).ok()?;
             let max_first = row_len - 3;
             for c in &self.columns {
-                let w = &self.coefficients[c.offset..c.offset + c.length];
-                let (first, p) = pad_taps::<3>(c.first, max_first, w);
+                let (first, w) = trim_zero_weights(c.first, &self.coefficients[c.offset..c.offset + c.length]);
+                let (first, p) = pad_taps::<3>(first, max_first, w);
                 cols.push(FastTap3 { first: first as u32, w0: p[0], w1: p[1], w2: p[2] });
             }
-            Some(FastHorizontal::Tap3(cols))
+            Some(FastHorizontal::Tap3 { cols, row_len })
         } else if max_len <= 4 && row_len >= 4 {
             let mut cols = Vec::new();
             cols.try_reserve_exact(self.columns.len()).ok()?;
             let max_first = row_len - 4;
             for c in &self.columns {
-                let w = &self.coefficients[c.offset..c.offset + c.length];
-                let (first, p) = pad_taps::<4>(c.first, max_first, w);
+                let (first, w) = trim_zero_weights(c.first, &self.coefficients[c.offset..c.offset + c.length]);
+                let (first, p) = pad_taps::<4>(first, max_first, w);
                 cols.push(FastTap4 { first: first as u32, w0: p[0], w1: p[1], w2: p[2], w3: p[3] });
             }
-            Some(FastHorizontal::Tap4(cols))
+            Some(FastHorizontal::Tap4 { cols, row_len })
         } else {
             None
         }

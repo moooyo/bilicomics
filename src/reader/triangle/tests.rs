@@ -314,3 +314,25 @@ fn fast_tap4_downscale_and_parallel_stripes_match_single_threaded_q15_bit_for_bi
     let cancelled = AtomicBool::new(true);
     assert!(resize_cancellable(&pixels, crop, 768, 1024, &RenderCancellation::for_flag(&cancelled)).is_none());
 }
+
+#[test]
+fn fast_tap2_upscale_with_trimmed_zero_weights_matches_reference_bit_for_bit() {
+    // Upscaling 600x900 -> 930x1240 matches 1200x1800 -> 1860x2480 ratios and
+    // exceeds PARALLEL_MIN_PIXELS so both FastTap2 and 2-thread striping execute.
+    let axis = Axis::new(600, 930);
+    let PlanBuild::Ready(plan) = HorizontalPlan::build(&axis, 930, HORIZONTAL_PLAN_BYTES, None) else {
+        panic!("expected horizontal plan");
+    };
+    assert!(matches!(plan.build_fast(600), Some(FastHorizontal::Tap2 { .. })),
+        "upscaling with zero-weight trimming should select FastTap2");
+
+    let pixels = source(600, 900, 0x1200_1800);
+    let crop = SourceRect::whole(600, 900);
+    let serial = resize(&pixels, crop, 930, 1240);
+    let fallback = resize_reference(&pixels, crop, 930, 1240);
+    assert_image(&serial, &fallback);
+
+    let flag = AtomicBool::new(false);
+    let parallel = resize_cancellable(&pixels, crop, 930, 1240, &RenderCancellation::for_flag(&flag)).unwrap();
+    assert_image(&parallel, &serial);
+}

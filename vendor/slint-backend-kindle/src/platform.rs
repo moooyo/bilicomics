@@ -611,7 +611,7 @@ impl Platform for KindlePlatform {
                         }, |frame_buffer, _pixels, (), frame_trace| {
                             let write_started = frame_trace.as_ref().map(|_| ClockSample::now());
                             let luma = direct.luma.as_slice();
-                            if effective_rotation == 0 && !black_and_white {
+                            if effective_rotation == 0 && (!black_and_white || all_binary_bytes(luma)) {
                                 for row in 0..height {
                                     let start = row * width;
                                     frame_buffer.write_line(row, 0..width, &luma[start..start + width]);
@@ -627,17 +627,17 @@ impl Platform for KindlePlatform {
                                 }
                             } else {
                                 let gray = &mut gray_buffer[..width];
+                                let need_threshold = black_and_white && !all_binary_bytes(luma);
                                 for row in 0..height {
                                     let src_start = (height - 1 - row) * width;
                                     let src_row = &luma[src_start..src_start + width];
-                                    if black_and_white {
+                                    if need_threshold {
                                         for (g, &value) in gray.iter_mut().zip(src_row.iter().rev()) {
                                             *g = if value < 128 { 0x00 } else { 0xff };
                                         }
                                     } else {
-                                        for (g, &value) in gray.iter_mut().zip(src_row.iter().rev()) {
-                                            *g = value;
-                                        }
+                                        gray.copy_from_slice(src_row);
+                                        gray.reverse();
                                     }
                                     frame_buffer.write_line(row, 0..width, gray);
                                 }

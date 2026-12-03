@@ -2000,6 +2000,132 @@ const fn make_binary_tone_tables() -> [[u8; 256]; 16] {
 
 const BINARY_TONE_TABLES: [[u8; 256]; 16] = make_binary_tone_tables();
 
+const fn make_binary_thresholds() -> [u8; 16] {
+    let bayer: [[u16; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+    let mut thresholds = [0u8; 16];
+    let mut phase = 0;
+    while phase < 16 {
+        thresholds[phase] = ((bayer[phase / 4][phase % 4] * 256 + 128) / 16) as u8;
+        phase += 1;
+    }
+    thresholds
+}
+
+const BINARY_THRESHOLDS: [u8; 16] = make_binary_thresholds();
+const CANVAS_PARALLEL_MIN_PIXELS: usize = 512 * 1024;
+const CANVAS_PARALLEL_MIN_HEIGHT: usize = 128;
+
+#[inline]
+fn bayer8_row_thresholds(y: usize, left: usize) -> [u8; 16] {
+    let base = (y & 7) * 8;
+    let t0 = spatial_dither::BAYER8_THRESHOLDS[base + (left & 7)];
+    let t1 = spatial_dither::BAYER8_THRESHOLDS[base + ((left + 1) & 7)];
+    let t2 = spatial_dither::BAYER8_THRESHOLDS[base + ((left + 2) & 7)];
+    let t3 = spatial_dither::BAYER8_THRESHOLDS[base + ((left + 3) & 7)];
+    let t4 = spatial_dither::BAYER8_THRESHOLDS[base + ((left + 4) & 7)];
+    let t5 = spatial_dither::BAYER8_THRESHOLDS[base + ((left + 5) & 7)];
+    let t6 = spatial_dither::BAYER8_THRESHOLDS[base + ((left + 6) & 7)];
+    let t7 = spatial_dither::BAYER8_THRESHOLDS[base + ((left + 7) & 7)];
+    [t0, t1, t2, t3, t4, t5, t6, t7, t0, t1, t2, t3, t4, t5, t6, t7]
+}
+
+#[inline]
+fn fast_binary_row_thresholds(y: usize) -> [u8; 16] {
+    let base = (y & 3) * 4;
+    let t0 = BINARY_THRESHOLDS[base];
+    let t1 = BINARY_THRESHOLDS[base + 1];
+    let t2 = BINARY_THRESHOLDS[base + 2];
+    let t3 = BINARY_THRESHOLDS[base + 3];
+    [t0, t1, t2, t3, t0, t1, t2, t3, t0, t1, t2, t3, t0, t1, t2, t3]
+}
+
+#[inline]
+fn quantize_fast_binary_row(src: &[u8], dst: &mut [u8], thresh16: &[u8; 16]) -> u64 {
+    debug_assert_eq!(src.len(), dst.len());
+    let mut dark = 0u64;
+    let mut src_blocks = src.chunks_exact(256);
+    let mut dst_blocks = dst.chunks_exact_mut(256);
+    for (sb, db) in (&mut src_blocks).zip(&mut dst_blocks) {
+        let mut dark_lanes = [0u8; 16];
+        for (sc, dc) in sb.chunks_exact(16).zip(db.chunks_exact_mut(16)) {
+            for i in 0..16 {
+                let white = u8::from(sc[i] >= thresh16[i]);
+                dc[i] = 0u8.wrapping_sub(white);
+                dark_lanes[i] += 1 - white;
+            }
+        }
+        let mut block_sum = 0u32;
+        for &count in &dark_lanes {
+            block_sum += u32::from(count);
+        }
+        dark += u64::from(block_sum);
+    }
+    let mut src_chunks = src_blocks.remainder().chunks_exact(16);
+    let mut dst_chunks = dst_blocks.into_remainder().chunks_exact_mut(16);
+    let mut tail_lanes = [0u8; 16];
+    for (sc, dc) in (&mut src_chunks).zip(&mut dst_chunks) {
+        for i in 0..16 {
+            let white = u8::from(sc[i] >= thresh16[i]);
+            dc[i] = 0u8.wrapping_sub(white);
+            tail_lanes[i] += 1 - white;
+        }
+    }
+    let mut tail_sum = 0u32;
+    for &count in &tail_lanes {
+        tail_sum += u32::from(count);
+    }
+    dark += u64::from(tail_sum);
+    for (i, (&v, d)) in src_chunks.remainder().iter().zip(dst_chunks.into_remainder()).enumerate() {
+        let white = u8::from(v >= thresh16[i]);
+        *d = 0u8.wrapping_sub(white);
+        dark += u64::from(1 - white);
+    }
+    dark
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_luma_stripes_parallel<F>(
+    source_pixels: &[u8],
+    source_width: usize,
+    source_height: usize,
+    gray: &mut [u8],
+    viewport_width: usize,
+    left: usize,
+    top: usize,
+    flag: &AtomicBool,
+    row_fn: F,
+) -> Option<u64>
+where
+    F: Fn(usize, &[u8], &mut [u8]) -> u64 + Sync,
+{
+    let mid = source_height / 2;
+    let (src_top, src_bot) = source_pixels.split_at(mid * source_width);
+    let (_, gray_from_top) = gray.split_at_mut(top * viewport_width);
+    let (dst_top, dst_bot) = gray_from_top.split_at_mut(mid * viewport_width);
+    let run_band = |start_y: usize, src_band: &[u8], dst_band: &mut [u8]| -> Option<u64> {
+        let mut dark = 0u64;
+        for (local_y, src_row) in src_band.chunks_exact(source_width).enumerate() {
+            if local_y & 15 == 0 && flag.load(Ordering::Acquire) {
+                return None;
+            }
+            let dst_start = local_y * viewport_width + left;
+            let dst_row = &mut dst_band[dst_start..dst_start + source_width];
+            dark += row_fn(start_y + local_y, src_row, dst_row);
+        }
+        Some(dark)
+    };
+    let (top_res, bot_res) = std::thread::scope(|scope| {
+        let bot = scope.spawn(|| run_band(mid, src_bot, dst_bot));
+        let top_out = run_band(0, src_top, dst_top);
+        let bot_out = bot.join().ok().flatten();
+        (top_out, bot_out)
+    });
+    match (top_res, bot_res) {
+        (Some(a), Some(b)) if !flag.load(Ordering::Acquire) => Some(a + b),
+        _ => None,
+    }
+}
+
 #[inline]
 fn canvas_tone(value: u8, x: usize, y: usize, dither: bool, hardware_dither: bool, fast_mode: bool) -> u8 {
     let phase = (y % 4) * 4 + x % 4;
@@ -2103,47 +2229,31 @@ fn paint_spatial_canvas_luma(source: &GrayImage, viewport: Viewport, left: u32, 
             let Some(mut gray) = allocate_luma_canvas(length, full_cover, cancellation) else { return Ok(None); };
             let left_usize = left as usize;
             let top_usize = top as usize;
-            let mut dark = 0u64;
-            for (y, src_row) in source_pixels.chunks_exact(source_width).enumerate() {
-                if y & 15 == 0 && cancellation.is_cancelled(RenderWork::CanvasPixels, y * source_width) {
-                    return Ok(None);
+            let dark = if source_length >= CANVAS_PARALLEL_MIN_PIXELS
+                && source_height >= CANVAS_PARALLEL_MIN_HEIGHT
+                && let Some(flag) = cancellation.parallel_flag()
+            {
+                let Some(d) = paint_luma_stripes_parallel(
+                    source_pixels, source_width, source_height, &mut gray, width, left_usize, top_usize, flag,
+                    |y, src_row, dst_row| {
+                        let thresh = bayer8_row_thresholds(top_usize + y, left_usize);
+                        spatial_dither::quantize_row_with_thresholds(src_row, dst_row, &thresh)
+                    },
+                ) else { return Ok(None); };
+                d
+            } else {
+                let mut dark = 0u64;
+                for (y, src_row) in source_pixels.chunks_exact(source_width).enumerate() {
+                    if y & 15 == 0 && cancellation.is_cancelled(RenderWork::CanvasPixels, y * source_width) {
+                        return Ok(None);
+                    }
+                    let thresh = bayer8_row_thresholds(top_usize + y, left_usize);
+                    let start = (top_usize + y) * width + left_usize;
+                    let dst_row = &mut gray[start..start + source_width];
+                    dark += spatial_dither::quantize_row_with_thresholds(src_row, dst_row, &thresh);
                 }
-                let row_base = ((top_usize + y) & 7) * 8;
-                let t0 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize) & 7)];
-                let t1 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize + 1) & 7)];
-                let t2 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize + 2) & 7)];
-                let t3 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize + 3) & 7)];
-                let t4 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize + 4) & 7)];
-                let t5 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize + 5) & 7)];
-                let t6 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize + 6) & 7)];
-                let t7 = &spatial_dither::BAYER8_TABLES[row_base + ((left_usize + 7) & 7)];
-                let start = (top_usize + y) * width + left_usize;
-                let dst_row = &mut gray[start..start + source_width];
-                let mut src_chunks = src_row.chunks_exact(8);
-                let mut dst_chunks = dst_row.chunks_exact_mut(8);
-                for (s, d) in (&mut src_chunks).zip(&mut dst_chunks) {
-                    let v0 = t0[usize::from(s[0])];
-                    let v1 = t1[usize::from(s[1])];
-                    let v2 = t2[usize::from(s[2])];
-                    let v3 = t3[usize::from(s[3])];
-                    let v4 = t4[usize::from(s[4])];
-                    let v5 = t5[usize::from(s[5])];
-                    let v6 = t6[usize::from(s[6])];
-                    let v7 = t7[usize::from(s[7])];
-                    d[0] = v0; d[1] = v1; d[2] = v2; d[3] = v3;
-                    d[4] = v4; d[5] = v5; d[6] = v6; d[7] = v7;
-                    dark += u64::from(v0 <= 68) + u64::from(v1 <= 68)
-                        + u64::from(v2 <= 68) + u64::from(v3 <= 68)
-                        + u64::from(v4 <= 68) + u64::from(v5 <= 68)
-                        + u64::from(v6 <= 68) + u64::from(v7 <= 68);
-                }
-                let tables = [t0, t1, t2, t3, t4, t5, t6, t7];
-                for (offset, (&s, d)) in src_chunks.remainder().iter().zip(dst_chunks.into_remainder()).enumerate() {
-                    let tone = tables[offset][usize::from(s)];
-                    *d = tone;
-                    dark += u64::from(tone <= 68);
-                }
-            }
+                dark
+            };
             if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
             return Ok(Some((gray, dark)));
         }
@@ -2151,18 +2261,28 @@ fn paint_spatial_canvas_luma(source: &GrayImage, viewport: Viewport, left: u32, 
             let Some(mut gray) = allocate_luma_canvas(length, full_cover, cancellation) else { return Ok(None); };
             let left_usize = left as usize;
             let top_usize = top as usize;
-            let mut dark = 0u64;
-            for (y, src_row) in source_pixels.chunks_exact(source_width).enumerate() {
-                if y & 15 == 0 && cancellation.is_cancelled(RenderWork::CanvasPixels, y * source_width) {
-                    return Ok(None);
+            const OFF_THRESH: [u8; 16] = [9u8; 16];
+            let dark = if source_length >= CANVAS_PARALLEL_MIN_PIXELS
+                && source_height >= CANVAS_PARALLEL_MIN_HEIGHT
+                && let Some(flag) = cancellation.parallel_flag()
+            {
+                let Some(d) = paint_luma_stripes_parallel(
+                    source_pixels, source_width, source_height, &mut gray, width, left_usize, top_usize, flag,
+                    |_y, src_row, dst_row| spatial_dither::quantize_row_with_thresholds(src_row, dst_row, &OFF_THRESH),
+                ) else { return Ok(None); };
+                d
+            } else {
+                let mut dark = 0u64;
+                for (y, src_row) in source_pixels.chunks_exact(source_width).enumerate() {
+                    if y & 15 == 0 && cancellation.is_cancelled(RenderWork::CanvasPixels, y * source_width) {
+                        return Ok(None);
+                    }
+                    let start = (top_usize + y) * width + left_usize;
+                    let dst_row = &mut gray[start..start + source_width];
+                    dark += spatial_dither::quantize_row_with_thresholds(src_row, dst_row, &OFF_THRESH);
                 }
-                let start = (top_usize + y) * width + left_usize;
-                for (&s, d) in src_row.iter().zip(&mut gray[start..start + source_width]) {
-                    let tone = spatial_dither::OFF_TABLE[usize::from(s)];
-                    *d = tone;
-                    dark += u64::from(tone <= 68);
-                }
-            }
+                dark
+            };
             if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
             return Ok(Some((gray, dark)));
         }
@@ -2265,30 +2385,28 @@ fn paint_quantized_canvas_luma_cancellable(source: &GrayImage, viewport: Viewpor
     let mut canvas = allocate_luma_canvas(length, full_cover, cancellation)?;
     let mut dark = 0u64;
     if fast_mode {
-        for (y, row) in source.as_raw().chunks_exact(width).enumerate() {
-            if y & 15 == 0 && cancellation.is_cancelled(RenderWork::CanvasPixels, y * width) { return None; }
-            let row_base = (y & 3) * 4;
-            let t0 = &BINARY_TONE_TABLES[row_base];
-            let t1 = &BINARY_TONE_TABLES[row_base + 1];
-            let t2 = &BINARY_TONE_TABLES[row_base + 2];
-            let t3 = &BINARY_TONE_TABLES[row_base + 3];
-            let start = (top as usize + y) * stride + left as usize;
-            let output = &mut canvas[start..start + width];
-            let mut src_chunks = row.chunks_exact(4);
-            let mut dst_chunks = output.chunks_exact_mut(4);
-            for (s, d) in (&mut src_chunks).zip(&mut dst_chunks) {
-                let v0 = t0[usize::from(s[0])];
-                let v1 = t1[usize::from(s[1])];
-                let v2 = t2[usize::from(s[2])];
-                let v3 = t3[usize::from(s[3])];
-                d[0] = v0; d[1] = v1; d[2] = v2; d[3] = v3;
-                dark += u64::from(v0 == 0) + u64::from(v1 == 0) + u64::from(v2 == 0) + u64::from(v3 == 0);
-            }
-            let tables = [t0, t1, t2, t3];
-            for (offset, (&s, d)) in src_chunks.remainder().iter().zip(dst_chunks.into_remainder()).enumerate() {
-                let tone = tables[offset][usize::from(s)];
-                *d = tone;
-                dark += u64::from(tone == 0);
+        let source_height = source.height() as usize;
+        let left_usize = left as usize;
+        let top_usize = top as usize;
+        let source_pixels = source.as_raw();
+        if width * source_height >= CANVAS_PARALLEL_MIN_PIXELS
+            && source_height >= CANVAS_PARALLEL_MIN_HEIGHT
+            && let Some(flag) = cancellation.parallel_flag()
+        {
+            dark = paint_luma_stripes_parallel(
+                source_pixels, width, source_height, &mut canvas, stride, left_usize, top_usize, flag,
+                |y, src_row, dst_row| {
+                    let thresh = fast_binary_row_thresholds(y);
+                    quantize_fast_binary_row(src_row, dst_row, &thresh)
+                },
+            )?;
+        } else {
+            for (y, row) in source_pixels.chunks_exact(width).enumerate() {
+                if y & 15 == 0 && cancellation.is_cancelled(RenderWork::CanvasPixels, y * width) { return None; }
+                let thresh = fast_binary_row_thresholds(y);
+                let start = (top_usize + y) * stride + left_usize;
+                let output = &mut canvas[start..start + width];
+                dark += quantize_fast_binary_row(row, output, &thresh);
             }
         }
     } else {
