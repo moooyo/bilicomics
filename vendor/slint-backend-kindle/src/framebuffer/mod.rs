@@ -445,6 +445,177 @@ impl Framebuffer {
         }
     }
 
+    /// Single-pass direct Gray8 frame write with optional 180-degree rotation,
+    /// bilevel thresholding, polarity inversion, and binary-input proof.
+    ///
+    /// Returns `true` when `check_binary` is requested and every input pixel in
+    /// `luma` is strictly `0x00` or `0xff` (measured before any thresholding).
+    pub(crate) fn write_direct_gray_frame(
+        &mut self,
+        luma: &[u8],
+        width: usize,
+        height: usize,
+        rotation: u32,
+        black_and_white: bool,
+        check_binary: bool,
+    ) -> bool {
+        if self.dithering_delivery_failure.get().is_some() {
+            return false;
+        }
+        let expected = match width.checked_mul(height) {
+            Some(total) if total > 0 && luma.len() == total => total,
+            _ => return false,
+        };
+        debug_assert!(rotation == 0 || rotation == 180);
+        let bpp = self.bytes_per_pixel;
+        let output_mask = self.output_mask();
+        let fallback = self.dithering.requested() && !self.dithering.hardware_y4_available() && !self.bilevel;
+
+        if bpp == 1 && !fallback {
+            return match (rotation == 180, black_and_white, check_binary) {
+                (false, false, false) => self.write_direct_gray_1bpp::<false, false, false>(luma, width, height, output_mask),
+                (false, false, true) => self.write_direct_gray_1bpp::<false, false, true>(luma, width, height, output_mask),
+                (false, true, false) => self.write_direct_gray_1bpp::<false, true, false>(luma, width, height, output_mask),
+                (false, true, true) => self.write_direct_gray_1bpp::<false, true, true>(luma, width, height, output_mask),
+                (true, false, false) => self.write_direct_gray_1bpp::<true, false, false>(luma, width, height, output_mask),
+                (true, false, true) => self.write_direct_gray_1bpp::<true, false, true>(luma, width, height, output_mask),
+                (true, true, false) => self.write_direct_gray_1bpp::<true, true, false>(luma, width, height, output_mask),
+                (true, true, true) => self.write_direct_gray_1bpp::<true, true, true>(luma, width, height, output_mask),
+            };
+        }
+
+        let mut all_binary = check_binary;
+        let mut scratch = vec![0u8; width];
+        for row in 0..height {
+            let src_row = if rotation == 180 {
+                let src_start = (height - 1 - row) * width;
+                &luma[src_start..src_start + width]
+            } else {
+                let src_start = row * width;
+                &luma[src_start..src_start + width]
+            };
+            if all_binary {
+                all_binary = src_row.iter().all(|&b| b == 0x00 || b == 0xff);
+            }
+            if rotation == 180 {
+                if black_and_white {
+                    for (dst, &v) in scratch.iter_mut().zip(src_row.iter().rev()) {
+                        *dst = if v < 128 { 0x00 } else { 0xff };
+                    }
+                } else {
+                    scratch.copy_from_slice(src_row);
+                    scratch.reverse();
+                }
+                self.write_line(row, 0..width, &scratch);
+            } else if black_and_white {
+                for (dst, &v) in scratch.iter_mut().zip(src_row.iter()) {
+                    *dst = if v < 128 { 0x00 } else { 0xff };
+                }
+                self.write_line(row, 0..width, &scratch);
+            } else {
+                self.write_line(row, 0..width, src_row);
+            }
+        }
+        let _ = expected;
+        all_binary
+    }
+
+    /// Const-specialized 16-byte chunk direct framebuffer writer that
+    /// auto-vectorizes to ARMv7 NEON (`vld1.8`, `vrev64.8`, `vext.8`, `veor`)
+    /// into an L1-resident row scratch buffer before bursting each row to
+    /// `/dev/fb0` with `copy_from_slice`. Reading `luma` strictly forward keeps
+    /// the ARMv7 hardware prefetcher engaged, while staging through L1 avoids
+    /// interleaving DRAM misses with non-cacheable framebuffer MMIO writes.
+    fn write_direct_gray_1bpp<const ROT180: bool, const BW: bool, const CHECK_BIN: bool>(
+        &mut self,
+        luma: &[u8],
+        width: usize,
+        height: usize,
+        output_mask: u8,
+    ) -> bool {
+        let stride = self.stride;
+        let mut bin_lanes = [0xffu8; 16];
+        let mut tail_binary = true;
+        let chunks = width / 16;
+        let rem = width % 16;
+        let mut scratch = if !ROT180 && !BW && output_mask == 0 {
+            Vec::new()
+        } else {
+            vec![0u8; width]
+        };
+
+        for src_y in 0..height {
+            let src_start = src_y * width;
+            let src_row = &luma[src_start..src_start + width];
+            let dst_y = if ROT180 { height - 1 - src_y } else { src_y };
+            let dst_row = unsafe { std::slice::from_raw_parts_mut(self.map.add(dst_y * stride), width) };
+
+            if !ROT180 && !BW && output_mask == 0 {
+                if CHECK_BIN {
+                    let mut sc = src_row.chunks_exact(16);
+                    for s in &mut sc {
+                        for i in 0..16 {
+                            let v = s[i];
+                            bin_lanes[i] &= u8::from(v == 0x00 || v == 0xff);
+                        }
+                    }
+                    for &v in sc.remainder() {
+                        if v != 0x00 && v != 0xff {
+                            tail_binary = false;
+                        }
+                    }
+                }
+                dst_row.copy_from_slice(src_row);
+                continue;
+            }
+
+            if !ROT180 {
+                let mut sc = src_row.chunks_exact(16);
+                let mut dc = scratch.chunks_exact_mut(16);
+                for (s, d) in (&mut sc).zip(&mut dc) {
+                    for i in 0..16 {
+                        let v = s[i];
+                        if CHECK_BIN {
+                            bin_lanes[i] &= u8::from(v == 0x00 || v == 0xff);
+                        }
+                        let q = if BW { if v < 128 { 0x00 } else { 0xff } } else { v };
+                        d[i] = q ^ output_mask;
+                    }
+                }
+                for (&v, d) in sc.remainder().iter().zip(dc.into_remainder()) {
+                    if CHECK_BIN && v != 0x00 && v != 0xff {
+                        tail_binary = false;
+                    }
+                    let q = if BW { if v < 128 { 0x00 } else { 0xff } } else { v };
+                    *d = q ^ output_mask;
+                }
+            } else {
+                let (src_head, src_body) = src_row.split_at(rem);
+                let (dst_body, dst_tail) = scratch.split_at_mut(chunks * 16);
+                for (&v, d) in src_head.iter().zip(dst_tail.iter_mut().rev()) {
+                    if CHECK_BIN && v != 0x00 && v != 0xff {
+                        tail_binary = false;
+                    }
+                    let q = if BW { if v < 128 { 0x00 } else { 0xff } } else { v };
+                    *d = q ^ output_mask;
+                }
+                for (s, d) in src_body.chunks_exact(16).zip(dst_body.chunks_exact_mut(16).rev()) {
+                    for i in 0..16 {
+                        let v = s[15 - i];
+                        if CHECK_BIN {
+                            bin_lanes[i] &= u8::from(v == 0x00 || v == 0xff);
+                        }
+                        let q = if BW { if v < 128 { 0x00 } else { 0xff } } else { v };
+                        d[i] = q ^ output_mask;
+                    }
+                }
+            }
+            dst_row.copy_from_slice(&scratch);
+        }
+
+        CHECK_BIN && tail_binary && bin_lanes.iter().all(|&b| b != 0)
+    }
+
     /// Fill the visible area with logical gray (0x00 = black, 0xff = white).
     pub(crate) fn fill(&mut self, value: u8) {
         if self.dithering_delivery_failure.get().is_some() { return; }

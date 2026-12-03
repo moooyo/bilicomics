@@ -44,6 +44,7 @@ pub mod avx2;
 #[cfg(feature = "neon")]
 pub mod neon;
 
+pub mod arm_simd;
 pub mod scalar;
 
 /// Choose an appropriate IDCT function
@@ -71,9 +72,17 @@ pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
             };
         }
     }
-    debug!("Using scalar integer IDCT");
-    // use generic one
-    return idct_int;
+    #[cfg(target_arch = "arm")]
+    {
+        debug!("Using ARMv7 NEON integer IDCT");
+        return arm_simd::idct_arm_simd;
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        debug!("Using scalar integer IDCT");
+        // use generic one
+        return idct_int;
+    }
 }
 
 /// Choose a function to implement 4x4 IDCT.
@@ -94,8 +103,15 @@ pub fn choose_idct_4x4_func(_options: &DecoderOptions) -> IDCTPtr {
             };
         }
     }
-
-    scalar::idct4x4
+    #[cfg(target_arch = "arm")]
+    {
+        debug!("Using ARMv7 NEON 4x4 integer IDCT");
+        return arm_simd::idct_arm_simd_4x4;
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        scalar::idct4x4
+    }
 }
 
 pub fn choose_idct_1x1_func(_: &DecoderOptions) -> IDCTPtr {

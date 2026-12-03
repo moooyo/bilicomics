@@ -298,3 +298,69 @@ fn parallel_luma_canvas_matches_serial_and_reference_lut_bit_for_bit() {
         }
     }
 }
+
+#[test]
+fn fused_resize_and_luma_canvas_matches_two_step_reference_bit_for_bit() {
+    let src_img = source(640, 880);
+    let flag = AtomicBool::new(false);
+    let resources = ReaderResources::new(0);
+    let make_core = |settings: ReaderSettings| {
+        ReaderCore::new(
+            ImageIndex {
+                episode_id: "fused-ep".into(),
+                revision: "fused-v1".into(),
+                images: vec![crate::domain::PageDescriptor {
+                    id: "fused-page".into(),
+                    index: 0,
+                    width: src_img.width(),
+                    height: src_img.height(),
+                }],
+                ..Default::default()
+            },
+            settings,
+        ).unwrap()
+    };
+    for (viewport, fit) in [
+        (Viewport::new(820, 1100), FitMode::Page),
+        (Viewport::new(820, 1100), FitMode::Original),
+    ] {
+        for (fast_mode, method) in [
+            (false, Some(SpatialDither::Bayer8)),
+            (false, Some(SpatialDither::Off)),
+            (true, Some(SpatialDither::Bayer8)),
+        ] {
+            let settings = ReaderSettings {
+                mode: DisplayMode::Page,
+                fit,
+                rotation: 0,
+                zoom_ratio: 1.0,
+                spatial_dither: method,
+                dither: true,
+                hardware_dither: false,
+                fast_mode,
+                landscape_spread: false,
+                ..Default::default()
+            };
+            let mut fused_core = make_core(settings.clone());
+            let mut ref_core = make_core(settings);
+            ref_core.raster_path = TestRasterPath::Reference;
+
+            let mut fused_profile = ReaderPreparationProfile::default();
+            let fused = fused_core.render_source_identity_luma(
+                &src_img, viewport, None, None, &resources,
+                &RenderCancellation::for_flag(&flag), Some(&mut fused_profile),
+            ).unwrap().unwrap();
+            let unfused = ref_core.render_source_identity_with_completer(
+                &src_img, viewport, None, None, &resources,
+                &RenderCancellation::for_flag(&flag), None, ReaderCore::complete_rendered_luma_frame,
+            ).unwrap().unwrap();
+
+            assert_eq!(fused.luma, unfused.luma, "fused luma mismatch fast={fast_mode} method={method:?} fit={fit:?}");
+            assert_eq!(fused.dark_fraction, unfused.dark_fraction);
+            assert_eq!(fused_profile.rendered_frames, 1);
+            assert_eq!(fused_profile.stages["resize"].completed, 1);
+            assert_eq!(fused_profile.stages["canvas"].completed, 1);
+        }
+    }
+}
+

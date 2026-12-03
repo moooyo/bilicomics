@@ -116,3 +116,53 @@ fn native_output_compensation_keeps_software_color_intent_independent() {
         }
     }
 }
+
+#[test]
+fn direct_gray_frame_matches_reference_across_rotations_polarity_and_binary_checks() {
+    for (width, height) in [(19usize, 5usize), (37, 4), (32, 3)] {
+        let stride = width + 7;
+        for rotation in [0u32, 180] {
+            for inverted in [false, true] {
+                for black_and_white in [false, true] {
+                    for binary_input in [false, true] {
+                        let luma: Vec<u8> = (0..(width * height))
+                            .map(|idx| {
+                                if binary_input {
+                                    if (idx * 7 + 3) % 3 == 0 { 0x00 } else { 0xff }
+                                } else {
+                                    ((idx * 37 + 11) % 256) as u8
+                                }
+                            })
+                            .collect();
+                        let mut fb = Framebuffer::memory_for_test(
+                            width as u32, height as u32, stride, 1, SENTINEL,
+                        ).unwrap();
+                        fb.set_output_inverted(inverted);
+                        let proved = fb.write_direct_gray_frame(
+                            &luma, width, height, rotation, black_and_white, true,
+                        );
+                        assert_eq!(proved, binary_input,
+                            "binary proof mismatch w={width} h={height} rot={rotation} inv={inverted} bw={black_and_white}");
+                        let bytes = fb.mapped_bytes_for_test();
+                        for row in 0..height {
+                            let row_bytes = &bytes[row * stride..(row + 1) * stride];
+                            for col in 0..width {
+                                let (sx, sy) = if rotation == 180 {
+                                    (width - 1 - col, height - 1 - row)
+                                } else {
+                                    (col, row)
+                                };
+                                let raw = luma[sy * width + sx];
+                                let q = if black_and_white { if raw < 128 { 0x00 } else { 0xff } } else { raw };
+                                let expected = if inverted { 255 - q } else { q };
+                                assert_eq!(row_bytes[col], expected);
+                            }
+                            assert!(row_bytes[width..].iter().all(|&b| b == SENTINEL));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

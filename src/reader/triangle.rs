@@ -112,6 +112,189 @@ fn resize_with_plan_budget(source: &GrayImage, crop: SourceRect, width: u32, hei
     output
 }
 
+/// Outcome of attempting row-fused resize + luma canvas quantization.
+pub(super) enum FusedResizeLuma {
+    Ready { resized: Option<GrayImage>, dark_pixels: u64 },
+    Fallback,
+    Cancelled,
+}
+
+/// Resize `crop` into `width x height` and quantize each output row straight from
+/// L1 cache into `canvas` at `(left, top)`, optionally retaining the unquantized
+/// `GrayImage` for the CPU resize cache.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resize_and_paint_luma_cancellable<F>(
+    source: &GrayImage,
+    crop: SourceRect,
+    width: u32,
+    height: u32,
+    canvas: &mut [u8],
+    canvas_stride: usize,
+    left: usize,
+    top: usize,
+    keep_resized: bool,
+    cancellation: &RenderCancellation<'_>,
+    paint_row: F,
+) -> FusedResizeLuma
+where
+    F: Fn(usize, &[u8], &mut [u8]) -> u64 + Sync,
+{
+    if cancellation.is_cancelled(RenderWork::Boundary, 0) {
+        return FusedResizeLuma::Cancelled;
+    }
+    let view = image::imageops::crop_imm(source, crop.x, crop.y, crop.width, crop.height);
+    let (source_width, source_height) = view.dimensions();
+    if source_width == 0 || source_height == 0 || width == 0 || height == 0
+        || (source_width, source_height) == (width, height)
+    {
+        return FusedResizeLuma::Fallback;
+    }
+    let source_stride = source.width() as usize;
+    let intermediate_stride = source_width as usize;
+    let source_pixels = source.as_raw();
+    let crop_x = crop.x as usize;
+    let crop_y = crop.y as usize;
+    let vertical = Axis::new(source_height, height);
+    let horizontal = Axis::new(source_width, width);
+    let plan = match HorizontalPlan::build(&horizontal, width, HORIZONTAL_PLAN_BYTES, Some(cancellation)) {
+        PlanBuild::Ready(plan) => plan,
+        PlanBuild::Fallback => return FusedResizeLuma::Fallback,
+        PlanBuild::Cancelled => return FusedResizeLuma::Cancelled,
+    };
+    if cancellation.is_cancelled(RenderWork::Boundary, 0) {
+        return FusedResizeLuma::Cancelled;
+    }
+    let Some(mut row_a) = try_row_buffer(intermediate_stride) else {
+        return FusedResizeLuma::Fallback;
+    };
+    let fast = plan.build_fast(intermediate_stride);
+    let output_stride = width as usize;
+    let mut resized = if keep_resized {
+        Some(view.buffer_with_dimensions(width, height))
+    } else {
+        None
+    };
+
+    if height >= PARALLEL_MIN_HEIGHT
+        && u64::from(width) * u64::from(height) >= PARALLEL_MIN_PIXELS
+        && let Some(flag) = cancellation.parallel_flag()
+        && let Some(mut row_b) = try_row_buffer(intermediate_stride)
+    {
+        let mid = height / 2;
+        let canvas_split = (top + mid as usize) * canvas_stride;
+        let (canvas_top_all, canvas_bot) = canvas.split_at_mut(canvas_split);
+        let canvas_top = &mut canvas_top_all[top * canvas_stride..];
+        let (res_top, res_bot) = match resized.as_mut() {
+            Some(img) => {
+                let raw: &mut [u8] = img.as_mut();
+                let (t, b) = raw.split_at_mut(mid as usize * output_stride);
+                (Some(t), Some(b))
+            }
+            None => (None, None),
+        };
+        let run_band = |start_y: u32, end_y: u32, row: &mut [u16], c_band: &mut [u8], mut r_band: Option<&mut [u8]>| -> Option<u64> {
+            let mut weights = Vec::new();
+            let mut scratch = Vec::new();
+            let mut out_row = vec![0u8; output_stride];
+            let mut dark = 0u64;
+            for (local_y, output_y) in (start_y..end_y).enumerate() {
+                if local_y & 7 == 0 && flag.load(Ordering::Acquire) {
+                    return None;
+                }
+                let first = vertical.weights(output_y, &mut weights, &mut scratch) as usize;
+                let source_start = (crop_y + first) * source_stride + crop_x;
+                write_vertical_row(source_pixels, source_stride, source_start, &weights, row);
+                write_horizontal_planned(row, &plan, fast.as_ref(), &mut out_row);
+                let dst_start = local_y * canvas_stride + left;
+                dark += paint_row(output_y as usize, &out_row, &mut c_band[dst_start..dst_start + output_stride]);
+                if let Some(ref mut rb) = r_band {
+                    let r_start = local_y * output_stride;
+                    rb[r_start..r_start + output_stride].copy_from_slice(&out_row);
+                }
+            }
+            Some(dark)
+        };
+        let (top_dark, bot_dark) = std::thread::scope(|scope| {
+            let bot = scope.spawn(|| run_band(mid, height, &mut row_b, canvas_bot, res_bot));
+            let top_res = run_band(0, mid, &mut row_a, canvas_top, res_top);
+            let bot_res = bot.join().ok().flatten();
+            (top_res, bot_res)
+        });
+        let (Some(td), Some(bd)) = (top_dark, bot_dark) else {
+            return FusedResizeLuma::Cancelled;
+        };
+        if flag.load(Ordering::Acquire) {
+            return FusedResizeLuma::Cancelled;
+        }
+        return FusedResizeLuma::Ready { resized, dark_pixels: td + bd };
+    }
+
+    let mut weights = Vec::new();
+    let mut scratch = Vec::new();
+    let mut out_row = vec![0u8; output_stride];
+    let mut dark = 0u64;
+    for output_y in 0..height {
+        let Some(first) = vertical.weights_cancellable(output_y, &mut weights, &mut scratch, cancellation) else {
+            return FusedResizeLuma::Cancelled;
+        };
+        let source_start = (crop_y + first as usize) * source_stride + crop_x;
+        if write_vertical_row_cancellable(
+            source_pixels, source_stride, source_start, &weights, &mut row_a,
+            output_y as usize * intermediate_stride, cancellation,
+        ).is_none() {
+            return FusedResizeLuma::Cancelled;
+        }
+        let output_row = output_y as usize * output_stride;
+        if let Some(fast) = fast.as_ref() {
+            for first_x in (0..output_stride).step_by(RENDER_PIXEL_BLOCK) {
+                if cancellation.is_cancelled(RenderWork::ResizeHorizontal, output_row + first_x) {
+                    return FusedResizeLuma::Cancelled;
+                }
+                let end_x = (first_x + RENDER_PIXEL_BLOCK).min(output_stride);
+                write_horizontal_fast_span(&row_a, fast, first_x, end_x, &mut out_row[first_x..end_x]);
+            }
+        } else {
+            let coeffs = plan.coefficients.as_slice();
+            for first_x in (0..output_stride).step_by(RENDER_PIXEL_BLOCK) {
+                if cancellation.is_cancelled(RenderWork::ResizeHorizontal, output_row + first_x) {
+                    return FusedResizeLuma::Cancelled;
+                }
+                let end_x = (first_x + RENDER_PIXEL_BLOCK).min(output_stride);
+                for x in first_x..end_x {
+                    let column = &plan.columns[x];
+                    let len = column.length;
+                    let total = if len > WEIGHT_BLOCK {
+                        let Some(t) = accumulate_long_q15(
+                            &row_a[column.first..column.first + len],
+                            &coeffs[column.offset..column.offset + len],
+                            cancellation, RenderWork::ResizeHorizontal, output_row + x,
+                        ) else {
+                            return FusedResizeLuma::Cancelled;
+                        };
+                        t
+                    } else {
+                        accumulate_q15_row(
+                            &row_a[column.first..column.first + len],
+                            &coeffs[column.offset..column.offset + len],
+                        )
+                    };
+                    out_row[x] = finish_horizontal_u8(total);
+                }
+            }
+        }
+        let dst_start = (top + output_y as usize) * canvas_stride + left;
+        dark += paint_row(output_y as usize, &out_row, &mut canvas[dst_start..dst_start + output_stride]);
+        if let Some(ref mut img) = resized {
+            let raw: &mut [u8] = img.as_mut();
+            raw[output_row..output_row + output_stride].copy_from_slice(&out_row);
+        }
+    }
+    if cancellation.is_cancelled(RenderWork::Boundary, 0) {
+        return FusedResizeLuma::Cancelled;
+    }
+    FusedResizeLuma::Ready { resized, dark_pixels: dark }
+}
+
 /// Application workers may abandon obsolete work between bounded CPU blocks.
 /// A disabled cancellation source uses the default path without atomic loads.
 pub(super) fn resize_cancellable(source: &GrayImage, crop: SourceRect, width: u32, height: u32,
@@ -387,18 +570,14 @@ fn write_horizontal_fast2(row: &[u16], row_len: usize, cols: &[FastTap2], output
         let f3 = cc[3].first as usize;
         // SAFETY: `build_fast` guarantees `first + 2 <= row_len`, and `row.len() >= row_len` was asserted above.
         unsafe {
-            let t0 = u32::from(*row.get_unchecked(f0)) * u32::from(cc[0].w0)
-                + u32::from(*row.get_unchecked(f0 + 1)) * u32::from(cc[0].w1);
-            let t1 = u32::from(*row.get_unchecked(f1)) * u32::from(cc[1].w0)
-                + u32::from(*row.get_unchecked(f1 + 1)) * u32::from(cc[1].w1);
-            let t2 = u32::from(*row.get_unchecked(f2)) * u32::from(cc[2].w0)
-                + u32::from(*row.get_unchecked(f2 + 1)) * u32::from(cc[2].w1);
-            let t3 = u32::from(*row.get_unchecked(f3)) * u32::from(cc[3].w0)
-                + u32::from(*row.get_unchecked(f3 + 1)) * u32::from(cc[3].w1);
-            dst[0] = finish_horizontal_u8(t0);
-            dst[1] = finish_horizontal_u8(t1);
-            dst[2] = finish_horizontal_u8(t2);
-            dst[3] = finish_horizontal_u8(t3);
+            let p0 = [*row.get_unchecked(f0), *row.get_unchecked(f1), *row.get_unchecked(f2), *row.get_unchecked(f3)];
+            let p1 = [*row.get_unchecked(f0 + 1), *row.get_unchecked(f1 + 1), *row.get_unchecked(f2 + 1), *row.get_unchecked(f3 + 1)];
+            let w0 = [cc[0].w0, cc[1].w0, cc[2].w0, cc[3].w0];
+            let w1 = [cc[0].w1, cc[1].w1, cc[2].w1, cc[3].w1];
+            for i in 0..4 {
+                let total = u32::from(p0[i]) * u32::from(w0[i]) + u32::from(p1[i]) * u32::from(w1[i]);
+                dst[i] = finish_horizontal_u8(total);
+            }
         }
     }
     for (col, dst) in col_chunks.remainder().iter().zip(out_chunks.into_remainder()) {
@@ -424,22 +603,18 @@ fn write_horizontal_fast3(row: &[u16], row_len: usize, cols: &[FastTap3], output
         let f3 = cc[3].first as usize;
         // SAFETY: `build_fast` guarantees `first + 3 <= row_len`, and `row.len() >= row_len` was asserted above.
         unsafe {
-            let t0 = u32::from(*row.get_unchecked(f0)) * u32::from(cc[0].w0)
-                + u32::from(*row.get_unchecked(f0 + 1)) * u32::from(cc[0].w1)
-                + u32::from(*row.get_unchecked(f0 + 2)) * u32::from(cc[0].w2);
-            let t1 = u32::from(*row.get_unchecked(f1)) * u32::from(cc[1].w0)
-                + u32::from(*row.get_unchecked(f1 + 1)) * u32::from(cc[1].w1)
-                + u32::from(*row.get_unchecked(f1 + 2)) * u32::from(cc[1].w2);
-            let t2 = u32::from(*row.get_unchecked(f2)) * u32::from(cc[2].w0)
-                + u32::from(*row.get_unchecked(f2 + 1)) * u32::from(cc[2].w1)
-                + u32::from(*row.get_unchecked(f2 + 2)) * u32::from(cc[2].w2);
-            let t3 = u32::from(*row.get_unchecked(f3)) * u32::from(cc[3].w0)
-                + u32::from(*row.get_unchecked(f3 + 1)) * u32::from(cc[3].w1)
-                + u32::from(*row.get_unchecked(f3 + 2)) * u32::from(cc[3].w2);
-            dst[0] = finish_horizontal_u8(t0);
-            dst[1] = finish_horizontal_u8(t1);
-            dst[2] = finish_horizontal_u8(t2);
-            dst[3] = finish_horizontal_u8(t3);
+            let p0 = [*row.get_unchecked(f0), *row.get_unchecked(f1), *row.get_unchecked(f2), *row.get_unchecked(f3)];
+            let p1 = [*row.get_unchecked(f0 + 1), *row.get_unchecked(f1 + 1), *row.get_unchecked(f2 + 1), *row.get_unchecked(f3 + 1)];
+            let p2 = [*row.get_unchecked(f0 + 2), *row.get_unchecked(f1 + 2), *row.get_unchecked(f2 + 2), *row.get_unchecked(f3 + 2)];
+            let w0 = [cc[0].w0, cc[1].w0, cc[2].w0, cc[3].w0];
+            let w1 = [cc[0].w1, cc[1].w1, cc[2].w1, cc[3].w1];
+            let w2 = [cc[0].w2, cc[1].w2, cc[2].w2, cc[3].w2];
+            for i in 0..4 {
+                let total = u32::from(p0[i]) * u32::from(w0[i])
+                    + u32::from(p1[i]) * u32::from(w1[i])
+                    + u32::from(p2[i]) * u32::from(w2[i]);
+                dst[i] = finish_horizontal_u8(total);
+            }
         }
     }
     for (col, dst) in col_chunks.remainder().iter().zip(out_chunks.into_remainder()) {
@@ -466,26 +641,21 @@ fn write_horizontal_fast4(row: &[u16], row_len: usize, cols: &[FastTap4], output
         let f3 = cc[3].first as usize;
         // SAFETY: `build_fast` guarantees `first + 4 <= row_len`, and `row.len() >= row_len` was asserted above.
         unsafe {
-            let t0 = u32::from(*row.get_unchecked(f0)) * u32::from(cc[0].w0)
-                + u32::from(*row.get_unchecked(f0 + 1)) * u32::from(cc[0].w1)
-                + u32::from(*row.get_unchecked(f0 + 2)) * u32::from(cc[0].w2)
-                + u32::from(*row.get_unchecked(f0 + 3)) * u32::from(cc[0].w3);
-            let t1 = u32::from(*row.get_unchecked(f1)) * u32::from(cc[1].w0)
-                + u32::from(*row.get_unchecked(f1 + 1)) * u32::from(cc[1].w1)
-                + u32::from(*row.get_unchecked(f1 + 2)) * u32::from(cc[1].w2)
-                + u32::from(*row.get_unchecked(f1 + 3)) * u32::from(cc[1].w3);
-            let t2 = u32::from(*row.get_unchecked(f2)) * u32::from(cc[2].w0)
-                + u32::from(*row.get_unchecked(f2 + 1)) * u32::from(cc[2].w1)
-                + u32::from(*row.get_unchecked(f2 + 2)) * u32::from(cc[2].w2)
-                + u32::from(*row.get_unchecked(f2 + 3)) * u32::from(cc[2].w3);
-            let t3 = u32::from(*row.get_unchecked(f3)) * u32::from(cc[3].w0)
-                + u32::from(*row.get_unchecked(f3 + 1)) * u32::from(cc[3].w1)
-                + u32::from(*row.get_unchecked(f3 + 2)) * u32::from(cc[3].w2)
-                + u32::from(*row.get_unchecked(f3 + 3)) * u32::from(cc[3].w3);
-            dst[0] = finish_horizontal_u8(t0);
-            dst[1] = finish_horizontal_u8(t1);
-            dst[2] = finish_horizontal_u8(t2);
-            dst[3] = finish_horizontal_u8(t3);
+            let p0 = [*row.get_unchecked(f0), *row.get_unchecked(f1), *row.get_unchecked(f2), *row.get_unchecked(f3)];
+            let p1 = [*row.get_unchecked(f0 + 1), *row.get_unchecked(f1 + 1), *row.get_unchecked(f2 + 1), *row.get_unchecked(f3 + 1)];
+            let p2 = [*row.get_unchecked(f0 + 2), *row.get_unchecked(f1 + 2), *row.get_unchecked(f2 + 2), *row.get_unchecked(f3 + 2)];
+            let p3 = [*row.get_unchecked(f0 + 3), *row.get_unchecked(f1 + 3), *row.get_unchecked(f2 + 3), *row.get_unchecked(f3 + 3)];
+            let w0 = [cc[0].w0, cc[1].w0, cc[2].w0, cc[3].w0];
+            let w1 = [cc[0].w1, cc[1].w1, cc[2].w1, cc[3].w1];
+            let w2 = [cc[0].w2, cc[1].w2, cc[2].w2, cc[3].w2];
+            let w3 = [cc[0].w3, cc[1].w3, cc[2].w3, cc[3].w3];
+            for i in 0..4 {
+                let total = u32::from(p0[i]) * u32::from(w0[i])
+                    + u32::from(p1[i]) * u32::from(w1[i])
+                    + u32::from(p2[i]) * u32::from(w2[i])
+                    + u32::from(p3[i]) * u32::from(w3[i]);
+                dst[i] = finish_horizontal_u8(total);
+            }
         }
     }
     for (col, dst) in col_chunks.remainder().iter().zip(out_chunks.into_remainder()) {
@@ -577,11 +747,11 @@ fn write_vertical_span(source: &[u8], source_stride: usize, source_start: usize,
             }
         }
         [w0, w1] => {
-            let (w0, w1) = (u32::from(*w0), u32::from(*w1));
             let s0 = source_start + first_x;
             let s1 = s0 + source_stride;
             let r0 = &source[s0..s0 + len];
             let r1 = &source[s1..s1 + len];
+            let (w0, w1) = (u32::from(*w0), u32::from(*w1));
             let mut c0 = r0.chunks_exact(8);
             let mut c1 = r1.chunks_exact(8);
             let mut cd = dst.chunks_exact_mut(8);
@@ -595,13 +765,13 @@ fn write_vertical_span(source: &[u8], source_stride: usize, source_start: usize,
             }
         }
         [w0, w1, w2] => {
-            let (w0, w1, w2) = (u32::from(*w0), u32::from(*w1), u32::from(*w2));
             let s0 = source_start + first_x;
             let s1 = s0 + source_stride;
             let s2 = s1 + source_stride;
             let r0 = &source[s0..s0 + len];
             let r1 = &source[s1..s1 + len];
             let r2 = &source[s2..s2 + len];
+            let (w0, w1, w2) = (u32::from(*w0), u32::from(*w1), u32::from(*w2));
             let mut c0 = r0.chunks_exact(8);
             let mut c1 = r1.chunks_exact(8);
             let mut c2 = r2.chunks_exact(8);
@@ -619,7 +789,6 @@ fn write_vertical_span(source: &[u8], source_stride: usize, source_start: usize,
             }
         }
         [w0, w1, w2, w3] => {
-            let (w0, w1, w2, w3) = (u32::from(*w0), u32::from(*w1), u32::from(*w2), u32::from(*w3));
             let s0 = source_start + first_x;
             let s1 = s0 + source_stride;
             let s2 = s1 + source_stride;
@@ -628,6 +797,7 @@ fn write_vertical_span(source: &[u8], source_stride: usize, source_start: usize,
             let r1 = &source[s1..s1 + len];
             let r2 = &source[s2..s2 + len];
             let r3 = &source[s3..s3 + len];
+            let (w0, w1, w2, w3) = (u32::from(*w0), u32::from(*w1), u32::from(*w2), u32::from(*w3));
             let mut c0 = r0.chunks_exact(8);
             let mut c1 = r1.chunks_exact(8);
             let mut c2 = r2.chunks_exact(8);

@@ -448,11 +448,17 @@ impl App {
                             "startup:secondary-fonts",
                             Duration::from_millis(300),
                             crate::fonts::Fonts::prepare_secondary_faces,
-                            |_app, result| {
-                                if let Ok(faces) = result
-                                    && let Err(error) = crate::fonts::Fonts::register_prepared_faces(faces)
-                                {
-                                    eprintln!("bilicomics: deferred secondary font registration failed: {error:#}");
+                            |app, result| {
+                                match result.and_then(crate::fonts::Fonts::register_prepared_faces) {
+                                    Ok(Some(serif_family)) => {
+                                        if let Some(ui) = app.ui.upgrade() {
+                                            ui.global::<crate::ui::Theme>().set_serif_font(serif_family.into());
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        eprintln!("bilicomics: deferred secondary font registration failed: {error:#}");
+                                    }
                                 }
                             },
                         );

@@ -755,3 +755,18 @@ observation, live orientation, sleep, ownership, and input-generation checks
 retain their original boundaries. Source snapshots, licensing, and exact
 reference revisions are retained in
 `docs/research/aidoku-startup-20261117/`; physical acceptance is separate.
+
+## Single-pass direct Gray8 blit and binary-proof deduplication
+
+`Framebuffer::write_direct_gray_frame` writes direct Gray8 reader frames in one
+pass for 8-bit non-fallback scenes, streaming source pixels forward through an
+L1-resident row buffer via const-specialized 16-byte chunks that auto-vectorize
+to ARMv7 NEON (`vld1.8`, `vrev64.8`, `vext.8`, `veor`) for 0-degree and
+180-degree rotation, bilevel thresholding, and native polarity compensation
+before bursting each completed row into the framebuffer mapping. When a
+nonflashing DU repaint guard is active, the same pass proves whether all input
+pixels are strictly `0x00` or `0xff`, avoiding redundant whole-frame scans in
+`platform.rs`. Controlled framebuffer unit tests verify bit-exact output and
+binary-proof parity across rotations, polarities, bilevel modes, and
+non-16-aligned widths.
+

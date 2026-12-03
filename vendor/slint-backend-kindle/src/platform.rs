@@ -584,6 +584,7 @@ impl Platform for KindlePlatform {
                     .map_err(|error| PlatformError::Other(format!("display delivery is uncertain; further native writes are blocked: {error}")))?;
                 frame_buffer.set_dithering(self.dithering.clone(), black_and_white);
                 let mut draw_error = None;
+                let mut direct_all_binary: Option<bool> = None;
                 self.window.draw_if_needed(|renderer| {
                     if let Some(direct) = direct_gray.as_ref() {
                         if !direct_frame_changed && pending.is_empty() && !force_full
@@ -601,6 +602,10 @@ impl Platform for KindlePlatform {
                         let width = panel_width as usize;
                         let height = panel_height as usize;
                         let order = startup_draw.order(&pending, frame_buffer);
+                        let check_binary = full_repaint && binary_du_repaint_guard(
+                            &pending, (panel_width, panel_height), rotation_changed,
+                            force_full, sleep_token.is_some(), self.dithering.requested(),
+                        ).is_some();
                         draw_error = render_with_settled_mapping(order, frame_buffer, &mut gray_frame_buffer, &mut frame_trace, |_pixels, frame_trace| {
                             if let Some(trace) = frame_trace.as_mut() {
                                 trace.sample.rendered = true;
@@ -611,36 +616,11 @@ impl Platform for KindlePlatform {
                         }, |frame_buffer, _pixels, (), frame_trace| {
                             let write_started = frame_trace.as_ref().map(|_| ClockSample::now());
                             let luma = direct.luma.as_slice();
-                            if effective_rotation == 0 && (!black_and_white || all_binary_bytes(luma)) {
-                                for row in 0..height {
-                                    let start = row * width;
-                                    frame_buffer.write_line(row, 0..width, &luma[start..start + width]);
-                                }
-                            } else if effective_rotation == 0 {
-                                let gray = &mut gray_buffer[..width];
-                                for row in 0..height {
-                                    let start = row * width;
-                                    for (g, &value) in gray.iter_mut().zip(&luma[start..start + width]) {
-                                        *g = if value < 128 { 0x00 } else { 0xff };
-                                    }
-                                    frame_buffer.write_line(row, 0..width, gray);
-                                }
-                            } else {
-                                let gray = &mut gray_buffer[..width];
-                                let need_threshold = black_and_white && !all_binary_bytes(luma);
-                                for row in 0..height {
-                                    let src_start = (height - 1 - row) * width;
-                                    let src_row = &luma[src_start..src_start + width];
-                                    if need_threshold {
-                                        for (g, &value) in gray.iter_mut().zip(src_row.iter().rev()) {
-                                            *g = if value < 128 { 0x00 } else { 0xff };
-                                        }
-                                    } else {
-                                        gray.copy_from_slice(src_row);
-                                        gray.reverse();
-                                    }
-                                    frame_buffer.write_line(row, 0..width, gray);
-                                }
+                            let proved_binary = frame_buffer.write_direct_gray_frame(
+                                luma, width, height, effective_rotation, black_and_white, check_binary,
+                            );
+                            if check_binary {
+                                direct_all_binary = Some(proved_binary);
                             }
                             if let Some(trace) = frame_trace.as_mut() {
                                 trace.sample.stages.framebuffer_write = write_started.map(ClockSample::finish);
@@ -823,10 +803,17 @@ impl Platform for KindlePlatform {
                 // DU scene replacement only after proving the whole new image
                 // is binary and no lifecycle or rotation protection applies.
                 let binary_du_repaint = did_draw && full_repaint && if let Some(direct) = direct_gray.as_ref() {
-                    binary_du_repaint_allowed_bytes(
-                        &pending, &direct.luma, (panel_width, panel_height), rotation_changed,
-                        force_full, sleep_token.is_some(), self.dithering.requested(),
-                    )
+                    if let Some(all_binary) = direct_all_binary {
+                        all_binary && binary_du_repaint_guard(
+                            &pending, (panel_width, panel_height), rotation_changed,
+                            force_full, sleep_token.is_some(), self.dithering.requested(),
+                        ).is_some_and(|expected| direct.luma.len() == expected)
+                    } else {
+                        binary_du_repaint_allowed_bytes(
+                            &pending, &direct.luma, (panel_width, panel_height), rotation_changed,
+                            force_full, sleep_token.is_some(), self.dithering.requested(),
+                        )
+                    }
                 } else if use_rgb {
                     binary_du_repaint_allowed(
                         &pending, &rgb_buffer, (panel_width, panel_height), rotation_changed,

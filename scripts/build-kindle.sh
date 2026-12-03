@@ -29,6 +29,10 @@ if [ "$MODE" = byte-verified ]; then
     done
     mkdir "$STAGING"
 fi
+ORDER_SCRIPT="$ROOT/app/packaging/kindle/startup-text-order.ld"
+if [ -f "$ORDER_SCRIPT" ]; then
+    export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-feature=+neon -C link-arg=-Wl,-T,$ORDER_SCRIPT"
+fi
 cargo zigbuild --locked --offline --release --target armv7-unknown-linux-musleabihf \
     --no-default-features --features kindle --bins > artifacts/verification/kindle-build.log 2>&1 || {
     cat artifacts/verification/kindle-build.log; exit 1;

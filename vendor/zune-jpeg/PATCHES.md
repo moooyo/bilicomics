@@ -64,6 +64,16 @@ evidence. Ambiguous upstream format errors are conservatively reported as
 unsupported. A success proof is created only after the strict decoder returns a
 complete pixel buffer.
 
+## ARMv7 NEON IDCT extension
+
+`src/idct/arm_simd.rs` and `src/idct.rs` add an ARMv7 NEON 8x8 and 4x4 integer
+IDCT (`idct_arm_simd`, `idct_arm_simd_4x4`) selected on `target_arch = "arm"`
+(with `-C target-feature=+neon`), executing both 1D passes and in-register 4x4
+transposes across `q0..q15` via `core::arch::asm!`. Both routines use the exact
+integer constants, rounding shifts, and clamp bounds of `scalar::idct_int` and
+`scalar::idct4x4`, producing bit-exact output without changing strict entropy
+validation or bitstream semantics.
+
 These source changes and the synthetic regression fixtures are not a live-service
 or hardware verification result. Validation is performed by the project's
 designated remote verification workflow; no local test result is asserted here.

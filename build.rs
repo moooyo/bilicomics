@@ -34,7 +34,7 @@ fn prepare_bundled_fonts(output: &std::path::Path) {
             .expect("Write a generated font payload");
         let prewarm = matches!(
             *name,
-            "NotoSansSC-Regular.otf" | "NotoSansSC-Bold.otf" | "NotoSerifSC-Bold.otf"
+            "NotoSansSC-Regular.otf" | "NotoSansSC-Bold.otf"
         );
         meta.push_str(&format!(
             "    BundledFont {{ file_name: {name:?}, encoded_bytes: {compressed_bytes}, decoded_bytes: {}, prewarm_on_shelf: {prewarm} }},\n",

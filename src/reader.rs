@@ -1016,7 +1016,200 @@ impl ReaderCore {
         viewport: Viewport, cancelled: &AtomicBool, profile: Option<&mut ReaderPreparationProfile>)
         -> Result<Option<RenderedLumaPage>>
     {
+        if let PreparedGraySource::Original(original) = source {
+            return self.render_source_identity_luma(
+                &original.pixels, viewport, Some(original.proof.sha256()), Some(&original.proof),
+                ReaderResources::shared(), &RenderCancellation::for_flag(cancelled), profile,
+            );
+        }
         self.render_prepared_source_with_completer(source, viewport, cancelled, profile, Self::complete_rendered_luma_frame)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_source_identity_luma(
+        &mut self,
+        source: &GrayImage,
+        viewport: Viewport,
+        identity: Option<&str>,
+        proof: Option<&ValidatedImage>,
+        resources: &ReaderResources,
+        cancellation: &RenderCancellation<'_>,
+        mut profile: Option<&mut ReaderPreparationProfile>,
+    ) -> Result<Option<RenderedLumaPage>> {
+        if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
+        let started = profile_start(&profile);
+        let validated = (|| {
+            viewport.validate()?;
+            if source.width() == 0 || source.height() == 0
+                || u64::from(source.width()) * u64::from(source.height()) > MAX_SOURCE_PIXELS {
+                return Err(ReaderError::SourceImageTooLarge);
+            }
+            Ok(())
+        })();
+        profile_elapsed(&mut profile, started, "frame_validation", validated.is_ok(), None);
+        validated?;
+        let started = profile_start(&profile);
+        let grayscale = match self.settings.rotation {
+            90 => Cow::Owned(image::imageops::rotate90(source)),
+            180 => Cow::Owned(image::imageops::rotate180(source)),
+            270 => Cow::Owned(image::imageops::rotate270(source)),
+            _ => Cow::Borrowed(source),
+        };
+        profile_elapsed(&mut profile, started, "rotation", true, Some(|profile| &mut profile.rotation_us));
+        if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
+        let started = profile_start(&profile);
+        let layout_result = self.prepare_render_layout(
+            grayscale.dimensions(), Some(grayscale.as_ref()), viewport, identity, profile.as_deref_mut(),
+        );
+        let completed = layout_result.is_ok();
+        profile_elapsed(&mut profile, started, "layout", completed,
+            completed.then_some(|profile: &mut ReaderPreparationProfile| &mut profile.layout_us));
+        let layout = layout_result?;
+        let FitGeometry { crop, width: target_width, height: target_height, sample, origin_x, origin_y } = layout.geometry;
+        if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
+        #[cfg(test)]
+        let cache_path_enabled = self.raster_path == TestRasterPath::Current;
+        #[cfg(not(test))]
+        let cache_path_enabled = true;
+        let cache_key = proof.filter(|proof| cache_path_enabled && identity == Some(proof.sha256())
+            && source.dimensions() == (proof.width(), proof.height()))
+            .and_then(|proof| CpuResizeKey::for_frame(proof, self.source_preparation(viewport), layout.geometry));
+        if let Some(key) = &cache_key {
+            let started = profile_start(&profile);
+            let cached = resources.cpu_resized_source(key);
+            profile_elapsed(&mut profile, started, "software_resize_cache_lookup", true, None);
+            if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
+            if let Some(cached) = cached {
+                if let Some(profile) = profile.as_deref_mut() {
+                    profile.cpu_resize_cache_hits = profile.cpu_resize_cache_hits.saturating_add(1);
+                }
+                let started = profile_start(&profile);
+                drop(grayscale);
+                return self.complete_rendered_luma_frame(&cached, viewport, layout, cancellation, profile, started);
+            }
+        }
+
+        // Row-fused Triangle resize + luma quantization directly from L1 cache
+        // for row-independent quantization modes (Fast binary, Bayer8, Off).
+        #[derive(Clone, Copy)]
+        enum FusedMode { Fast, Bayer8, Off }
+        let fused_mode = if cache_path_enabled && sample.is_none()
+            && !transpose_triangle_resize(crop, target_width, target_height)
+            && (crop.width, crop.height) != (target_width, target_height)
+        {
+            if self.settings.fast_mode {
+                Some(FusedMode::Fast)
+            } else {
+                match self.settings.effective_spatial_dither() {
+                    Some(SpatialDither::Bayer8) => Some(FusedMode::Bayer8),
+                    Some(SpatialDither::Off) => Some(FusedMode::Off),
+                    _ => None,
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(mode) = fused_mode {
+            let left = ((viewport.width - target_width) / 2) as usize;
+            let top = ((viewport.height - target_height) / 2) as usize;
+            let stride = viewport.width as usize;
+            let length = stride * viewport.height as usize;
+            let full_cover = left == 0 && top == 0
+                && target_width == viewport.width && target_height == viewport.height;
+            let canvas_started = profile_start(&profile);
+            let canvas_opt = allocate_luma_canvas(length, full_cover, cancellation);
+            let Some(mut luma) = canvas_opt else {
+                profile_elapsed(&mut profile, canvas_started, "canvas", false, None);
+                return Ok(None);
+            };
+            profile_elapsed(&mut profile, canvas_started, "canvas", true,
+                Some(|profile: &mut ReaderPreparationProfile| &mut profile.canvas_us));
+
+            let resize_started = profile_start(&profile);
+            let fused = triangle::resize_and_paint_luma_cancellable(
+                grayscale.as_ref(), crop, target_width, target_height,
+                &mut luma, stride, left, top, cache_key.is_some(), cancellation,
+                |y, src_row, dst_row| match mode {
+                    FusedMode::Fast => {
+                        let thresh = fast_binary_row_thresholds(y);
+                        quantize_fast_binary_row(src_row, dst_row, &thresh)
+                    }
+                    FusedMode::Bayer8 => {
+                        let thresh = bayer8_row_thresholds(top + y, left);
+                        spatial_dither::quantize_row_with_thresholds(src_row, dst_row, &thresh)
+                    }
+                    FusedMode::Off => {
+                        const OFF_THRESH: [u8; 16] = [9u8; 16];
+                        spatial_dither::quantize_row_with_thresholds(src_row, dst_row, &OFF_THRESH)
+                    }
+                },
+            );
+            match fused {
+                triangle::FusedResizeLuma::Ready { resized, dark_pixels } => {
+                    profile_elapsed(&mut profile, resize_started, "resize", true,
+                        Some(|profile: &mut ReaderPreparationProfile| &mut profile.resize_us));
+                    drop(grayscale);
+                    if let (Some(key), Some(resized)) = (cache_key, resized) {
+                        let started = profile_start(&profile);
+                        let retained = resources.insert_cpu_resized_source(key, Arc::new(resized));
+                        profile_elapsed(&mut profile, started, "software_resize_cache_insert", true, None);
+                        if retained && let Some(profile) = profile.as_deref_mut() {
+                            profile.cpu_resize_cache_inserts = profile.cpu_resize_cache_inserts.saturating_add(1);
+                        }
+                    }
+                    if let Some(profile) = profile.as_deref_mut() {
+                        profile.rendered_frames = profile.rendered_frames.saturating_add(1);
+                        profile.resized_pixels = profile.resized_pixels
+                            .saturating_add(u64::from(target_width) * u64::from(target_height));
+                        profile.output_bytes = profile.output_bytes
+                            .saturating_add(u64::from(viewport.width) * u64::from(viewport.height));
+                    }
+                    let (source_x, source_y) = unrotate_point(
+                        origin_x / f64::from(layout.width), origin_y / f64::from(layout.height), self.settings.rotation,
+                    );
+                    self.source_x = source_x;
+                    self.source_y = source_y;
+                    return Ok(Some(RenderedLumaPage {
+                        luma, width: viewport.width, height: viewport.height,
+                        source_width: layout.width, source_height: layout.height,
+                        crop, overlap_from_previous: layout.overlap_from_previous,
+                        dark_fraction: dark_pixels as f32 / (u64::from(viewport.width) * u64::from(viewport.height)) as f32,
+                    }));
+                }
+                triangle::FusedResizeLuma::Cancelled => {
+                    profile_elapsed(&mut profile, resize_started, "resize", false, None);
+                    return Ok(None);
+                }
+                triangle::FusedResizeLuma::Fallback => {
+                    // Fall through to the standard two-step resize + canvas path.
+                }
+            }
+        }
+
+        let started = profile_start(&profile);
+        let resized = if let Some(sample) = sample {
+            resize_centered_sample(grayscale.as_ref(), sample, target_width, target_height, cancellation)
+        } else {
+            self.resize_crop_cancellable(grayscale.as_ref(), crop, target_width, target_height, cancellation)
+        };
+        let completed = resized.is_some();
+        profile_elapsed(&mut profile, started, "resize", completed,
+            completed.then_some(|profile: &mut ReaderPreparationProfile| &mut profile.resize_us));
+        let Some(resized) = resized else { return Ok(None); };
+        if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
+        let resized = Arc::new(resized);
+        if let Some(key) = cache_key {
+            let started = profile_start(&profile);
+            let retained = resources.insert_cpu_resized_source(key, resized.clone());
+            profile_elapsed(&mut profile, started, "software_resize_cache_insert", true, None);
+            if retained && let Some(profile) = profile.as_deref_mut() {
+                profile.cpu_resize_cache_inserts = profile.cpu_resize_cache_inserts.saturating_add(1);
+            }
+        }
+        let started = profile_start(&profile);
+        drop(grayscale);
+        self.complete_rendered_luma_frame(&resized, viewport, layout, cancellation, profile, started)
     }
 
     fn render_prepared_source_with_completer<T>(&mut self, source: &PreparedGraySource,

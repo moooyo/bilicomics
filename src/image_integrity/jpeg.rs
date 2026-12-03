@@ -136,10 +136,33 @@ fn segment<'a>(bytes: &'a [u8], position: &mut usize) -> Result<&'a [u8]> {
     Ok(payload)
 }
 
+#[inline]
+fn find_next_ff(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    let len = bytes.len();
+    while pos + 8 <= len {
+        let word = u64::from_le_bytes([
+            bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3],
+            bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7],
+        ]);
+        let xor = word ^ u64::MAX;
+        let has_zero = xor.wrapping_sub(0x0101_0101_0101_0101) & !xor & 0x8080_8080_8080_8080;
+        if has_zero != 0 {
+            return Some(pos + (has_zero.trailing_zeros() as usize >> 3));
+        }
+        pos += 8;
+    }
+    while pos < len {
+        if bytes[pos] == 0xff {
+            return Some(pos);
+        }
+        pos += 1;
+    }
+    None
+}
+
 fn entropy_boundary(bytes: &[u8], position: &mut usize) -> Result<()> {
-    while *position < bytes.len() {
-        if bytes[*position] != 0xff { *position += 1; continue; }
-        let start = *position;
+    while let Some(start) = find_next_ff(bytes, *position) {
+        *position = start + 1;
         while bytes.get(*position) == Some(&0xff) { *position += 1; }
         let value = bytes.get(*position).copied().ok_or_else(|| Fault::corrupt("jpeg_entropy_truncated"))?;
         if value == 0 {
@@ -152,6 +175,7 @@ fn entropy_boundary(bytes: &[u8], position: &mut usize) -> Result<()> {
             return Ok(());
         }
     }
+    *position = bytes.len();
     Err(Fault::corrupt("jpeg_end_missing"))
 }
 

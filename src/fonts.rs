@@ -12,7 +12,7 @@ use slint::{ComponentHandle, fontique_010::fontique};
 use crate::ui::{AppWindow, Theme};
 
 pub const STARTUP_FONT_FAMILY: &str = "BiliComics Startup";
-const PRIMARY_FONT_COUNT: usize = 3;
+const PRIMARY_FONT_COUNT: usize = 2;
 
 struct BundledFont {
     file_name: &'static str,
@@ -266,11 +266,16 @@ impl Fonts {
     }
 
     /// Register previously mapped secondary faces into Slint's shared font collection.
-    pub fn register_prepared_faces(faces: Vec<PreparedFont>) -> Result<()> {
+    /// Returns the serif family name if a deferred serif face was registered.
+    pub fn register_prepared_faces(faces: Vec<PreparedFont>) -> Result<Option<String>> {
+        let mut serif = None;
         for face in faces {
-            let _ = register_family(face.bytes)?;
+            let family = register_family(face.bytes)?;
+            if (face.index == 3 || face.index == 4) && serif.is_none() {
+                serif = Some(family);
+            }
         }
-        Ok(())
+        Ok(serif)
     }
 
     pub fn accept(&mut self, face: PreparedFont) -> Result<()> {
@@ -322,8 +327,10 @@ impl Fonts {
     /// Switch business UI families only after every requested face is available.
     pub fn finish(&self, ui: &AppWindow) -> Result<()> {
         ensure!(self.registered == self.expected_faces, "Bundled font registration is not complete");
-        ui.global::<Theme>().set_ui_font(self.sans_family.as_ref().context("Missing Sans font")?.clone().into());
-        ui.global::<Theme>().set_serif_font(self.serif_family.as_ref().context("Missing Serif font")?.clone().into());
+        let sans = self.sans_family.as_ref().context("Missing Sans font")?.clone();
+        let serif = self.serif_family.as_ref().cloned().unwrap_or_else(|| sans.clone());
+        ui.global::<Theme>().set_ui_font(sans.into());
+        ui.global::<Theme>().set_serif_font(serif.into());
         Ok(())
     }
 
@@ -455,9 +462,9 @@ mod tests {
             primary_indices.push(face.index);
             fonts.accept(face)
         }).unwrap();
-        assert_eq!(primary_indices, vec![0, 2, 4]);
+        assert_eq!(primary_indices, vec![0, 2]);
         let secondary = Fonts::prepare_secondary_faces().unwrap();
         let secondary_indices: Vec<usize> = secondary.iter().map(|face| face.index).collect();
-        assert_eq!(secondary_indices, vec![1, 3]);
+        assert_eq!(secondary_indices, vec![1, 3, 4]);
     }
 }
