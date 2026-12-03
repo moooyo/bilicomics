@@ -57,9 +57,18 @@ impl Dictionary {
     fn bundled() -> &'static Self {
         static DICTIONARY: OnceLock<Dictionary> = OnceLock::new();
         DICTIONARY.get_or_init(|| {
+            use std::io::Read;
+
+            const COMPRESSED: &[u8] =
+                include_bytes!(concat!(env!("OUT_DIR"), "/pinyin-dictionary.tsv.gz"));
+            let mut decoded = String::new();
+            flate2::read::GzDecoder::new(COMPRESSED)
+                .read_to_string(&mut decoded)
+                .expect("Decompress bundled pinyin dictionary");
+            let source: &'static str = Box::leak(decoded.into_boxed_str());
             let mut exact: HashMap<&'static str, Vec<Entry>> = HashMap::new();
             let mut max_key_length = 1;
-            for line in include_str!("../assets/pinyin/dictionary.tsv").lines() {
+            for line in source.lines() {
                 let mut fields = line.split('\t');
                 let (Some(key), Some(text), Some(rank)) =
                     (fields.next(), fields.next(), fields.next())

@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, env, fs, io::Read, path::PathBuf};
+use std::{collections::BTreeMap, env, fs, io::{Read, Write}, path::PathBuf};
 
 #[path = "src/source/native_build.rs"]
 mod native_build;
@@ -46,6 +46,19 @@ fn prepare_bundled_fonts(output: &std::path::Path) {
         .expect("Write bundled font metadata");
 }
 
+fn prepare_pinyin_dictionary(output: &std::path::Path) {
+    let source = "assets/pinyin/dictionary.tsv";
+    println!("cargo:rerun-if-changed={source}");
+    let raw = fs::read(source).expect("Read bundled pinyin dictionary");
+    let mut encoder = flate2::GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), flate2::Compression::best());
+    encoder.write_all(&raw).expect("Compress bundled pinyin dictionary");
+    let compressed = encoder.finish().expect("Finish compressing bundled pinyin dictionary");
+    write_if_changed(&output.join("pinyin-dictionary.tsv.gz"), &compressed)
+        .expect("Write compressed pinyin dictionary");
+}
+
 fn main() {
     native_build::build();
     if env::var_os("CARGO_FEATURE_KINDLE").is_some()
@@ -65,6 +78,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/design-tokens.json");
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     prepare_bundled_fonts(&output);
+    prepare_pinyin_dictionary(&output);
     let mut paths: Vec<_> = fs::read_dir("assets/i18n")
         .expect("Read translation directory")
         .map(|entry| entry.expect("Read translation entry").path())

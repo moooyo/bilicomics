@@ -61,9 +61,42 @@ slint-build = "=1.17.1"
 tempfile = "3"
 
 [profile.release]
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Keep hot image decoding, compression, and Kindle framebuffer crates at -O3
+# while compiling cold UI, HTTP, SQLite, and Slint code for size (-Os).
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.zune-core]
+opt-level = 3
+
+[profile.release.package.slint-backend-kindle]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.gif]
+opt-level = 3
+
+[profile.release.package.image-webp]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
 
 [profile.dev]
 debug = 0

@@ -29,6 +29,7 @@ fn run() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     match args.as_slice() {
         [flag] if flag == "--relay-power-events" => {
+            spawn_startup_page_cache_prewarm();
             bilicomics::power_events::relay_native_power_events()
         }
         [flag, rest @ ..] if flag == "--capture-native-display" => {
@@ -66,3 +67,63 @@ fn parse_kindle_device(rest: &[String]) -> Result<DeviceProfile> {
         .filter(|parsed| parsed.id() == profile)
         .context("Unknown native launcher device profile")
 }
+
+/// Hint the Linux page cache to pre-read the main executable and primary startup
+/// fonts while `launch.sh` finishes native supervision and display takeover.
+#[cfg(target_os = "linux")]
+fn spawn_startup_page_cache_prewarm() {
+    use std::{
+        fs::OpenOptions,
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+        path::Path,
+    };
+
+    const MAX_PREWARM_BYTES: u64 = 64 * 1024 * 1024;
+    const PRIMARY_FONTS: &[&str] = &[
+        "NotoSansSC-Regular.otf",
+        "NotoSansSC-Bold.otf",
+        "NotoSerifSC-Bold.otf",
+    ];
+
+    fn advise_regular_file(path: &Path) {
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+        else {
+            return;
+        };
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PREWARM_BYTES {
+            return;
+        }
+        // SAFETY: `file` owns an open regular file descriptor; POSIX_FADV_WILLNEED
+        // is a read-only kernel page-cache hint and errors are ignored.
+        unsafe {
+            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, meta.len() as libc::off_t, libc::POSIX_FADV_WILLNEED);
+        }
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(app_dir) = exe.parent().map(std::path::Path::to_path_buf) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("prewarm".into())
+        .spawn(move || {
+            advise_regular_file(&app_dir.join("bilicomics"));
+            if let Some(home_dir) = app_dir.parent() {
+                let fonts_dir = home_dir.join("assets").join("fonts");
+                for font in PRIMARY_FONTS {
+                    advise_regular_file(&fonts_dir.join(font));
+                }
+            }
+        });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_startup_page_cache_prewarm() {}
