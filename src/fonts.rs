@@ -88,11 +88,6 @@ impl MappedFont {
             return Err(std::io::Error::last_os_error())
                 .with_context(|| format!("Map external font {}", path.display()));
         }
-        // Best-effort kernel readahead for the initial font tables and common CJK range.
-        #[cfg(target_os = "linux")]
-        unsafe {
-            let _ = libc::madvise(ptr, expected_len.min(4 * 1024 * 1024), libc::MADV_WILLNEED);
-        }
         Ok(Self { ptr, len: expected_len })
     }
 }
