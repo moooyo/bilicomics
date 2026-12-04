@@ -9,6 +9,7 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct DownloadState {
+    initialized: bool,
     deferred: Vec<DeferredDownload>,
     pending_controls: Vec<(String, String)>,
     deferred_priorities: BTreeMap<String, u64>,
@@ -342,6 +343,17 @@ impl App {
         self.download_ui.deferred_priorities = self.store.preference(&self.account, "queued_download_priorities")?.unwrap_or_default();
         let (_, pending) = self.download_activity()?;
         self.project_download_badge(pending);
+        self.download_ui.initialized = true;
+        Ok(())
+    }
+
+    pub(super) fn ensure_downloads_initialized(&mut self) -> Result<()> {
+        if !self.download_ui.initialized {
+            self.initialize_downloads()?;
+            if self.downloads.is_none() && !self.pending.contains_key("startup-download-manager") {
+                self.prepare_download_manager();
+            }
+        }
         Ok(())
     }
 
@@ -386,6 +398,7 @@ impl App {
 
     pub(super) fn try_enqueue_episode(&mut self, episode_id: &str, retain: bool) -> Result<bool> {
         if self.is_suspended() { return Ok(false); }
+        self.ensure_downloads_initialized()?;
         if !self.require_session() { return Ok(false); }
         let detail = self.catalog.detail.clone().context("No comic is selected for acquisition")?;
         let episode = detail.episodes.iter().find(|episode| episode.id == episode_id).context("Episode is absent from the current catalog")?;
@@ -623,6 +636,7 @@ impl App {
     }
 
     pub(super) fn refresh_download_view(&mut self, ui: &AppWindow) -> Result<()> {
+        self.ensure_downloads_initialized()?;
         self.schedule_storage_summary();
         let rows = self.download_rows()?;
         let scribe = self.is_scribe();
@@ -737,6 +751,7 @@ impl App {
     }
 
     pub(super) fn download_action(&mut self, action: &str, value: &str) -> Result<()> {
+        self.ensure_downloads_initialized()?;
         match action {
             "enqueue" => self.enqueue_episode(value, true)?,
             "enqueue-prefetch" => self.enqueue_episode(value, false)?,

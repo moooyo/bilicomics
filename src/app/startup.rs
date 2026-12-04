@@ -422,11 +422,16 @@ impl App {
                     self.startup_stage = Some(AttachStage::Downloads);
                 }
                 AttachStage::Downloads => {
-                    self.initialize_downloads()?;
-                    if self.platform.is_kindle {
-                        self.prepare_download_manager_after(Duration::from_millis(250));
+                    if self.platform.is_kindle && self.demo.is_none() && self.start_screen() != "downloads" {
+                        // Defer download metadata queries, client binding, and manager
+                        // creation until after the first Shelf paint finishes.
                     } else {
-                        self.prepare_download_manager();
+                        self.initialize_downloads()?;
+                        if self.platform.is_kindle {
+                            self.prepare_download_manager_after(Duration::from_millis(250));
+                        } else {
+                            self.prepare_download_manager();
+                        }
                     }
                     self.startup_stage = Some(AttachStage::Route);
                 }
@@ -445,8 +450,34 @@ impl App {
                     self.startup_stage = None;
                     if defer_kindle_io {
                         self.background_after(
+                            "startup:local-inventory",
+                            Duration::from_millis(500),
+                            || Ok(()),
+                            |app, _| {
+                                app.refresh_catalog_local_snapshot();
+                            },
+                        );
+                        self.background_after(
+                            "startup:downloads-init",
+                            Duration::from_millis(550),
+                            || Ok(()),
+                            |app, _| {
+                                if let Err(error) = app.ensure_downloads_initialized() {
+                                    eprintln!("bilicomics: deferred download initialization failed: {error:#}");
+                                }
+                            },
+                        );
+                        self.background_after(
+                            "startup:account-storage",
+                            Duration::from_millis(600),
+                            || Ok(()),
+                            |app, _| {
+                                app.schedule_storage_summary();
+                            },
+                        );
+                        self.background_after(
                             "startup:secondary-fonts",
-                            Duration::from_millis(300),
+                            Duration::from_millis(700),
                             crate::fonts::Fonts::prepare_secondary_faces,
                             |app, result| {
                                 match result.and_then(crate::fonts::Fonts::register_prepared_faces) {
@@ -464,7 +495,7 @@ impl App {
                         );
                         self.background_after(
                             "startup:jpeg-capability",
-                            Duration::from_millis(400),
+                            Duration::from_millis(750),
                             || {
                                 let _ = crate::native_media::initialize(true);
                                 Ok(())
@@ -484,7 +515,12 @@ impl App {
                         });
                     }
                     if self.route != "search" {
-                        self.background_after("catalog:input-dictionary", Duration::from_millis(250), || {
+                        let dict_delay = if defer_kindle_io {
+                            Duration::from_millis(650)
+                        } else {
+                            Duration::from_millis(250)
+                        };
+                        self.background_after("catalog:input-dictionary", dict_delay, || {
                             let _ = crate::input::PinyinInput::default().candidates();
                             Ok(())
                         }, |_, _| {});

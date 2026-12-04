@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
     time::{Duration, Instant},
 };
@@ -464,7 +464,9 @@ impl App {
 
     pub(super) fn refresh_catalog_view(&mut self, ui: &AppWindow) -> Result<()> {
         let Some(route) = CatalogViewRoute::for_route(&self.route) else { return Ok(()); };
-        self.refresh_catalog_local_snapshot();
+        if !(self.startup_stage.is_some() && self.platform.is_kindle && self.demo.is_none()) {
+            self.refresh_catalog_local_snapshot();
+        }
         let presentation = ui.global::<CatalogModel>();
         presentation.set_status_message(self.catalog.status.clone().into());
         // Hidden global models keep their current values. Entry to a catalog
@@ -490,17 +492,20 @@ impl App {
         let resume_id = resume.as_ref().map(|comic| comic.id.as_str());
         let mut shelf: Vec<_> = self.catalog.comics.iter()
             .filter(|comic| self.catalog.shelf_ids.contains(&comic.id)).cloned().collect();
-        if self.demo.is_some() {
+        let anchors = if self.demo.is_some() {
             shelf.sort_by_key(|comic| comic.extra["shelf_order"].as_u64().unwrap_or(u64::MAX));
+            HashMap::new()
         } else {
+            let anchors = self.store.load_all_anchors(&self.account)?;
             for comic in &mut shelf {
-                if let Some(anchor) = self.store.load_anchor(&self.account, &comic.id)? {
+                if let Some(anchor) = anchors.get(&comic.id) {
                     comic.last_read_at = comic.last_read_at.max(anchor.updated_at);
                 }
             }
             shelf.sort_by(|left, right| right.last_read_at.cmp(&left.last_read_at)
                 .then_with(|| right.updated_at.cmp(&left.updated_at)));
-        }
+            anchors
+        };
         let inventory_pending = !self.catalog.local_snapshot.checked_all;
         let filter_counts = ["all", "updated", "downloaded", "finished"].into_iter().map(|filter| {
             if filter == "downloaded" && inventory_pending { return tr("common_unknown"); }
@@ -526,7 +531,29 @@ impl App {
         let page = self.catalog.saved.shelf_page.clamp(1, pages);
         if filter != "downloaded" || !inventory_pending { self.catalog.saved.shelf_page = page; }
         let visible = if state == "ready" { page_slice(&shelf, page, per_page) } else { Vec::new() };
-        let views = visible.iter().map(|comic| self.shelf_comic_view(comic)).collect();
+        let show_resume = resume.as_ref().filter(|_| state == "ready" && show_shelf_resume(self.is_scribe(), &filter));
+        let details = if self.demo.is_some() {
+            HashMap::new()
+        } else {
+            let mut detail_ids: Vec<&str> = visible.iter().map(|comic| comic.id.as_str()).collect();
+            if let Some(comic) = show_resume {
+                detail_ids.push(comic.id.as_str());
+            }
+            self.store.load_details_for_comics(&self.account, &detail_ids)?
+        };
+        let views = visible.iter().map(|comic| {
+            let anchor = if self.demo.is_some() {
+                self.store.load_anchor(&self.account, &comic.id).ok().flatten()
+            } else {
+                anchors.get(&comic.id).cloned()
+            };
+            let detail = if self.demo.is_some() {
+                self.store.load_detail(&self.account, &comic.id).ok().flatten()
+            } else {
+                details.get(&comic.id).cloned()
+            };
+            self.shelf_comic_view_with_cache(comic, anchor.as_ref(), detail.as_ref())
+        }).collect();
         presentation.set_shelf_items(model(views));
         presentation.set_shelf_view(self.catalog.saved.view.clone().into());
         presentation.set_shelf_filter(filter.clone().into());
@@ -542,8 +569,18 @@ impl App {
         presentation.set_sync_label(sync_clock.map_or_else(|| {
             if self.demo.is_some() { tr("cat_shelf_demo_sync_clock") } else { "".into() }
         }, Into::into));
-        if let Some(comic) = resume.filter(|_| state == "ready" && show_shelf_resume(self.is_scribe(), &filter)) {
-            presentation.set_resume(self.resume_comic_view(&comic));
+        if let Some(comic) = show_resume.cloned() {
+            let anchor = if self.demo.is_some() {
+                self.store.load_anchor(&self.account, &comic.id).ok().flatten()
+            } else {
+                anchors.get(&comic.id).cloned()
+            };
+            let detail = if self.demo.is_some() {
+                self.store.load_detail(&self.account, &comic.id).ok().flatten()
+            } else {
+                details.get(&comic.id).cloned()
+            };
+            presentation.set_resume(self.resume_comic_view(&comic, anchor.as_ref(), detail.as_ref()));
             presentation.set_has_resume(true);
         } else { presentation.set_has_resume(false); }
         presentation.set_shelf_state(state.into());
@@ -1267,8 +1304,15 @@ impl App {
             .or_else(|| self.catalog.history_comics.iter().find(|comic| comic.last_episode_id.is_some()).map(|comic| comic.id.clone())))
     }
 
+    #[cfg(test)]
     fn shelf_comic_view(&mut self, comic: &Comic) -> ComicItem {
-        let reading = self.shelf_reading(comic, false);
+        let anchor = self.store.load_anchor(&self.account, &comic.id).ok().flatten();
+        let detail = self.store.load_detail(&self.account, &comic.id).ok().flatten();
+        self.shelf_comic_view_with_cache(comic, anchor.as_ref(), detail.as_ref())
+    }
+
+    fn shelf_comic_view_with_cache(&mut self, comic: &Comic, anchor: Option<&crate::domain::ReadingAnchor>, detail: Option<&ComicDetail>) -> ComicItem {
+        let reading = self.shelf_reading(comic, false, anchor, detail);
         ComicItem {
             id: comic.id.clone().into(), title: comic.title.clone().into(), cover: self.cover_image(comic),
             progress: reading.fraction(), meta: reading.caption.into(),
@@ -1278,8 +1322,8 @@ impl App {
         }
     }
 
-    fn resume_comic_view(&mut self, comic: &Comic) -> ComicItem {
-        let reading = self.shelf_reading(comic, true);
+    fn resume_comic_view(&mut self, comic: &Comic, anchor: Option<&crate::domain::ReadingAnchor>, detail: Option<&ComicDetail>) -> ComicItem {
+        let reading = self.shelf_reading(comic, true, anchor, detail);
         let meta = if reading.total == 0 { "".into() } else {
             i18n::format("cat_shelf_episode_progress", &[("read", reading.read.to_string()), ("total", reading.total.to_string())]).into()
         };
@@ -1290,9 +1334,8 @@ impl App {
         }
     }
 
-    fn shelf_reading(&self, comic: &Comic, show_title: bool) -> ShelfReading {
-        let anchor = self.store.load_anchor(&self.account, &comic.id).ok().flatten();
-        let current_id = anchor.as_ref().map(|anchor| anchor.episode_id.as_str())
+    fn shelf_reading(&self, comic: &Comic, show_title: bool, anchor: Option<&crate::domain::ReadingAnchor>, detail: Option<&ComicDetail>) -> ShelfReading {
+        let current_id = anchor.map(|anchor| anchor.episode_id.as_str())
             .or(comic.last_episode_id.as_deref())
             .or_else(|| self.catalog.history_comics.iter().find(|entry| entry.id == comic.id)
                 .and_then(|entry| entry.last_episode_id.as_deref()));
@@ -1302,14 +1345,13 @@ impl App {
             return ShelfReading { caption: i18n::text("cat_shelf_not_started"), read: 0, total: comic.chapter_count as usize };
         }
 
-        let detail = self.store.load_detail(&self.account, &comic.id).ok().flatten();
-        let episodes = detail.as_ref().map_or(&[][..], |detail| detail.episodes.as_slice());
+        let episodes = detail.map_or(&[][..], |detail| detail.episodes.as_slice());
         let total = (comic.chapter_count as usize).max(episodes.len())
-            .max(detail.as_ref().map_or(0, |detail| detail.comic.chapter_count as usize));
+            .max(detail.map_or(0, |detail| detail.comic.chapter_count as usize));
         let current = current_id.and_then(|id| episodes.iter().find(|episode| episode.id == id));
         // Count the known read chapters and the current one, not the current chapter's ordinal.
         // A jump to a late chapter does not mark any intervening chapter as read.
-        let finished_on_device = anchor.as_ref().filter(|anchor| anchor.finished)
+        let finished_on_device = anchor.filter(|anchor| anchor.finished)
             .map(|anchor| anchor.episode_id.as_str());
         let finished = episodes.iter().filter(|episode| episode.read || Some(episode.id.as_str()) == finished_on_device).count();
         let current_unread = current.is_none_or(|episode| !episode.read && Some(episode.id.as_str()) != finished_on_device);

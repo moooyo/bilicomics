@@ -1,7 +1,7 @@
 //! Account-scoped SQLite metadata and durable page receipts.
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -478,6 +478,29 @@ impl Store {
         }).transpose()
     }
 
+    /// Batch-load cached comic detail records for Shelf progress projection without
+    /// N+1 per-comic queries or redundant anchor decoration.
+    pub(crate) fn load_details_for_comics(&self, account: &str, comic_ids: &[&str]) -> Result<HashMap<String, ComicDetail>> {
+        validate_key(account)?;
+        if comic_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT comic_id, payload FROM comic_details WHERE account_key=?1 AND comic_id IN (SELECT value FROM json_each(?2))",
+        )?;
+        let rows = statement.query_map(params![account, to_json(&comic_ids)?], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut details = HashMap::new();
+        for row in rows {
+            let (id, payload) = row?;
+            if let Ok(detail) = from_json::<ComicDetail>(&payload) {
+                details.insert(id, detail);
+            }
+        }
+        Ok(details)
+    }
+
     pub fn save_index(&self, account: &str, index: &ImageIndex) -> Result<()> {
         validate_key(account)?;
         validate_index(index)?;
@@ -539,6 +562,24 @@ impl Store {
             "SELECT payload FROM reading_anchors WHERE account_key=?1 AND comic_id=?2",
             params![account,comic_id], |row| row.get(0)).optional()?;
         value.map(|value| from_json(&value)).transpose()
+    }
+
+    /// Batch-load all reading anchors for an account in one query to avoid N+1
+    /// SQLite lookups when sorting and rendering the Shelf.
+    pub(crate) fn load_all_anchors(&self, account: &str) -> Result<HashMap<String, ReadingAnchor>> {
+        validate_key(account)?;
+        let mut statement = self.connection.prepare(
+            "SELECT comic_id, payload FROM reading_anchors WHERE account_key=?1",
+        )?;
+        let rows = statement.query_map([account], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut anchors = HashMap::new();
+        for row in rows {
+            let (id, payload) = row?;
+            anchors.insert(id, from_json(&payload)?);
+        }
+        Ok(anchors)
     }
 
     pub fn latest_anchor(&self, account: &str) -> Result<Option<(String, ReadingAnchor)>> {

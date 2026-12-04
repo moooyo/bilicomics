@@ -302,7 +302,9 @@ impl App {
         self.platform.set_flash_on_navigation(self.preferences.flashui);
         let interval = match self.preferences.every.as_str() { "0" => 0, "1" => 1, "12" => 12, _ => 6 };
         self.platform.set_reader_refresh_interval(interval)?;
-        self.schedule_storage_summary();
+        if !(self.startup_stage.is_some() && self.platform.is_kindle && self.demo.is_none()) {
+            self.schedule_storage_summary();
+        }
         Ok(())
     }
 
