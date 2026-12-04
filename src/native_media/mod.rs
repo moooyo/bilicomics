@@ -185,6 +185,12 @@ fn eligible_target(info: jpeg::Information, target: (u32, u32)) -> bool {
         && qualified_geometry((info.width, info.height), target)
 }
 
+const OP_PROBE: u32 = 0;
+const OP_DECODE: u32 = 1;
+/// Decode bytes whose complete baseline Huffman entropy was already verified in
+/// the parent process (`validate_native_jpeg`), avoiding duplicate CPU scans.
+const OP_DECODE_ADMITTED: u32 = 2;
+
 /// Return owned Gray8 pixels only after the worker has completed cleanup.
 /// Cancellation belongs to the Reader generation and never kills the worker.
 pub fn decode_and_resize(bytes: &[u8], target: (u32, u32)) -> Option<GrayImage> {
@@ -195,7 +201,27 @@ pub fn decode_and_resize(bytes: &[u8], target: (u32, u32)) -> Option<GrayImage> 
             return None;
         }
     };
-    let info = parsed.information;
+    decode_and_resize_parsed(bytes, parsed.information, target)
+}
+
+/// Same as `decode_and_resize`, for callers that already ran `information(bytes)`
+/// (complete baseline entropy validation) on this immutable byte slice.
+pub(crate) fn decode_and_resize_admitted(bytes: &[u8], target: (u32, u32)) -> Option<GrayImage> {
+    let parsed = match jpeg::parse(bytes) {
+        Ok(value) => value,
+        _ => {
+            SOFTWARE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    };
+    decode_and_resize_parsed(bytes, parsed.information, target)
+}
+
+fn decode_and_resize_parsed(
+    bytes: &[u8],
+    info: jpeg::Information,
+    target: (u32, u32),
+) -> Option<GrayImage> {
     let (width, height) = target;
     // Both processes enforce the same downscale-only, non-small-image policy.
     if !eligible_target(info, target) {
@@ -205,7 +231,7 @@ pub fn decode_and_resize(bytes: &[u8], target: (u32, u32)) -> Option<GrayImage> 
         return None;
     }
     let path = helper_path()?;
-    let response = exchange(&path, 1, bytes, width, height, Duration::from_secs(3));
+    let response = exchange(&path, OP_DECODE_ADMITTED, bytes, width, height, Duration::from_secs(3));
     match response {
         Ok(response)
             if response.status == 0 && response.width == width && response.height == height =>
@@ -343,7 +369,8 @@ fn exchange_blocking(
         }
     }
     let mut child = command.spawn().map_err(|e| e.to_string())?;
-    if operation == 1 {
+    let is_decode = operation == OP_DECODE || operation == OP_DECODE_ADMITTED;
+    if is_decode {
         ATTEMPTS.fetch_add(1, Ordering::Relaxed);
     }
     let mut request = [0_u8; 32];
@@ -377,10 +404,10 @@ fn exchange_blocking(
             || (status == 0 && word(12) != 0)
             || length > jpeg::MAX_PIXELS
             || (status == 0
-                && operation == 1
+                && is_decode
                 && (w != width || h != height || length != width as usize * height as usize))
             || (status != 0 && length != 0)
-            || (operation == 0 && (length != 0 || w != 0 || h != 0))
+            || (operation == OP_PROBE && (length != 0 || w != 0 || h != 0))
         {
             return Err("Invalid worker image bounds".into());
         }

@@ -175,7 +175,7 @@ fn run() -> std::io::Result<()> {
     let word = |offset: usize| u32::from_le_bytes(request[offset..offset + 4].try_into().unwrap());
     let (operation, width, height, length) = (word(8), word(16), word(20), word(24) as usize);
     if &request[..8] != REQUEST_MAGIC
-        || operation > 1
+        || operation > super::OP_DECODE_ADMITTED
         || length > jpeg::MAX_ENCODED_BYTES
         || word(12) != 0
         || word(28) != 0
@@ -234,7 +234,10 @@ fn run() -> std::io::Result<()> {
     let parsed = match jpeg::parse(&bytes) {
         Ok(parsed)
             if parsed.information.sampling == jpeg::Sampling::Gray
-                && parsed.validate_entropy(&bytes) => parsed,
+                && (operation == super::OP_DECODE_ADMITTED || parsed.validate_entropy(&bytes)) =>
+        {
+            parsed
+        }
         _ => return reply(10, libc::ENOTSUP, 0, 0, b"jpeg_admission", &[]),
     };
     let information = parsed.information;

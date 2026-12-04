@@ -1690,7 +1690,7 @@ pub(crate) fn prepare_hashed_source(input: &HashedImage, previous: Option<&Valid
     if unchanged.is_none() {
         let native = try_prepare_accelerated(input, preparation, ReaderResources::shared(), cancelled,
             profile.as_deref_mut(), crate::native_media::availability().available(),
-            &crate::native_media::decode_and_resize);
+            &crate::native_media::decode_and_resize_admitted);
         if cancelled.load(Ordering::Acquire) { return Ok(None); }
         if let Some(source) = native {
             return Ok(Some((source.key.proof.clone(), Some(PreparedGraySource::Scaled(source)))));
