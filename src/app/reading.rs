@@ -119,8 +119,10 @@ pub(super) struct ReadingState {
     next_frame: NextFrameSlot,
     next_frame_retry_pending: bool,
     next_frame_waiting_for_idle: bool,
+    next_frame_deferred: bool,
     ahead_frame: NextFrameSlot,
     ahead_frame_pending: bool,
+    reader_view_deferred: bool,
     prepared_cache: VecDeque<CachedPreparedFrame>,
     presented_proof: Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation)>,
     cover_activity_version: u64,
@@ -186,8 +188,9 @@ impl ReadingState {
             render_started: None, missing_pages: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)), render_cancelled: Arc::new(AtomicBool::new(false)),
             next_frame: NextFrameSlot::Empty, next_frame_retry_pending: false,
-            next_frame_waiting_for_idle: false, ahead_frame: NextFrameSlot::Empty,
-            ahead_frame_pending: false, prepared_cache: VecDeque::new(), presented_proof: None,
+            next_frame_waiting_for_idle: false, next_frame_deferred: false,
+            ahead_frame: NextFrameSlot::Empty, ahead_frame_pending: false,
+            reader_view_deferred: false, prepared_cache: VecDeque::new(), presented_proof: None,
             cover_activity_version: 0, cover_presented_version: 0,
             queued: VecDeque::new(), performance_request: None,
             performance_presented: None, performance_model_id: None,
@@ -617,6 +620,7 @@ impl ReadingState {
 
     fn cancel_all_predictions(&mut self) {
         self.next_frame.cancel();
+        self.next_frame_deferred = false;
         self.clear_prepared_cache();
     }
 
@@ -815,7 +819,16 @@ impl App {
         self.reading.as_ref().is_some_and(|state| state.loading || state.rendering || state.render_again
             || state.render_after_sleep || !state.queued.is_empty()
             || matches!(state.next_frame, NextFrameSlot::Preparing { .. }) || state.thumbnails_rendering
-            || state.next_frame_retry_pending || state.next_frame_waiting_for_idle)
+            || state.next_frame_retry_pending || state.next_frame_waiting_for_idle
+            || state.next_frame_deferred)
+    }
+
+    pub fn reader_has_presented_page(&self) -> bool {
+        self.reading.as_ref().is_some_and(ReadingState::has_presented_page)
+    }
+
+    pub(super) fn direct_reader_frame_active(&self) -> bool {
+        self.direct_reader_frame_eligible().is_some()
     }
 
     fn reader_render_viewport(&self, settings: &ReaderSettings) -> Viewport {
@@ -869,7 +882,6 @@ impl App {
             || self.route != "reader"
             || self.sleep_screen.active
             || self.is_suspended()
-            || self.options.demo
             || self.options.landscape
         {
             return None;
@@ -899,7 +911,12 @@ impl App {
             // Materialize the lazy RGB8 Slint image before clearing direct-gray
             // bypass so any overlay, menu, toast, or rotation change composites
             // over the exact currently presented page.
+            let mut needs_view_refresh = false;
             let materialized = self.reading.as_mut().and_then(|state| {
+                if state.reader_view_deferred {
+                    state.reader_view_deferred = false;
+                    needs_view_refresh = true;
+                }
                 if state.page.size().width == 0 {
                     state.page_raster.as_ref().map(|raster| {
                         state.page = raster.pixels.image();
@@ -913,6 +930,9 @@ impl App {
                 if let Some(ui) = self.ui.upgrade() {
                     ui.global::<ReaderModel>().set_page(image);
                 }
+                needs_view_refresh = true;
+            }
+            if needs_view_refresh {
                 self.view_dirty.mark(super::View::Reader);
             }
         }
@@ -1446,6 +1466,7 @@ impl App {
             && (action != "turn" || value != "next") {
             if let Some(state) = self.reading.as_mut() {
                 state.next_frame.cancel();
+                state.next_frame_deferred = false;
                 state.ahead_frame.cancel();
                 state.ahead_frame_pending = false;
                 if !matches!(action, "turn" | "page" | "source-page" | "seek" | "beginning" | "last-view") {
@@ -1808,6 +1829,7 @@ impl App {
             state.next_frame = NextFrameSlot::Empty;
             state.next_frame_retry_pending = false;
             state.next_frame_waiting_for_idle = false;
+            state.next_frame_deferred = false;
             state.ahead_frame.cancel();
             state.ahead_frame = NextFrameSlot::Empty;
             state.ahead_frame_pending = false;
@@ -1832,16 +1854,29 @@ impl App {
         if retry { self.request_next_frame(); }
     }
 
-    /// Schedule additional lookahead (`N+2`, `N+3`) on the next idle event-loop
-    /// turn after `N+1` has settled, keeping `N+1` delivery strictly separated.
+    /// Schedule deferred lookahead (`N+1` worker spawn after active page
+    /// presentation, and `N+2`/`N+3` after `N+1` has settled) on the next idle
+    /// event-loop turn so background decode/dither never contends with the
+    /// active frame's framebuffer write and EPDC submission.
     pub(super) fn drive_ahead_frame_after_idle(&mut self, jobs_applied: bool) {
-        if self.is_suspended() || self.route != "reader" || self.preferences.preload <= 1 { return; }
-        let pending = self.reading.as_ref().is_some_and(|state| state.ahead_frame_pending);
-        if !pending { return; }
+        if self.is_suspended() || self.route != "reader" || self.preferences.preload == 0 { return; }
+        let (next_deferred, ahead_pending) = self.reading.as_ref().map_or((false, false), |state| {
+            (state.next_frame_deferred, state.ahead_frame_pending)
+        });
+        if !next_deferred && !ahead_pending { return; }
         if jobs_applied {
             self.jobs.wake_next_turn();
             return;
         }
+        if next_deferred {
+            if let Some(state) = self.reading.as_mut() { state.next_frame_deferred = false; }
+            self.request_next_frame();
+            if self.reading.as_ref().is_some_and(|state| state.ahead_frame_pending) {
+                self.jobs.wake_next_turn();
+            }
+            return;
+        }
+        if self.preferences.preload <= 1 { return; }
         if !crate::source::work::speculative_admission_idle() || !self.jobs.speculative_delivery_available() { return; }
         if let Some(state) = self.reading.as_mut() { state.ahead_frame_pending = false; }
         self.request_ahead_frame();
@@ -1915,10 +1950,75 @@ impl App {
         self.request_reader_render()
     }
 
+    /// Promote an already-prepared `N+1` frame synchronously with zero I/O, or
+    /// defer spawning the speculative background worker until the next idle
+    /// event-loop turn after the current page has been written and submitted.
+    fn schedule_next_frame_after_present(&mut self) {
+        if self.preferences.preload == 0 { self.retire_next_frame(); return; }
+        if self.is_suspended() || self.route != "reader" { return; }
+        let Some(state) = self.reading.as_ref() else { return; };
+        let Some(presented) = state.presented_core.as_ref() else { return; };
+        let viewport = self.reader_render_viewport(presented.settings());
+        let valid_slot = match &state.next_frame {
+            NextFrameSlot::Empty => true,
+            NextFrameSlot::Preparing { key, .. } =>
+                key.origin_is_current(state, self.epoch, viewport, self.options.landscape),
+            NextFrameSlot::Ready(frame) =>
+                frame.key.origin_is_current(state, self.epoch, viewport, self.options.landscape),
+        };
+        if !valid_slot {
+            if let Some(state) = self.reading.as_mut() { state.next_frame.cancel(); }
+        }
+        let Some(state) = self.reading.as_ref() else { return; };
+        if !matches!(state.next_frame, NextFrameSlot::Empty)
+            || state.loading || state.rendering || !state.queued.is_empty() || state.error.is_some()
+            || state.demo_strip || state.cancelled.load(Ordering::Acquire)
+            || !state.has_presented_page()
+            || !state.episode().is_some_and(|episode| episode.readable_at(now()))
+        { return; }
+        let Some(presented) = state.presented_core.as_ref() else { return; };
+        if presented.is_transition() || presented.is_spread()
+            || presented.settings().mode != DisplayMode::Page
+            || !matches!(presented.settings().fit,
+                FitMode::Page | FitMode::Original | FitMode::Height | FitMode::Width)
+        { return; }
+        let origin = FrameInput::new(presented);
+        if !state.core.as_ref().is_some_and(|core| origin.matches(core)) { return; }
+        let mut core = presented.clone();
+        if core.step(true) != ReaderMove::Moved || core.is_transition() || core.is_spread()
+            || core.page_index() == presented.page_index()
+        { return; }
+        let key = NextFrameKey { epoch: self.epoch, generation: state.generation,
+            origin_version: state.version, origin, target: FrameInput::new(&core),
+            viewport, landscape: self.options.landscape };
+        let cached = self.reading.as_mut().and_then(|state| {
+            state.take_prepared_cache(self.epoch, &core, viewport, self.options.landscape)
+        });
+        if let Some(cached) = cached {
+            let promoted = cached.into_next_frame(key);
+            let retained_bytes = promoted.retained_bytes();
+            if retained_bytes <= NEXT_FRAME_BYTES {
+                if let Some(state) = self.reading.as_mut() {
+                    state.trim_prepared_cache_to_budget(retained_bytes);
+                    state.next_frame = NextFrameSlot::Ready(Box::new(promoted));
+                    state.next_frame_deferred = false;
+                    if self.preferences.preload > 1 {
+                        state.ahead_frame_pending = true;
+                    }
+                }
+                return;
+            }
+        }
+        if let Some(state) = self.reading.as_mut() {
+            state.next_frame_deferred = true;
+        }
+    }
+
     fn request_next_frame(&mut self) {
         if let Some(state) = self.reading.as_mut() {
             state.next_frame_retry_pending = false;
             state.next_frame_waiting_for_idle = false;
+            state.next_frame_deferred = false;
         }
         if self.preferences.preload == 0 { self.retire_next_frame(); return; }
         if self.is_suspended() || self.route != "reader" { return; }
@@ -1974,7 +2074,7 @@ impl App {
             }
         }
         let defer_rgb = self.platform.supports_direct_reader_frame()
-            && !self.options.demo && !self.options.landscape;
+            && !self.options.landscape;
         let bytes_per_pixel = if defer_rgb { 1u64 } else { 3u64 };
         // The exact allocation is checked again after rendering. This lower
         // bound rejects oversized canvases before pixel work or source I/O.
@@ -2081,7 +2181,7 @@ impl App {
         if !state.core.as_ref().is_some_and(|core| origin.matches(core)) { return; }
         let viewport = self.reader_render_viewport(presented.settings());
         let defer_rgb = self.platform.supports_direct_reader_frame()
-            && !self.options.demo && !self.options.landscape;
+            && !self.options.landscape;
         let bytes_per_pixel = if defer_rgb { 1u64 } else { 3u64 };
         let lookahead = self.preferences.preload.min(3) as usize;
         let mut core = presented.clone();
@@ -2188,6 +2288,7 @@ impl App {
         if let Some(state) = self.reading.as_mut() {
             if matches!(state.next_frame, NextFrameSlot::Preparing { .. }) { state.next_frame.cancel(); }
             if matches!(state.ahead_frame, NextFrameSlot::Preparing { .. }) { state.ahead_frame.cancel(); }
+            state.next_frame_deferred = false;
             state.ahead_frame_pending = false;
         }
         let Some(state) = self.reading.as_ref() else { return Ok(()); };
@@ -2291,7 +2392,7 @@ impl App {
             state.performance_request = None;
         }
         let defer_rgb = self.platform.supports_direct_reader_frame()
-            && !self.options.demo && !self.options.landscape;
+            && !self.options.landscape;
         self.background_traced("reader-render", trace, move || {
             let mut core = core;
             let mut profile = trace.map(|_| crate::reader::ReaderPreparationProfile::default());
@@ -2504,7 +2605,7 @@ impl App {
                 if let Some(trace) = trace { trace.mark("navigation_dequeued"); }
                 if app.reader_action_traced(&action, &value, trace).is_err() { app.toast("common_error"); break; }
             }
-            app.request_next_frame();
+            app.schedule_next_frame_after_present();
     }
 
     fn enqueue_reader_prefetch(&mut self, retry: bool) -> Result<()> {
@@ -2974,8 +3075,47 @@ impl App {
     }
 
     pub(super) fn refresh_reader_view(&mut self, ui: &AppWindow) -> Result<()> {
+        if self.is_suspended() { return Ok(()); }
+        if self.direct_reader_frame_eligible().is_some() {
+            let Some(state) = self.reading.as_ref() else { return Ok(()); };
+            let view = ui.global::<ReaderModel>();
+            let core = state.visible_core();
+            let page = core.map_or(1, |core| core.page_index() + 1);
+            let count = core.map_or_else(|| state.pending_index.as_ref().map_or(1, |index| index.images.len()), ReaderCore::page_count);
+            view.set_page_index(page as i32);
+            view.set_page_count(count as i32);
+            view.set_seek_index(page as i32);
+            view.set_seek_count(count as i32);
+            view.set_presented_fast_mode(state.displayed_dither_settings().is_some_and(|settings| settings.fast_mode));
+            view.set_presented_cpu_dither(state.displayed_dither_settings().is_some_and(|settings|
+                !settings.fast_mode && settings.spatial_dither.is_some()));
+            view.set_spread_active(false);
+            view.set_menu(false);
+            view.set_guidance(false);
+            view.set_transition(false);
+            view.set_loading(false);
+            view.set_retain_page(state.retain_frame_during_preparation());
+            view.set_preparing_feedback(false);
+            view.set_failed(false);
+            if let Some(trace) = state.performance_presented.filter(|trace| state.performance_model_id != Some(trace.id())) {
+                self.platform.set_reader_performance_operation(Some(trace.id()));
+                trace.record("reader_model_published", &serde_json::json!({
+                    "generation": state.generation, "version": state.version,
+                    "target": state.core.as_ref().map(reader_trace_geometry),
+                    "presented": state.presented_core.as_ref().map(reader_trace_geometry),
+                }));
+                if let Some(state) = self.reading.as_mut() { state.performance_model_id = Some(trace.id()); }
+            }
+            if let Some(state) = self.reading.as_mut() {
+                state.reader_view_deferred = true;
+            }
+            return Ok(());
+        }
         self.sync_presented_reader_dithering();
         if self.is_suspended() { return Ok(()); }
+        if let Some(state) = self.reading.as_mut() {
+            state.reader_view_deferred = false;
+        }
         let capacity = self.chapter_page_capacity();
         let directory = self.reading.as_ref().filter(|state| state.sheet == "toc")
             .map(|state| self.reader_directory_page(state, capacity)).transpose()?;

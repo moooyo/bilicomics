@@ -757,6 +757,46 @@ async fn direct_reader_frame_bypasses_rgb_until_overlay_and_resumes_when_closed(
 }
 
 #[tokio::test]
+async fn apply_prepared_reader_defers_speculative_worker_until_next_idle_tick() -> Result<()> {
+    let _serial = crate::source::work::process_test_lock().lock().await;
+    let directory = tempfile::tempdir()?;
+    let (mut app, files) = app(directory.path()).await?;
+    readable(&mut app);
+
+    let mut core = app.reading.as_ref().unwrap().core.clone().unwrap();
+    let vp = viewport(&app, &core);
+    let outcome = prepare_reader_frame_profiled_mode(&mut core, &files, vp, (1, 1),
+        &AtomicBool::new(false), None, false)?;
+    let (generation, version) = {
+        let state = app.reading.as_mut().unwrap();
+        state.rendering = true;
+        state.rendering_version = Some(state.version);
+        state.rendering_viewport = Some(vp);
+        state.requested_viewport = Some(vp);
+        (state.generation, state.version)
+    };
+    let sequence_before = app.sequence;
+    app.apply_prepared_reader(generation, version, None, Ok(PreparedReader { core, outcome, presented_proof: None }));
+
+    // Presentation must not spawn the N+1 speculative worker before the active
+    // frame has been written and submitted.
+    let state = app.reading.as_ref().unwrap();
+    assert!(state.next_frame_deferred);
+    assert!(matches!(state.next_frame, NextFrameSlot::Empty));
+    assert_eq!(app.sequence, sequence_before);
+    assert!(!app.pending.contains_key("reader-prepare-next"));
+
+    // The next idle tick admits the deferred N+1 worker.
+    app.tick()?;
+    let state = app.reading.as_ref().unwrap();
+    assert!(!state.next_frame_deferred);
+    assert!(matches!(state.next_frame, NextFrameSlot::Preparing { .. }));
+    assert_eq!(app.sequence, sequence_before + 1);
+    app.close_reader()?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn disabled_preloading_rejects_late_predictions_and_foreground_candidates() -> Result<()> {
     let _serial = crate::source::work::process_test_lock().lock().await;
     let directory = tempfile::tempdir()?;

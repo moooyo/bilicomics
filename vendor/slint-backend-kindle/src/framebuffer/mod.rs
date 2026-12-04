@@ -168,6 +168,7 @@ pub(crate) struct Framebuffer {
     last_issued_marker: Cell<u32>,
     last_submitted_marker: Cell<Option<u32>>,
     last_completed_marker: Cell<Option<u32>>,
+    direct_scratch: Vec<u8>,
 }
 
 // SAFETY: The mmap is process-wide and we only access it from the event loop thread.
@@ -292,6 +293,7 @@ impl Framebuffer {
             last_issued_marker: Cell::new(0),
             last_submitted_marker: Cell::new(None),
             last_completed_marker: Cell::new(None),
+            direct_scratch: Vec::new(),
         })
     }
 
@@ -534,21 +536,33 @@ impl Framebuffer {
         output_mask: u8,
     ) -> bool {
         let stride = self.stride;
-        let mut bin_lanes = [0xffu8; 16];
-        let mut tail_binary = true;
+        // Fast contiguous bulk transfer when row stride matches panel width and
+        // no per-pixel transformation or binary verification is needed.
+        if !ROT180 && !BW && !CHECK_BIN && output_mask == 0 && stride == width {
+            let total = width * height;
+            let dst = unsafe { std::slice::from_raw_parts_mut(self.map, total) };
+            dst.copy_from_slice(&luma[..total]);
+            return false;
+        }
+
+        // Branchless binary check: `v ^ ((v as i8) >> 7) as u8` is 0 iff
+        // `v == 0x00 || v == 0xff`, compiling to 2 NEON ops (`vshr.s8` + `veor`).
+        let mut non_binary_lanes = [0u8; 16];
+        let mut tail_non_binary = 0u8;
         let chunks = width / 16;
         let rem = width % 16;
-        let mut scratch = if !ROT180 && !BW && output_mask == 0 {
-            Vec::new()
-        } else {
-            vec![0u8; width]
-        };
+        let need_scratch = ROT180 || BW || output_mask != 0;
+        if need_scratch && self.direct_scratch.len() < width {
+            self.direct_scratch.resize(width, 0);
+        }
+        let map = self.map;
+        let scratch = if need_scratch { &mut self.direct_scratch[..width] } else { &mut [] };
 
         for src_y in 0..height {
             let src_start = src_y * width;
             let src_row = &luma[src_start..src_start + width];
             let dst_y = if ROT180 { height - 1 - src_y } else { src_y };
-            let dst_row = unsafe { std::slice::from_raw_parts_mut(self.map.add(dst_y * stride), width) };
+            let dst_row = unsafe { std::slice::from_raw_parts_mut(map.add(dst_y * stride), width) };
 
             if !ROT180 && !BW && output_mask == 0 {
                 if CHECK_BIN {
@@ -556,13 +570,11 @@ impl Framebuffer {
                     for s in &mut sc {
                         for i in 0..16 {
                             let v = s[i];
-                            bin_lanes[i] &= u8::from(v == 0x00 || v == 0xff);
+                            non_binary_lanes[i] |= v ^ ((v as i8) >> 7) as u8;
                         }
                     }
                     for &v in sc.remainder() {
-                        if v != 0x00 && v != 0xff {
-                            tail_binary = false;
-                        }
+                        tail_non_binary |= v ^ ((v as i8) >> 7) as u8;
                     }
                 }
                 dst_row.copy_from_slice(src_row);
@@ -576,15 +588,15 @@ impl Framebuffer {
                     for i in 0..16 {
                         let v = s[i];
                         if CHECK_BIN {
-                            bin_lanes[i] &= u8::from(v == 0x00 || v == 0xff);
+                            non_binary_lanes[i] |= v ^ ((v as i8) >> 7) as u8;
                         }
                         let q = if BW { if v < 128 { 0x00 } else { 0xff } } else { v };
                         d[i] = q ^ output_mask;
                     }
                 }
                 for (&v, d) in sc.remainder().iter().zip(dc.into_remainder()) {
-                    if CHECK_BIN && v != 0x00 && v != 0xff {
-                        tail_binary = false;
+                    if CHECK_BIN {
+                        tail_non_binary |= v ^ ((v as i8) >> 7) as u8;
                     }
                     let q = if BW { if v < 128 { 0x00 } else { 0xff } } else { v };
                     *d = q ^ output_mask;
@@ -593,8 +605,8 @@ impl Framebuffer {
                 let (src_head, src_body) = src_row.split_at(rem);
                 let (dst_body, dst_tail) = scratch.split_at_mut(chunks * 16);
                 for (&v, d) in src_head.iter().zip(dst_tail.iter_mut().rev()) {
-                    if CHECK_BIN && v != 0x00 && v != 0xff {
-                        tail_binary = false;
+                    if CHECK_BIN {
+                        tail_non_binary |= v ^ ((v as i8) >> 7) as u8;
                     }
                     let q = if BW { if v < 128 { 0x00 } else { 0xff } } else { v };
                     *d = q ^ output_mask;
@@ -603,17 +615,17 @@ impl Framebuffer {
                     for i in 0..16 {
                         let v = s[15 - i];
                         if CHECK_BIN {
-                            bin_lanes[i] &= u8::from(v == 0x00 || v == 0xff);
+                            non_binary_lanes[i] |= v ^ ((v as i8) >> 7) as u8;
                         }
                         let q = if BW { if v < 128 { 0x00 } else { 0xff } } else { v };
                         d[i] = q ^ output_mask;
                     }
                 }
             }
-            dst_row.copy_from_slice(&scratch);
+            dst_row.copy_from_slice(scratch);
         }
 
-        CHECK_BIN && tail_binary && bin_lanes.iter().all(|&b| b != 0)
+        CHECK_BIN && tail_non_binary == 0 && non_binary_lanes.iter().all(|&b| b == 0)
     }
 
     /// Fill the visible area with logical gray (0x00 = black, 0xff = white).

@@ -346,7 +346,9 @@ impl App {
                 View::Purchase => self.refresh_purchase_view(&ui),
                 View::Downloads => self.refresh_download_view(&ui),
                 View::Reader => {
-                    self.refresh_catalog_local_snapshot();
+                    if !self.direct_reader_frame_active() {
+                        self.refresh_catalog_local_snapshot();
+                    }
                     self.refresh_reader_view(&ui)
                 }
             };

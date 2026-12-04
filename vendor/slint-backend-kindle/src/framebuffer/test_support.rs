@@ -58,6 +58,7 @@ impl Framebuffer {
             last_issued_marker: std::cell::Cell::new(0),
             last_submitted_marker: std::cell::Cell::new(None),
             last_completed_marker: std::cell::Cell::new(None),
+            direct_scratch: Vec::new(),
         })
     }
 

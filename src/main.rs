@@ -467,7 +467,7 @@ fn run(arguments: Arguments) -> Result<()> {
         bilicomics::performance::startup("backend_installed", &());
     }
     #[cfg(all(feature = "kindle", target_os = "linux"))]
-    if !arguments.demo {
+    if arguments.capture.is_none() {
         if let Some(backend) = native_backend.as_ref() {
             struct KindleDirectReaderSink(slint_backend_kindle::DirectReaderFrameHandle);
             impl bilicomics::platform::DirectReaderFrameSink for KindleDirectReaderSink {
@@ -489,8 +489,6 @@ fn run(arguments: Arguments) -> Result<()> {
         if let Some(backend) = native_backend.as_ref() {
             let trace = backend.performance_trace_handle();
             platform.set_kindle_performance_trace(trace.clone())?;
-            // Content fingerprints belong only to isolated synthetic demo evidence.
-            trace.set_rgb_fingerprints_enabled(arguments.demo);
         }
     }
     #[cfg(all(feature = "kindle", target_os = "linux"))]
@@ -1200,7 +1198,8 @@ fn run(arguments: Arguments) -> Result<()> {
                 }
                 if shell.get_route() == "reader"
                     && !ui.global::<ReaderModel>().get_loading()
-                    && ui.global::<ReaderModel>().get_page().size().width > 0
+                    && (ui.global::<ReaderModel>().get_page().size().width > 0
+                        || application.reader_has_presented_page())
                 {
                     let state = application.reader_lifecycle_snapshot();
                     let key = serde_json::to_string(&state).unwrap_or_default();

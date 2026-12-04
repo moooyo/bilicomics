@@ -406,9 +406,11 @@ impl Platform for KindlePlatform {
 
             // Empty the pipe before running closures so any new wakeup that arrives
             // while a closure runs still triggers another loop iteration.
+            let mut wakeup_ran = false;
             if file_descriptors[1].revents & libc::POLLIN != 0 {
                 wakeup::drain(&self.wakeup.read);
                 let pending = wakeup::take_pending(&self.queue, &self.quit_flag);
+                wakeup_ran = !pending.is_empty();
                 for c in pending {
                     if self.quit_flag.load(Ordering::SeqCst) {
                         break;
@@ -475,20 +477,35 @@ impl Platform for KindlePlatform {
             }
 
             let force_full = self.lifecycle.needs_full_redraw() || sleep_token.is_some();
-            if !force_full && file_descriptors[0].revents & libc::POLLIN != 0 {
+            let touch_ready = input_generation == self.lifecycle.input_generation()
+                && file_descriptors[0].revents & libc::POLLIN != 0;
+            if !force_full && touch_ready {
                 last_interaction = Instant::now();
             }
             if !force_full {
-                let native_touch_offset = self.lifecycle.native_touch_offset();
-                crate::touch::set_input_diagnostic_native_touch_offset(native_touch_offset);
-                self.lifecycle
-                    .poll_touch((applied_rotation + native_touch_offset) % 360);
-                if self.lifecycle.is_suspended() {
-                    continue;
+                if touch_ready {
+                    let native_touch_offset = self.lifecycle.native_touch_offset();
+                    crate::touch::set_input_diagnostic_native_touch_offset(native_touch_offset);
+                    self.lifecycle
+                        .poll_touch((applied_rotation + native_touch_offset) % 360);
+                    if self.lifecycle.is_suspended() {
+                        continue;
+                    }
                 }
-                slint::platform::update_timers_and_animations();
-                if self.lifecycle.is_suspended() {
-                    continue;
+                // If a wakeup closure already queued a frame refresh, submit that
+                // ready frame immediately before running maintenance timers; any
+                // due timer will fire on the very next poll with timeout 0.
+                let defer_timers = wakeup_ran
+                    && !self
+                        .refresh_pending
+                        .lock()
+                        .expect("refresh queue poisoned")
+                        .is_empty();
+                if !defer_timers {
+                    slint::platform::update_timers_and_animations();
+                    if self.lifecycle.is_suspended() {
+                        continue;
+                    }
                 }
             }
 
@@ -557,8 +574,9 @@ impl Platform for KindlePlatform {
             let full_repaint = rotation_changed || force_full || dithering_changed
                 || complete_frame_replacement || buffer_kind_changed;
             let slint_new_buffer = full_repaint || left_direct_gray;
-            if !pending.is_empty() || force_full || dithering_changed || buffer_kind_changed
-                || left_direct_gray || direct_frame_changed
+            if !use_direct_gray
+                && (!pending.is_empty() || force_full || dithering_changed || buffer_kind_changed
+                    || left_direct_gray)
             {
                 self.window.request_redraw();
             }
@@ -585,13 +603,10 @@ impl Platform for KindlePlatform {
                 frame_buffer.set_dithering(self.dithering.clone(), black_and_white);
                 let mut draw_error = None;
                 let mut direct_all_binary: Option<bool> = None;
-                self.window.draw_if_needed(|renderer| {
-                    if let Some(direct) = direct_gray.as_ref() {
-                        if !direct_frame_changed && pending.is_empty() && !force_full
-                            && !rotation_changed && !dithering_changed
-                        {
-                            return;
-                        }
+                if let Some(direct) = direct_gray.as_ref() {
+                    if direct_frame_changed || !pending.is_empty() || force_full
+                        || rotation_changed || dithering_changed
+                    {
                         did_draw = true;
                         frame_trace = self.begin_frame_trace(frame_buffer, false, false,
                             full_repaint, effective_rotation, black_and_white);
@@ -641,8 +656,9 @@ impl Platform for KindlePlatform {
                             last_render_was_direct_gray = true;
                             last_direct_revision = direct_revision;
                         }
-                        return;
                     }
+                } else {
+                    self.window.draw_if_needed(|renderer| {
                     did_draw = true;
                     let shelf_candidate = self.lifecycle.shelf_render_candidate();
                     frame_trace = self.begin_frame_trace(frame_buffer, false, false,
@@ -786,7 +802,8 @@ impl Platform for KindlePlatform {
                         last_render_was_rgb = use_rgb;
                         last_render_was_direct_gray = false;
                     }
-                });
+                    });
+                }
                 if let Some(error) = draw_error { return Err(error); }
                 if complete_frame_replacement && !did_draw {
                     frame_trace = self.begin_frame_trace(frame_buffer, false, false,
