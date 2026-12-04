@@ -2,8 +2,8 @@
 
 use super::{AccountIdentity, AuthSession, BiliClient, ErrorKind, Result, SourceError};
 use super::transport::{HttpRequest, HttpResponse, check_status};
+use ring::digest::{Context as Sha256Context, SHA256};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{io::Read, sync::{OnceLock, atomic::Ordering}, time::{SystemTime, UNIX_EPOCH}};
 use url::Url;
 
@@ -715,7 +715,7 @@ fn production_correspondence_path(timestamp: i64) -> Result<String> {
 fn correspondence_path(timestamp: i64, seed: &[u8; 32]) -> Result<String> {
     if timestamp < 0 || timestamp > MAX_EXACT_INTEGER as i64 { return Err(SourceError::invalid("invalid_renewal_timestamp")); }
     let message = format!("refresh_{timestamp}");
-    let mut db = Sha256::digest([]).to_vec();
+    let mut db = crate::image_integrity::sha256_bytes(&[]).to_vec();
     db.resize(128 - 32 - message.len() - 2, 0);
     db.push(1);
     db.extend_from_slice(message.as_bytes());
@@ -739,9 +739,9 @@ fn correspondence_path(timestamp: i64, seed: &[u8; 32]) -> Result<String> {
 fn mgf1(seed: &[u8], length: usize) -> Vec<u8> {
     let mut output = Vec::with_capacity(length + 32);
     for counter in 0..length.div_ceil(32) as u32 {
-        let mut hash = Sha256::new();
-        hash.update(seed); hash.update(counter.to_be_bytes());
-        output.extend_from_slice(&hash.finalize());
+        let mut hash = Sha256Context::new(&SHA256);
+        hash.update(seed); hash.update(&counter.to_be_bytes());
+        output.extend_from_slice(hash.finish().as_ref());
     }
     output.truncate(length);
     output

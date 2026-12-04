@@ -98,7 +98,7 @@ impl PreparedPageBatch for FixtureBatch {
                 .map_err(|_| AcquisitionFailure::new("fixture_page_gate_closed", false))?;
             permit.forget();
             activity.completed = true;
-            Ok(AcquiredPage { bytes: self.state.bytes[page_index].clone(), width: 8, height: 12, sha256: None })
+            Ok(AcquiredPage { bytes: self.state.bytes[page_index].clone(), width: 8, height: 12, sha256: None, proof: None })
         })
     }
 }

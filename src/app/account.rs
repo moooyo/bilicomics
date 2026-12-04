@@ -6,7 +6,6 @@ use crate::{
     ui::{AccountInfoItem, AccountRecordItem, PurchaseIncludedItem, PurchaseRangeItem},
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::sync::{Mutex, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -2382,7 +2381,7 @@ pub(super) fn normalize_offer(account: &str, episode_id: &str, selection: &str,
         "balance":balance,"can_afford":balance >= amount,"expected_ids":expected_ids,
         "before_access":access_evidence,"proof":proof});
     let encoded = serde_json::to_vec(&semantic).map_err(|_| quote_invalid("quote_fingerprint_invalid"))?;
-    let fingerprint = format!("sha256:{:x}", Sha256::digest(encoded));
+    let fingerprint = format!("sha256:{}", hex_digest(&encoded));
     Ok(OfferSnapshot { selection: selection.to_owned(), payment: payment.to_owned(), account: account.to_owned(),
         comic_id, episode_id: episode_id.to_owned(), amount, original_amount, balance, request,
         expected_ids, before_access, raw_offer_index, observed_at: read.observed_at, fingerprint })

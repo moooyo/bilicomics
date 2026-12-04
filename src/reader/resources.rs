@@ -17,7 +17,7 @@ use image::GrayImage;
 use super::{CPU_RESIZE_VERSION, CpuResizeKey};
 
 use crate::image_integrity::{
-    MAX_ENCODED_BYTES, MAX_SOURCE_PIXELS, VALIDATION_VERSION, ValidatedImage,
+    MAX_ENCODED_BYTES, MAX_SOURCE_PIXELS, ValidatedImage,
 };
 
 pub(crate) const DEFAULT_SOURCE_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -266,8 +266,7 @@ impl GraySourceCache {
 
 fn valid_source(proof: &ValidatedImage, source: &GrayImage) -> bool {
     let pixels = u64::from(proof.width()) * u64::from(proof.height());
-    proof.validation_version() == VALIDATION_VERSION
-        && proof.byte_len() > 0 && proof.byte_len() <= MAX_ENCODED_BYTES
+    proof.byte_len() > 0 && proof.byte_len() <= MAX_ENCODED_BYTES
         && proof.width() > 0 && proof.height() > 0 && pixels <= MAX_SOURCE_PIXELS
         && source.width() == proof.width() && source.height() == proof.height()
         && u64::try_from(source.as_raw().len()).ok() == Some(pixels)
@@ -370,7 +369,6 @@ fn valid_cpu_resized_source(key: &CpuResizeKey, source: &GrayImage) -> bool {
     let source_pixels = u64::from(proof.width()) * u64::from(proof.height());
     let target_pixels = u64::from(key.geometry.width) * u64::from(key.geometry.height);
     key.version == CPU_RESIZE_VERSION
-        && proof.validation_version() == VALIDATION_VERSION
         && proof.byte_len() > 0 && proof.byte_len() <= MAX_ENCODED_BYTES
         && proof.width() > 0 && proof.height() > 0 && source_pixels <= MAX_SOURCE_PIXELS
         && preparation.mode == super::DisplayMode::Page

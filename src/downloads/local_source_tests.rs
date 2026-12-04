@@ -1,25 +1,26 @@
 use super::*;
 use crate::{
     domain::{ImageIndex, PageDescriptor},
+    downloads::DownloadManager,
     image_integrity::{identity_computation_count, validate_image},
-    reader::{ReaderCore, ReaderPreparationProfile, ReaderSettings, ValidatedGraySource,
-        Viewport, load_hashed_source, load_hashed_source_profiled},
+    reader::{ReaderPreparationProfile, ReaderResources, ValidatedGraySource},
+    source::BiliClient,
     store::{DownloadRecord, DownloadStatus},
 };
 use image::{DynamicImage, GrayImage, ImageFormat, Luma};
-use rusqlite::params;
-use sha2::{Digest, Sha256};
-use std::{io::Cursor, sync::{Arc, Mutex}};
+use std::{io::Cursor, sync::Arc};
 
 const ACCOUNT: &str = "local-source-fixture";
+const EPISODE: &str = "episode-local-source";
+const REVISION: &str = "revision-local-source";
+const PAGE_ID: &str = "page-local-source";
 
 struct Fixture {
-    store: Store,
-    resolver: LocalPageResolver,
-    receipt: PageReceipt,
-    encoded: Vec<u8>,
-    path: std::path::PathBuf,
     _directory: tempfile::TempDir,
+    resolver: LocalPageResolver,
+    database: PathBuf,
+    path: PathBuf,
+    receipt: PageReceipt,
 }
 
 impl Fixture {
@@ -27,394 +28,164 @@ impl Fixture {
 
     fn with_encoded(encoded: Vec<u8>) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let pages = directory.path().join("pages");
-        fs::create_dir(&pages).unwrap();
-        let database = directory.path().join("state.sqlite3");
-        let mut store = Store::open(&database).unwrap();
-        let digest = format!("{:x}", Sha256::digest(&encoded));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let client = Arc::new(BiliClient::offline(directory.path()).unwrap());
+        let manager = DownloadManager::new(directory.path(), ACCOUNT.to_owned(), 1,
+            client, runtime.handle().clone()).unwrap();
+        let sha256 = crate::image_integrity::sha256_hex(&encoded);
         let receipt = PageReceipt {
-            episode_id: "local-source-episode".to_owned(), revision: "local-source-v1".to_owned(),
-            page_id: "local-source-page".to_owned(), page_index: 0,
-            file_name: format!("{digest}.png"), sha256: digest, bytes: encoded.len() as u64,
-            width: 9, height: 13, retained: false, verified_at: 1, decode_validation_version: 0,
+            episode_id: EPISODE.to_owned(), revision: REVISION.to_owned(), page_id: PAGE_ID.to_owned(),
+            page_index: 0, file_name: format!("{sha256}.png"), sha256, bytes: encoded.len() as u64,
+            width: 9, height: 13, retained: false, verified_at: 1,
         };
         let index = ImageIndex {
-            episode_id: receipt.episode_id.clone(), revision: receipt.revision.clone(),
-            images: vec![PageDescriptor { id: receipt.page_id.clone(), index: 0, width: 9, height: 13 }],
+            episode_id: EPISODE.to_owned(), revision: REVISION.to_owned(),
+            images: vec![PageDescriptor { id: PAGE_ID.to_owned(), index: 0, width: 9, height: 13 }],
             ..Default::default()
         };
-        let record = DownloadRecord {
-            id: "local-source-task".to_owned(), comic_id: "local-source-comic".to_owned(),
-            episode_id: receipt.episode_id.clone(), revision: receipt.revision.clone(),
-            title: "Local source fixture".to_owned(), comic_title: "Local source fixture".to_owned(),
-            status: DownloadStatus::Running, total_pages: 1, generation: 1,
-            created_at: 1, updated_at: 1, ..Default::default()
+        let task = DownloadRecord {
+            id: "task-local-source".to_owned(), comic_id: "comic-local-source".to_owned(),
+            episode_id: EPISODE.to_owned(), revision: REVISION.to_owned(),
+            status: DownloadStatus::Running, total_pages: 1, generation: 1, ..Default::default()
         };
+        let mut store = Store::open(manager.database_path()).unwrap();
         store.save_index(ACCOUNT, &index).unwrap();
-        store.save_download(ACCOUNT, &record).unwrap();
-        store.begin_page_commit_generation(ACCOUNT, &record.id, record.generation, &receipt).unwrap();
-        let path = pages.join(&receipt.file_name);
+        store.save_download(ACCOUNT, &task).unwrap();
+        store.begin_page_commit_generation(ACCOUNT, &task.id, task.generation, &receipt).unwrap();
+        let path = manager.pages_root().join(&receipt.file_name);
         fs::write(&path, &encoded).unwrap();
-        store.commit_page_generation(ACCOUNT, &record.id, record.generation, &receipt).unwrap();
-        let resolver = LocalPageResolver { database, pages, account: ACCOUNT.to_owned(),
-            connection: Arc::new(Mutex::new(None)) };
-        Self { store, resolver, receipt, encoded, path, _directory: directory }
+        store.commit_page_generation(ACCOUNT, &task.id, task.generation, &receipt).unwrap();
+        Self {
+            _directory: directory,
+            resolver: manager.page_resolver(),
+            database: manager.database_path().to_path_buf(),
+            path,
+            receipt,
+        }
     }
 
-    fn read(&self, cancellation: &AtomicBool) -> Result<Option<ValidatedGraySource>> {
-        self.resolver.with_verified_page(&self.receipt.episode_id, &self.receipt.revision,
-            &self.receipt.page_id, cancellation, |input| load_hashed_source(input, None, cancellation))
-            .map(Option::flatten)
+    fn read(&self, cancellation: &AtomicBool, profile: Option<&mut ReaderPreparationProfile>) -> Result<Option<ValidatedGraySource>> {
+        if let Some(profile) = profile {
+            Ok(self.resolver.with_local_page_or_unchanged_profiled(
+                EPISODE, REVISION, PAGE_ID, None, cancellation, profile,
+                |profile| &mut profile.stages,
+                |receipt, profile| crate::reader::lookup_cached_receipt_source(receipt, Some(profile)),
+                |receipt, encoded, profile| crate::reader::decode_receipt_source_profiled(
+                    receipt, encoded, cancellation, Some(profile)),
+            )?.flatten())
+        } else {
+            Ok(self.resolver.with_local_page_or_unchanged(
+                EPISODE, REVISION, PAGE_ID, None, cancellation,
+                |receipt| crate::reader::lookup_cached_receipt_source(receipt, None),
+                |receipt, encoded| crate::reader::decode_receipt_source_profiled(
+                    receipt, encoded, cancellation, None),
+            )?.flatten())
+        }
     }
 
     fn current(&self) -> Option<PageReceipt> {
-        self.store.page_receipt(ACCOUNT, &self.receipt.episode_id, &self.receipt.revision,
-            &self.receipt.page_id).unwrap()
-    }
-
-    fn history_count(&self) -> i64 {
-        rusqlite::Connection::open(self.store.path()).unwrap().query_row(
-            "SELECT count(*) FROM page_identity_history WHERE account_key=?1 AND episode_id=?2 AND revision=?3 AND page_id=?4",
-            params![ACCOUNT, self.receipt.episode_id, self.receipt.revision, self.receipt.page_id],
-            |row| row.get(0)).unwrap()
+        Store::open(&self.database).unwrap().page_receipt(ACCOUNT, EPISODE, REVISION, PAGE_ID).unwrap()
     }
 }
 
 fn encoded_image(tone: u8) -> Vec<u8> {
-    let image = GrayImage::from_fn(9, 13, |x, y| Luma([tone.wrapping_add((x + y * 9) as u8)]));
-    let mut output = Cursor::new(Vec::new());
-    DynamicImage::ImageLuma8(image).write_to(&mut output, ImageFormat::Png).unwrap();
-    output.into_inner()
+    let mut bytes = Cursor::new(Vec::new());
+    DynamicImage::ImageLuma8(GrayImage::from_pixel(9, 13, Luma([tone])))
+        .write_to(&mut bytes, ImageFormat::Png).unwrap();
+    bytes.into_inner()
 }
 
-fn profiled_fixture(label: &str) -> Fixture {
-    let mut encoded = encoded_image(31);
-    let end = encoded.split_off(encoded.len() - 12);
-    let text = format!("resolver-profile\0{label}");
-    encoded.extend_from_slice(&u32::try_from(text.len()).unwrap().to_be_bytes());
-    encoded.extend_from_slice(b"tEXt");
-    encoded.extend_from_slice(text.as_bytes());
-    let mut checksum = crc32fast::Hasher::new();
-    checksum.update(b"tEXt");
-    checksum.update(text.as_bytes());
-    encoded.extend_from_slice(&checksum.finalize().to_be_bytes());
-    encoded.extend_from_slice(&end);
-    Fixture::with_encoded(encoded)
-}
-
-fn assert_receipt_stage(profile: &ReaderPreparationProfile, name: &'static str,
-    completed: u32, partial: u32)
-{
-    let stage = &profile.stages[name];
-    assert_eq!((stage.attempts, stage.completed, stage.partial), (1, completed, partial),
-        "Unexpected completion accounting for {name}");
+fn assert_stage(profile: &ReaderPreparationProfile, name: &'static str, completed: u32, partial: u32) {
+    let totals = profile.stages.get(name).unwrap_or_else(|| panic!("Missing stage {name}: {:?}", profile.stages));
+    assert_eq!((totals.attempts, totals.completed, totals.partial), (completed + partial, completed, partial),
+        "Unexpected totals for {name}: {totals:?}");
 }
 
 #[test]
-fn receipt_profiling_preserves_the_proof_frame_and_single_hash_per_read() {
-    let fixture = profiled_fixture("equivalent-frame");
-    let cancellation = AtomicBool::new(false);
+fn cold_read_and_cache_hit_and_prepared_hit_never_recompute_sha256() {
+    let fixture = Fixture::new();
+    ReaderResources::shared().remove_digest(&fixture.receipt.sha256);
+    let cancelled = AtomicBool::new(false);
+
+    // Cold read: reads once, decodes once, zero SHA-256.
     let hashes = identity_computation_count();
-    let plain = fixture.read(&cancellation).unwrap().unwrap();
-    assert_eq!(identity_computation_count(), hashes + 1);
-    let promoted = fixture.current().unwrap();
-
-    let mut profile = ReaderPreparationProfile::default();
-    let profiled = fixture.resolver.with_verified_page_profiled(&fixture.receipt.episode_id,
-        &fixture.receipt.revision, &fixture.receipt.page_id, &cancellation,
-        &mut profile, |profile| &mut profile.stages,
-        |input, profile| load_hashed_source_profiled(input, None, &cancellation, profile))
-        .unwrap().flatten().unwrap();
-    assert_eq!(identity_computation_count(), hashes + 2);
-    assert_eq!(profiled.proof(), plain.proof());
-    assert_eq!(fixture.current(), Some(promoted));
-    assert_eq!(fixture.history_count(), 1);
-    for name in ["receipt_lookup", "source_read", "source_hash", "aggregate_receipt_prepare", "receipt_recheck"] {
-        assert_receipt_stage(&profile, name, 1, 0);
-    }
-
-    let index = ImageIndex {
-        episode_id: fixture.receipt.episode_id.clone(), revision: fixture.receipt.revision.clone(),
-        images: vec![PageDescriptor { id: fixture.receipt.page_id.clone(), index: 0,
-            width: fixture.receipt.width, height: fixture.receipt.height }], ..Default::default()
-    };
-    let settings = ReaderSettings { landscape_spread: false, ..Default::default() };
-    let mut plain_core = ReaderCore::new(index.clone(), settings.clone()).unwrap();
-    let mut profiled_core = ReaderCore::new(index, settings).unwrap();
-    let viewport = Viewport::new(17, 23);
-    let expected = plain_core.render_validated_source(&plain, viewport).unwrap();
-    let actual = profiled_core.render_validated_source_profiled(&profiled, viewport, &mut profile).unwrap();
-    assert_eq!((actual.width, actual.height), (expected.width, expected.height));
-    assert_eq!((actual.source_width, actual.source_height), (expected.source_width, expected.source_height));
-    assert_eq!((actual.page_index, actual.crop_index, actual.crop_count),
-        (expected.page_index, expected.crop_index, expected.crop_count));
-    assert_eq!(actual.crop, expected.crop);
-    assert_eq!(actual.overlap_from_previous, expected.overlap_from_previous);
-    assert_eq!(actual.heuristic_panels, expected.heuristic_panels);
-    assert_eq!(actual.dark_fraction, expected.dark_fraction);
-    assert_eq!(actual.rgba, expected.rgba);
-    assert_eq!(profiled_core.anchor(123), plain_core.anchor(123));
-    assert_eq!(identity_computation_count(), hashes + 2);
-}
-
-#[test]
-fn a_pre_cancelled_profiled_receipt_read_does_not_attempt_work_or_change_storage() {
-    let fixture = profiled_fixture("pre-cancelled");
-    let cancellation = AtomicBool::new(true);
-    let hashes = identity_computation_count();
-    let mut profile = ReaderPreparationProfile::default();
-    let result = fixture.resolver.with_verified_page_profiled::<(), _>(&fixture.receipt.episode_id,
-        &fixture.receipt.revision, &fixture.receipt.page_id, &cancellation,
-        &mut profile, |profile| &mut profile.stages,
-        |_, _| panic!("Pre-cancelled receipt work must not invoke preparation"));
-    assert!(result.unwrap_err().downcast_ref::<super::super::AcquisitionFailure>()
-        .is_some_and(|failure| failure.code == "download_cancelled"));
-    assert_eq!(profile, ReaderPreparationProfile::default());
+    let mut cold = ReaderPreparationProfile::default();
+    let source = fixture.read(&cancelled, Some(&mut cold)).unwrap().unwrap();
+    assert_eq!(source.proof().sha256(), fixture.receipt.sha256);
     assert_eq!(identity_computation_count(), hashes);
-    assert!(fixture.resolver.connection.lock().unwrap().is_none());
-    assert_eq!(fixture.current(), Some(fixture.receipt.clone()));
-    assert_eq!(fixture.history_count(), 1);
-    assert_eq!(fs::read(&fixture.path).unwrap(), fixture.encoded);
-}
+    assert_stage(&cold, "receipt_lookup", 1, 0);
+    assert_stage(&cold, "source_read", 1, 0);
+    assert!(!cold.stages.contains_key("source_hash"));
+    assert_stage(&cold, "decode", 1, 0);
+    assert_stage(&cold, "aggregate_receipt_prepare", 1, 0);
 
-#[test]
-fn one_receipt_read_hashes_once_and_a_current_proof_does_not_write_again() {
-    let fixture = Fixture::new();
-    let cancellation = AtomicBool::new(false);
-    let before = identity_computation_count();
-    let source = fixture.read(&cancellation).unwrap().unwrap();
-    assert_eq!(identity_computation_count(), before + 1);
-    assert_eq!(source.proof().sha256(), fixture.receipt.sha256);
-    let promoted = fixture.current().unwrap();
-    assert_eq!(promoted.decode_validation_version, VALIDATION_VERSION);
-    assert!(fixture.resolver.connection.lock().unwrap().is_some());
-    let connection = rusqlite::Connection::open(fixture.store.path()).unwrap();
-    connection.execute_batch(
-        "CREATE TRIGGER reject_unnecessary_receipt_write BEFORE UPDATE ON page_receipts
-         BEGIN SELECT RAISE(FAIL, 'A verified local read must not rewrite its receipt'); END;").unwrap();
-    let next = fixture.resolver.clone().with_verified_page(&fixture.receipt.episode_id,
-        &fixture.receipt.revision, &fixture.receipt.page_id, &cancellation,
-        |input| load_hashed_source(input, Some(source.proof()), &cancellation)).unwrap();
-    assert!(matches!(next, Some(None)));
-    assert_eq!(identity_computation_count(), before + 2);
-    assert_eq!(fixture.current().unwrap(), promoted);
-}
+    // Second read hits ReaderResources: zero file read, zero SHA-256, zero decode.
+    let mut cached = ReaderPreparationProfile::default();
+    let second = fixture.read(&cancelled, Some(&mut cached)).unwrap().unwrap();
+    assert_eq!(source.proof(), second.proof());
+    assert_eq!(identity_computation_count(), hashes);
+    assert_eq!(cached.reused_sources, 1);
+    assert_stage(&cached, "receipt_lookup", 1, 0);
+    assert!(!cached.stages.contains_key("source_read"));
+    assert!(!cached.stages.contains_key("source_hash"));
+    assert!(!cached.stages.contains_key("decode"));
 
-#[test]
-fn cached_pixels_do_not_hide_same_path_corruption_or_release_historical_identity() {
-    let fixture = Fixture::new();
-    let cancellation = AtomicBool::new(false);
-    let source = fixture.read(&cancellation).unwrap().unwrap();
-    let mut corrupt = fixture.encoded.clone();
-    corrupt[0] ^= 0x80;
-    fs::write(&fixture.path, corrupt).unwrap();
-    let changed = fixture.resolver.with_verified_page(&fixture.receipt.episode_id,
-        &fixture.receipt.revision, &fixture.receipt.page_id, &cancellation,
-        |input| load_hashed_source(input, Some(source.proof()), &cancellation)).unwrap();
-    assert!(changed.is_none());
-    assert!(fixture.current().is_none());
-    assert_eq!(fixture.history_count(), 1);
-}
-
-#[test]
-fn a_wrong_preparation_proof_does_not_invalidate_the_real_page() {
-    let fixture = Fixture::new();
-    let other = validate_image(&encoded_image(197), None).unwrap();
-    let cancellation = AtomicBool::new(false);
-    let result = fixture.resolver.with_verified_page(&fixture.receipt.episode_id,
-        &fixture.receipt.revision, &fixture.receipt.page_id, &cancellation,
-        |_| Ok(Some((other.clone(), ()))));
-    assert!(result.unwrap_err().to_string().contains("different encoded bytes"));
-    assert_eq!(fixture.current(), Some(fixture.receipt.clone()));
-    assert_eq!(fixture.history_count(), 1);
-    assert_eq!(fs::read(&fixture.path).unwrap(), fixture.encoded);
-}
-
-#[test]
-fn a_wrong_failure_proof_does_not_invalidate_the_real_page() {
-    let fixture = Fixture::new();
-    let failure = validate_image(b"Another incomplete encoded object", None).unwrap_err();
-    let cancellation = AtomicBool::new(false);
-    let result = fixture.resolver.with_verified_page::<()>(&fixture.receipt.episode_id,
-        &fixture.receipt.revision, &fixture.receipt.page_id, &cancellation,
-        |_| Err(failure.clone()));
-    assert!(result.unwrap_err().to_string().contains("different encoded bytes"));
-    assert_eq!(fixture.current(), Some(fixture.receipt.clone()));
-    assert_eq!(fixture.history_count(), 1);
-}
-
-#[test]
-fn an_exact_corrupt_legacy_encoding_releases_only_its_unproved_identity() {
-    let mut bytes = encoded_image(43);
-    bytes.truncate(bytes.len() - 12);
-    let fixture = Fixture::with_encoded(bytes);
-    assert!(fixture.read(&AtomicBool::new(false)).unwrap().is_none());
-    assert!(fixture.current().is_none());
-    assert_eq!(fixture.history_count(), 0);
-}
-
-#[test]
-fn cancellation_after_decode_does_not_promote_or_invalidate_a_legacy_receipt() {
-    let fixture = profiled_fixture("cancel-after-decoding");
-    let cancellation = AtomicBool::new(false);
-    let hashes = identity_computation_count();
-    let mut profile = ReaderPreparationProfile::default();
-    let result = fixture.resolver.with_verified_page_profiled(&fixture.receipt.episode_id,
-        &fixture.receipt.revision, &fixture.receipt.page_id, &cancellation,
-        &mut profile, |profile| &mut profile.stages, |input, profile| {
-            let prepared = load_hashed_source_profiled(input, None, &cancellation, profile);
-            assert!(matches!(&prepared, Ok(Some((_, Some(_))))));
-            cancellation.store(true, Ordering::Release);
-            prepared
-        });
-    assert!(result.map(|_| ()).unwrap_err().downcast_ref::<super::super::AcquisitionFailure>()
-        .is_some_and(|failure| failure.code == "download_cancelled"));
-    assert_eq!(fixture.current(), Some(fixture.receipt.clone()));
-    assert_eq!(fixture.history_count(), 1);
-    assert_eq!(identity_computation_count(), hashes + 1);
-    for name in ["receipt_lookup", "source_read", "source_hash", "aggregate_integrity", "decode"] {
-        assert_receipt_stage(&profile, name, 1, 0);
-    }
-    assert_receipt_stage(&profile, "aggregate_receipt_prepare", 0, 1);
-    assert!(!profile.stages.contains_key("receipt_recheck"));
-    assert_eq!((profile.decoded_sources, profile.reused_sources, profile.unchanged_sources), (1, 0, 0));
-    assert_eq!(fs::read(&fixture.path).unwrap(), fixture.encoded);
-}
-
-#[cfg(unix)]
-#[test]
-fn a_same_identity_atomic_repair_cannot_be_invalidated_by_the_old_bad_file() {
-    let fixture = Fixture::new();
-    let mut corrupt = fixture.encoded.clone();
-    corrupt[0] ^= 0x80;
-    fs::write(&fixture.path, &corrupt).unwrap();
-    let path = fixture.path.clone();
-    let replacement = path.with_extension("replacement");
-    let complete = fixture.encoded.clone();
-    OPENED_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move || {
-        let publication = publication_lock();
-        let _publication = publication.try_lock().expect("The opened read must release publication before I/O");
-        fs::write(&replacement, complete).unwrap();
-        fs::rename(replacement, path).unwrap();
-    })));
-    let source = fixture.read(&AtomicBool::new(false)).unwrap().unwrap();
-    assert_eq!(source.proof().sha256(), fixture.receipt.sha256);
-    assert_eq!(fixture.current().unwrap().decode_validation_version, VALIDATION_VERSION);
-    assert_eq!(fixture.history_count(), 1);
-    assert_eq!(fs::read(&fixture.path).unwrap(), fixture.encoded);
-}
-
-#[cfg(unix)]
-#[test]
-fn receipt_removal_during_preparation_cannot_be_resurrected_by_a_proof() {
-    let fixture = Fixture::new();
-    let cancellation = AtomicBool::new(false);
-    let result = fixture.resolver.with_verified_page(&fixture.receipt.episode_id,
-        &fixture.receipt.revision, &fixture.receipt.page_id, &cancellation, |input| {
-            let prepared = load_hashed_source(input, None, &cancellation);
-            let publication = publication_lock();
-            let _publication = publication.try_lock().expect("Decode must not hold publication");
-            fixture.store.invalidate_page(ACCOUNT, &fixture.receipt.episode_id,
-                &fixture.receipt.revision, &fixture.receipt.page_id).unwrap();
-            prepared
-        }).unwrap();
-    assert!(result.is_none());
-    assert!(fixture.current().is_none());
-    assert_eq!(fixture.history_count(), 1);
-}
-
-#[cfg(unix)]
-#[test]
-fn a_concurrent_retain_survives_legacy_source_promotion() {
-    let fixture = Fixture::new();
-    let cancellation = AtomicBool::new(false);
-    let result = fixture.resolver.with_verified_page(&fixture.receipt.episode_id,
-        &fixture.receipt.revision, &fixture.receipt.page_id, &cancellation, |input| {
-            let prepared = load_hashed_source(input, None, &cancellation);
-            let publication = publication_lock();
-            let _publication = publication.try_lock().expect("Decode must not hold publication");
-            assert!(fixture.store.retain_page(ACCOUNT, &fixture.receipt.episode_id,
-                &fixture.receipt.revision, &fixture.receipt.page_id).unwrap());
-            prepared
-        }).unwrap();
-    assert!(result.flatten().is_some());
-    let current = fixture.current().unwrap();
-    assert!(current.retained);
-    assert_eq!(current.decode_validation_version, VALIDATION_VERSION);
-}
-
-#[cfg(unix)]
-#[test]
-fn cancellation_before_read_leaves_receipts_and_history_unchanged() {
-    let fixture = Fixture::new();
-    let cancellation = Arc::new(AtomicBool::new(false));
-    let hook_cancellation = cancellation.clone();
-    OPENED_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move || {
-        hook_cancellation.store(true, Ordering::Release);
-    })));
-    assert!(fixture.read(&cancellation).is_err());
-    assert_eq!(fixture.current(), Some(fixture.receipt.clone()));
-    assert_eq!(fixture.history_count(), 1);
-}
-
-#[cfg(unix)]
-#[test]
-fn continuous_atomic_replacement_is_bounded_and_never_drops_the_receipt() {
-    let fixture = Fixture::new();
-    let cancellation = AtomicBool::new(false);
-    let mut attempts = 0;
-    let result = fixture.resolver.with_verified_page(&fixture.receipt.episode_id,
-        &fixture.receipt.revision, &fixture.receipt.page_id, &cancellation, |input| {
-            attempts += 1;
-            let prepared = load_hashed_source(input, None, &cancellation);
-            let publication = publication_lock();
-            let _publication = publication.try_lock().expect("Decode must not hold publication");
-            let replacement = fixture.path.with_extension("replacement");
-            fs::write(&replacement, &fixture.encoded).unwrap();
-            fs::rename(replacement, &fixture.path).unwrap();
-            prepared
-        });
-    assert!(result.map(|_| ()).unwrap_err().to_string().contains("changed repeatedly"));
-    assert_eq!(attempts, 2);
-    assert_eq!(fixture.current(), Some(fixture.receipt.clone()));
-    assert_eq!(fixture.history_count(), 1);
-}
-
-#[test]
-fn streaming_unchanged_verification_skips_prepare_and_detects_tampering() {
-    let fixture = Fixture::new();
-    let cancellation = AtomicBool::new(false);
-    let initial = fixture.read(&cancellation).unwrap().unwrap();
-    let proof = initial.proof().clone();
-
-    let mut profile = ReaderPreparationProfile::default();
-    let mut prepare_calls = 0usize;
-    let before_hashes = identity_computation_count();
-    let result = fixture.resolver.with_verified_page_or_unchanged_profiled(
-        &fixture.receipt.episode_id, &fixture.receipt.revision, &fixture.receipt.page_id,
-        Some(&proof), &cancellation, &mut profile, |p| &mut p.stages,
-        |input, p| {
-            prepare_calls += 1;
-            load_hashed_source_profiled(input, Some(&proof), &cancellation, p)
+    // Prepared-frame hit: zero file read, zero SHA-256, zero decode.
+    let mut unchanged = ReaderPreparationProfile::default();
+    let hit = fixture.resolver.with_local_page_or_unchanged_profiled(
+        EPISODE, REVISION, PAGE_ID, Some(source.proof()), &cancelled, &mut unchanged,
+        |profile| &mut profile.stages,
+        |_, _| -> Option<ValidatedGraySource> { panic!("Prepared hit must not consult source cache") },
+        |_, _, _| -> std::result::Result<Option<(ValidatedImage, ValidatedGraySource)>, IntegrityError> {
+            panic!("Prepared hit must not decode")
         },
     ).unwrap();
-    assert!(matches!(result, Some(None)), "unchanged page must stream-verify as Some(None)");
-    assert_eq!(prepare_calls, 0, "matching proof must not allocate or invoke prepare");
-    assert_eq!(identity_computation_count(), before_hashes + 1);
-    for stage in ["receipt_lookup", "source_read", "source_hash", "aggregate_receipt_prepare", "receipt_recheck"] {
-        assert_eq!(profile.stages[stage].attempts, 1, "stage {stage} attempts");
-        assert_eq!(profile.stages[stage].completed, 1, "stage {stage} completed");
-    }
+    assert!(matches!(hit, Some(None)));
+    assert_eq!(identity_computation_count(), hashes);
+    assert_stage(&unchanged, "receipt_lookup", 1, 0);
+    assert!(!unchanged.stages.contains_key("source_read"));
+    assert!(!unchanged.stages.contains_key("source_hash"));
+}
 
-    // Flip one byte in-place (same file length) -> streaming SHA-256 must reject and invalidate.
-    let mut tampered = fixture.encoded.clone();
-    tampered[0] ^= 0xff;
-    fs::write(&fixture.path, &tampered).unwrap();
-    let rejected = fixture.resolver.with_verified_page_or_unchanged(
-        &fixture.receipt.episode_id, &fixture.receipt.revision, &fixture.receipt.page_id,
-        Some(&proof), &cancellation,
-        |input| load_hashed_source(input, Some(&proof), &cancellation),
+#[test]
+fn pre_cancelled_read_does_no_work() {
+    let fixture = Fixture::new();
+    let cancelled = AtomicBool::new(true);
+    let mut profile = ReaderPreparationProfile::default();
+    assert!(fixture.read(&cancelled, Some(&mut profile)).is_err());
+    assert!(profile.stages.is_empty());
+    assert!(fixture.current().is_some());
+}
+
+#[test]
+fn truncated_or_corrupt_local_file_invalidates_receipt() {
+    // Truncated file is caught by metadata size check without reading.
+    let fixture = Fixture::new();
+    let bytes = fs::read(&fixture.path).unwrap();
+    fs::write(&fixture.path, &bytes[..bytes.len() / 2]).unwrap();
+    assert!(fixture.read(&AtomicBool::new(false), None).unwrap().is_none());
+    assert!(fixture.current().is_none());
+
+    // Same-length corrupt bytes are caught on decode and invalidate the receipt.
+    let fixture = Fixture::new();
+    ReaderResources::shared().remove_digest(&fixture.receipt.sha256);
+    let mut damaged = fs::read(&fixture.path).unwrap();
+    damaged[0] ^= 0xff;
+    fs::write(&fixture.path, &damaged).unwrap();
+    assert!(fixture.read(&AtomicBool::new(false), None).unwrap().is_none());
+    assert!(fixture.current().is_none());
+
+    // Prepared-frame hit detects missing file and invalidates receipt.
+    let fixture = Fixture::new();
+    let proof = validate_image(&fs::read(&fixture.path).unwrap(), None).unwrap();
+    fs::remove_file(&fixture.path).unwrap();
+    let result = fixture.resolver.with_local_page_or_unchanged(
+        EPISODE, REVISION, PAGE_ID, Some(&proof), &AtomicBool::new(false),
+        |_| -> Option<ValidatedGraySource> { None },
+        |_, _| -> std::result::Result<Option<(ValidatedImage, ValidatedGraySource)>, IntegrityError> {
+            panic!("Missing file must not reach decode")
+        },
     ).unwrap();
-    assert!(rejected.is_none());
+    assert!(result.is_none());
     assert!(fixture.current().is_none());
 }

@@ -1,7 +1,7 @@
 use super::*;
 
 fn cache_for(bytes: &[u8]) -> SigningAssetCache {
-    SigningAssetCache::new(&format!("{:x}", Sha256::digest(bytes)))
+    SigningAssetCache::new(&sha256_hex(bytes))
 }
 
 #[test]

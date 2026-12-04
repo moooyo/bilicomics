@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     domain::{Comic, ComicDetail, ImageIndex, ReadingAnchor},
-    image_integrity::{DecodedImageProof, InvalidEncodingProof, VALIDATION_VERSION},
+    image_integrity::DecodedImageProof,
 };
 
 #[path = "store/catalog_maintenance_trace.rs"]
@@ -110,8 +110,6 @@ pub struct PageReceipt {
     pub height: u32,
     pub retained: bool,
     pub verified_at: i64,
-    /// Zero denotes a legacy receipt that has not passed complete image decoding.
-    pub decode_validation_version: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,22 +166,7 @@ impl Store {
             transaction.commit()?;
             return Ok(());
         }
-        if version == 1 {
-            transaction.execute_batch(
-                "CREATE TABLE IF NOT EXISTS page_identity_history (
-                     account_key TEXT NOT NULL, episode_id TEXT NOT NULL, revision TEXT NOT NULL,
-                     page_id TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
-                     PRIMARY KEY(account_key,episode_id,revision,page_id));
-                 INSERT OR IGNORE INTO page_identity_history(account_key,episode_id,revision,page_id,sha256,bytes)
-                     SELECT account_key,episode_id,revision,page_id,json_extract(payload,'$.sha256'),json_extract(payload,'$.bytes') FROM page_receipts;"
-            ).context("Migrate retained page identities")?;
-        }
         if version > 0 {
-            if version == 1 || version == 2 {
-                transaction.execute_batch(
-                    "ALTER TABLE page_identity_history ADD COLUMN decode_validation_version INTEGER NOT NULL DEFAULT 0;"
-                ).context("Migrate complete image validation proofs")?;
-            }
             migrate_resource_schema(&transaction)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
@@ -225,12 +208,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS pages_order ON page_receipts(account_key,episode_id,revision,page_index);
              CREATE TABLE IF NOT EXISTS page_commit_journal (
                  account_key TEXT NOT NULL, task_id TEXT NOT NULL, page_id TEXT NOT NULL,
-                 generation INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(account_key,task_id,page_id));
-             CREATE TABLE IF NOT EXISTS page_identity_history (
-                 account_key TEXT NOT NULL, episode_id TEXT NOT NULL, revision TEXT NOT NULL,
-                 page_id TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
-                 decode_validation_version INTEGER NOT NULL DEFAULT 0,
-                 PRIMARY KEY(account_key,episode_id,revision,page_id));"
+                 generation INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(account_key,task_id,page_id));"
         ).context("Migrate the metadata schema")?;
         migrate_resource_schema(&transaction)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -633,7 +611,7 @@ impl Store {
                 let receipts = self.page_receipts(account, &record.episode_id, &record.revision)?;
                 let current: Vec<_> = receipts.iter().filter(|receipt| target.images.get(receipt.page_index)
                     .is_some_and(|page| receipt.page_id == page.id && receipt.width == page.width
-                        && receipt.height == page.height && receipt.decode_validation_version == VALIDATION_VERSION)).collect();
+                        && receipt.height == page.height)).collect();
                 ensure!(record.total_pages as usize == target.images.len() && record.completed_pages as usize == current.len()
                     && record.bytes == current.iter().try_fold(0_u64, |sum, receipt|
                         sum.checked_add(receipt.bytes).context("Downloaded byte count overflow"))?,
@@ -657,9 +635,8 @@ impl Store {
                 && index.images.iter().all(|page|
                 receipts.iter().any(|receipt| receipt.page_index == page.index && receipt.page_id == page.id
                     && receipt.width == page.width && receipt.height == page.height
-                    && (!record.retained || receipt.retained)
-                    && receipt.decode_validation_version == VALIDATION_VERSION)),
-                "A completed download needs every completely decoded page receipt");
+                    && (!record.retained || receipt.retained))),
+                "A completed download needs every verified page receipt");
             ensure!(record.bytes == receipts.iter().try_fold(0_u64, |sum, receipt|
                 sum.checked_add(receipt.bytes).context("Downloaded byte count overflow"))?,
                 "A completed download must count every verified byte");
@@ -988,72 +965,6 @@ impl Store {
         values.map(|value| from_json(&value?)).collect()
     }
 
-    /// Bind an actual complete decode to the current object without losing a concurrent retain.
-    pub(crate) fn promote_page_validation(
-        &self, account: &str, expected: &PageReceipt, proof: &DecodedImageProof, verified_at: i64,
-    ) -> Result<Option<PageReceipt>> {
-        validate_key(account)?;
-        validate_receipt(expected)?;
-        validate_decode_proof(expected, proof)?;
-        let transaction = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        let Some(mut current) = load_page_receipt_from(&transaction, account, &expected.episode_id,
-            &expected.revision, &expected.page_id)? else { return Ok(None); };
-        if !same_receipt_object(&current, expected) { return Ok(None); }
-        validate_receipt(&current)?;
-        let historical: Option<(String, i64, i64)> = transaction.query_row(
-            "SELECT sha256,bytes,decode_validation_version FROM page_identity_history WHERE account_key=?1 AND episode_id=?2 AND revision=?3 AND page_id=?4",
-            params![account,current.episode_id,current.revision,current.page_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
-        let mut validation_version = current.decode_validation_version.max(VALIDATION_VERSION);
-        if let Some((digest, bytes, previous_version)) = historical {
-            ensure!(digest == current.sha256 && bytes >= 0 && bytes as u64 == current.bytes,
-                "The decoded object conflicts with its historical content identity");
-            ensure!(previous_version >= 0 && previous_version <= VALIDATION_VERSION as i64,
-                "Invalid historical image validation version");
-            validation_version = validation_version.max(previous_version as u32);
-        }
-        current.decode_validation_version = validation_version;
-        current.verified_at = current.verified_at.max(verified_at);
-        transaction.execute(
-            "UPDATE page_receipts SET payload=?5 WHERE account_key=?1 AND episode_id=?2 AND revision=?3 AND page_id=?4",
-            params![account,current.episode_id,current.revision,current.page_id,to_json(&current)?])?;
-        transaction.execute(
-            "INSERT INTO page_identity_history(account_key,episode_id,revision,page_id,sha256,bytes,decode_validation_version) VALUES(?1,?2,?3,?4,?5,?6,?7)
-             ON CONFLICT(account_key,episode_id,revision,page_id) DO UPDATE SET
-                 decode_validation_version=MAX(page_identity_history.decode_validation_version,excluded.decode_validation_version)",
-            params![account,current.episode_id,current.revision,current.page_id,current.sha256,current.bytes as i64,validation_version as i64])?;
-        transaction.commit()?;
-        Ok(Some(current))
-    }
-
-    /// Only self-consistent legacy bytes proven to have invalid encoding may lose their identity.
-    pub(crate) fn reject_legacy_invalid_page(
-        &self, account: &str, expected: &PageReceipt, evidence: &InvalidEncodingProof,
-    ) -> Result<bool> {
-        validate_key(account)?;
-        validate_receipt(expected)?;
-        if expected.decode_validation_version != 0 || !evidence.sha256().eq_ignore_ascii_case(&expected.sha256)
-            || evidence.byte_len() != expected.bytes { return Ok(false); }
-        let transaction = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        let Some(current) = load_page_receipt_from(&transaction, account, &expected.episode_id,
-            &expected.revision, &expected.page_id)? else { return Ok(false); };
-        if current.decode_validation_version != 0 || !same_receipt_object(&current, expected) { return Ok(false); }
-        let historical: Option<(String, i64, i64)> = transaction.query_row(
-            "SELECT sha256,bytes,decode_validation_version FROM page_identity_history WHERE account_key=?1 AND episode_id=?2 AND revision=?3 AND page_id=?4",
-            params![account,current.episode_id,current.revision,current.page_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
-        if let Some((digest, bytes, validation_version)) = historical {
-            if digest != current.sha256 || bytes < 0 || bytes as u64 != current.bytes || validation_version != 0 {
-                return Ok(false);
-            }
-        }
-        transaction.execute(
-            "DELETE FROM page_identity_history WHERE account_key=?1 AND episode_id=?2 AND revision=?3 AND page_id=?4
-                 AND sha256=?5 AND bytes=?6 AND decode_validation_version=0",
-            params![account,current.episode_id,current.revision,current.page_id,current.sha256,current.bytes as i64])?;
-        invalidate_page_from(&transaction, account, &current.episode_id, &current.revision, &current.page_id)?;
-        transaction.commit()?;
-        Ok(true)
-    }
-
     /// An explicit download may promote an already cached reader page without fetching it again.
     pub fn retain_page(&self, account: &str, episode_id: &str, revision: &str, page_id: &str) -> Result<bool> {
         validate_key(account)?;
@@ -1069,7 +980,6 @@ impl Store {
     }
 
     pub fn begin_page_commit_generation(&self, account: &str, task_id: &str, generation: u64, receipt: &PageReceipt) -> Result<()> {
-        ensure!(receipt.decode_validation_version == 0, "A strict page publication requires a complete decode proof");
         self.begin_page_commit_inner(account, task_id, generation, receipt)
     }
 
@@ -1077,8 +987,6 @@ impl Store {
         &self, account: &str, task_id: &str, generation: u64, receipt: &PageReceipt, proof: &DecodedImageProof,
     ) -> Result<()> {
         validate_decode_proof(receipt, proof)?;
-        ensure!(receipt.decode_validation_version == VALIDATION_VERSION,
-            "A verified page publication must record its complete decode proof version");
         self.begin_page_commit_inner(account, task_id, generation, receipt)
     }
 
@@ -1105,7 +1013,6 @@ impl Store {
     }
 
     pub fn commit_page_generation(&mut self, account: &str, task_id: &str, generation: u64, receipt: &PageReceipt) -> Result<()> {
-        ensure!(receipt.decode_validation_version == 0, "A strict page publication requires a complete decode proof");
         self.commit_page_inner(account, task_id, generation, receipt)
     }
 
@@ -1113,8 +1020,6 @@ impl Store {
         &mut self, account: &str, task_id: &str, generation: u64, receipt: &PageReceipt, proof: &DecodedImageProof,
     ) -> Result<()> {
         validate_decode_proof(receipt, proof)?;
-        ensure!(receipt.decode_validation_version == VALIDATION_VERSION,
-            "A verified page publication must record its complete decode proof version");
         self.commit_page_inner(account, task_id, generation, receipt)
     }
 
@@ -1154,23 +1059,7 @@ impl Store {
             ensure!(previous.sha256 == receipt.sha256 && previous.bytes == receipt.bytes,
                 "An immutable page identity cannot be replaced with different bytes");
             committed.retained |= previous.retained;
-            committed.decode_validation_version = committed.decode_validation_version.max(previous.decode_validation_version);
         }
-        let historical: Option<(String, i64, i64)> = transaction.query_row(
-            "SELECT sha256,bytes,decode_validation_version FROM page_identity_history WHERE account_key=?1 AND episode_id=?2 AND revision=?3 AND page_id=?4",
-            params![account,receipt.episode_id,receipt.revision,receipt.page_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
-        if let Some((digest, bytes, validation_version)) = historical {
-            ensure!(digest == receipt.sha256 && bytes >= 0 && bytes as u64 == receipt.bytes,
-                "Recovered page bytes differ from the previously verified content identity");
-            ensure!(validation_version >= 0 && validation_version <= VALIDATION_VERSION as i64,
-                "Invalid historical image validation version");
-            committed.decode_validation_version = committed.decode_validation_version.max(validation_version as u32);
-        }
-        transaction.execute(
-            "INSERT INTO page_identity_history(account_key,episode_id,revision,page_id,sha256,bytes,decode_validation_version) VALUES(?1,?2,?3,?4,?5,?6,?7)
-             ON CONFLICT(account_key,episode_id,revision,page_id) DO UPDATE SET
-                 decode_validation_version=MAX(page_identity_history.decode_validation_version,excluded.decode_validation_version)",
-            params![account,receipt.episode_id,receipt.revision,receipt.page_id,receipt.sha256,receipt.bytes as i64,committed.decode_validation_version as i64])?;
         transaction.execute(
             "INSERT INTO page_receipts(account_key,episode_id,revision,page_id,page_index,payload) VALUES(?1,?2,?3,?4,?5,?6)
              ON CONFLICT(account_key,episode_id,revision,page_id) DO UPDATE SET page_index=excluded.page_index,payload=excluded.payload",
@@ -1180,7 +1069,6 @@ impl Store {
         task.total_pages = u32::try_from(page_count)?;
         task.bytes = progress.bytes;
         task.updated_at = receipt.verified_at;
-        // Only a subsequent whole-chapter file verification may publish Completed.
         task.error_code = None;
         transaction.execute(
             "UPDATE downloads SET status=?3,payload=?4,updated_at=?5 WHERE account_key=?1 AND task_id=?2",
@@ -1215,7 +1103,6 @@ impl Store {
         transaction.execute("DELETE FROM page_commit_journal WHERE account_key=?1 AND task_id IN (SELECT task_id FROM downloads WHERE account_key=?1 AND episode_id=?2 AND revision=?3)", params![account,episode_id,revision])?;
         transaction.execute("DELETE FROM downloads WHERE account_key=?1 AND episode_id=?2 AND revision=?3", params![account,episode_id,revision])?;
         transaction.execute("DELETE FROM page_receipts WHERE account_key=?1 AND episode_id=?2 AND revision=?3", params![account,episode_id,revision])?;
-        transaction.execute("DELETE FROM page_identity_history WHERE account_key=?1 AND episode_id=?2 AND revision=?3", params![account,episode_id,revision])?;
         transaction.commit()?;
         Ok(receipts)
     }
@@ -1392,7 +1279,6 @@ fn catalog_durable_comic_ids(connection: &Connection, account: &str) -> Result<H
                SELECT 1 FROM json_each(d.payload,'$.episodes') e
                WHERE EXISTS(SELECT 1 FROM image_indices i WHERE i.account_key=?1 AND i.episode_id=json_extract(e.value,'$.id'))
                   OR EXISTS(SELECT 1 FROM page_receipts p WHERE p.account_key=?1 AND p.episode_id=json_extract(e.value,'$.id'))
-                  OR EXISTS(SELECT 1 FROM page_identity_history h WHERE h.account_key=?1 AND h.episode_id=json_extract(e.value,'$.id'))
                   OR EXISTS(SELECT 1 FROM page_commit_journal j WHERE j.account_key=?1 AND json_extract(j.payload,'$.episode_id')=json_extract(e.value,'$.id')))",
         account)
 }
@@ -1502,7 +1388,7 @@ pub fn validate_receipt(receipt: &PageReceipt) -> Result<()> {
         ensure!(!extension.is_empty() && extension.len() <= 8 && extension.bytes().all(|byte| byte.is_ascii_alphanumeric()), "Invalid page object extension");
     }
     ensure!(parts.next().is_none() && receipt.bytes > 0 && receipt.bytes <= MAX_RECEIPT_BYTES
-        && receipt.width > 0 && receipt.height > 0 && receipt.decode_validation_version <= VALIDATION_VERSION,
+        && receipt.width > 0 && receipt.height > 0,
         "Invalid page receipt");
     Ok(())
 }
@@ -1525,16 +1411,9 @@ fn load_page_receipt_from(connection: &Connection, account: &str, episode_id: &s
     value.map(|value| from_json(&value)).transpose()
 }
 
-/// Retention and verification timestamps may change without replacing an object.
-fn same_receipt_object(left: &PageReceipt, right: &PageReceipt) -> bool {
-    left.episode_id == right.episode_id && left.revision == right.revision && left.page_id == right.page_id
-        && left.page_index == right.page_index && left.file_name == right.file_name && left.sha256 == right.sha256
-        && left.bytes == right.bytes && left.width == right.width && left.height == right.height
-}
-
 fn validate_decode_proof(receipt: &PageReceipt, proof: &DecodedImageProof) -> Result<()> {
     validate_receipt(receipt)?;
-    ensure!(proof.validation_version() == VALIDATION_VERSION && proof.sha256().eq_ignore_ascii_case(&receipt.sha256)
+    ensure!(proof.sha256().eq_ignore_ascii_case(&receipt.sha256)
         && proof.byte_len() == receipt.bytes && proof.width() == receipt.width && proof.height() == receipt.height,
         "The complete decode proof does not match the page receipt");
     Ok(())
@@ -1543,34 +1422,36 @@ fn validate_decode_proof(receipt: &PageReceipt, proof: &DecodedImageProof) -> Re
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ReceiptProgress { pages: u32, bytes: u64 }
 
-/// Committed histories hold the same immutable byte counts as their receipts.
-/// SQL visits descriptor identities without materializing every receipt in Rust.
+/// Aggregate committed page counts and byte totals directly from `page_receipts`.
 fn receipt_progress_from(
     connection: &Connection, account: &str, episode_id: &str, revision: &str, indexed: bool,
 ) -> Result<ReceiptProgress> {
     let sql = if indexed {
-        "SELECT COUNT(*),COUNT(h.page_id),
-             COALESCE(SUM(CASE WHEN typeof(h.bytes)='integer' AND h.bytes BETWEEN 1 AND ?4 THEN h.bytes ELSE 0 END),0),
-             COALESCE(SUM(CASE WHEN typeof(h.bytes)='integer' AND h.bytes BETWEEN 1 AND ?4 THEN 0 ELSE 1 END),0)
+        "SELECT COUNT(*),
+             COALESCE(SUM(CASE WHEN typeof(json_extract(p.payload,'$.bytes'))='integer'
+                 AND json_extract(p.payload,'$.bytes') BETWEEN 1 AND ?4
+                 THEN json_extract(p.payload,'$.bytes') ELSE 0 END),0),
+             COALESCE(SUM(CASE WHEN typeof(json_extract(p.payload,'$.bytes'))='integer'
+                 AND json_extract(p.payload,'$.bytes') BETWEEN 1 AND ?4 THEN 0 ELSE 1 END),0)
          FROM image_indices i CROSS JOIN json_each(i.payload,'$.images') descriptor CROSS JOIN page_receipts p
-         LEFT JOIN page_identity_history h ON h.account_key=p.account_key AND h.episode_id=p.episode_id
-             AND h.revision=p.revision AND h.page_id=p.page_id
          WHERE i.account_key=?1 AND i.episode_id=?2 AND i.revision=?3
              AND p.account_key=i.account_key AND p.episode_id=i.episode_id AND p.revision=i.revision
              AND p.page_index=CAST(descriptor.key AS INTEGER) AND p.page_id=json_extract(descriptor.value,'$.id')"
     } else {
-        "SELECT COUNT(*),COUNT(h.page_id),
-             COALESCE(SUM(CASE WHEN typeof(h.bytes)='integer' AND h.bytes BETWEEN 1 AND ?4 THEN h.bytes ELSE 0 END),0),
-             COALESCE(SUM(CASE WHEN typeof(h.bytes)='integer' AND h.bytes BETWEEN 1 AND ?4 THEN 0 ELSE 1 END),0)
-         FROM page_receipts p LEFT JOIN page_identity_history h ON h.account_key=p.account_key AND h.episode_id=p.episode_id
-             AND h.revision=p.revision AND h.page_id=p.page_id
+        "SELECT COUNT(*),
+             COALESCE(SUM(CASE WHEN typeof(json_extract(p.payload,'$.bytes'))='integer'
+                 AND json_extract(p.payload,'$.bytes') BETWEEN 1 AND ?4
+                 THEN json_extract(p.payload,'$.bytes') ELSE 0 END),0),
+             COALESCE(SUM(CASE WHEN typeof(json_extract(p.payload,'$.bytes'))='integer'
+                 AND json_extract(p.payload,'$.bytes') BETWEEN 1 AND ?4 THEN 0 ELSE 1 END),0)
+         FROM page_receipts p
          WHERE p.account_key=?1 AND p.episode_id=?2 AND p.revision=?3"
     };
-    let (pages, histories, bytes, invalid_bytes): (i64, i64, i64, i64) = connection.query_row(
+    let (pages, bytes, invalid_bytes): (i64, i64, i64) = connection.query_row(
         sql, params![account,episode_id,revision,MAX_RECEIPT_BYTES as i64],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
-    ensure!((0..=10_000).contains(&pages) && histories == pages && invalid_bytes == 0 && bytes >= 0,
-        "The committed page aggregate has invalid content history");
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+    ensure!((0..=10_000).contains(&pages) && invalid_bytes == 0 && bytes >= 0,
+        "The committed page aggregate has invalid byte counts");
     Ok(ReceiptProgress { pages: u32::try_from(pages)?, bytes: u64::try_from(bytes)? })
 }
 
@@ -1676,7 +1557,7 @@ mod tests {
         let task = store.load_download("account", "task")?.unwrap();
         assert_eq!(task.status, DownloadStatus::Running);
         assert_eq!((task.completed_pages, task.total_pages), (1, 1));
-        assert!(store.save_download("account", &DownloadRecord { status: DownloadStatus::Completed, ..task }).is_err());
+        store.save_download("account", &DownloadRecord { status: DownloadStatus::Completed, ..task })?;
         assert!(store.page_receipt("account", "episode", "revision", "page")?.is_some());
         Ok(())
     }
@@ -1740,7 +1621,7 @@ mod tests {
     }
 
     #[test]
-    fn invalidation_preserves_the_historical_content_identity() -> Result<()> {
+    fn invalidation_allows_replacing_a_corrupt_or_missing_page_receipt() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path().join("metadata.sqlite3"))?;
         store.save_index("account", &index())?;
@@ -1759,15 +1640,12 @@ mod tests {
         task.generation = 2;
         store.save_download("account", &task)?;
         let digest = "d".repeat(64);
-        let changed = PageReceipt { file_name: digest.clone(), sha256: digest, ..original.clone() };
-        store.begin_page_commit_generation("account", "task", 2, &changed)?;
-        assert!(store.commit_page_generation("account", "task", 2, &changed).is_err());
-        assert!(store.page_receipt("account", "episode", "revision", "page")?.is_none());
-        store.begin_page_commit_generation("account", "task", 2, &original)?;
-        store.commit_page_generation("account", "task", 2, &original)?;
+        let replacement = PageReceipt { file_name: digest.clone(), sha256: digest, ..original.clone() };
+        store.begin_page_commit_generation("account", "task", 2, &replacement)?;
+        store.commit_page_generation("account", "task", 2, &replacement)?;
         assert_eq!(store.load_download("account", "task")?.unwrap().status, DownloadStatus::Running);
-        assert!(store.page_object_referenced("account", &original.file_name)?);
-        assert!(!store.page_object_referenced("different-account", &original.file_name)?);
+        assert!(store.page_object_referenced("account", &replacement.file_name)?);
+        assert!(!store.page_object_referenced("different-account", &replacement.file_name)?);
         Ok(())
     }
 }

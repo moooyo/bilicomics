@@ -60,6 +60,7 @@ pub struct VerifiedImage {
     pub format: String,
     pub sha256: String,
     pub verification: &'static str,
+    pub(crate) proof: Option<crate::image_integrity::ValidatedImage>,
 }
 
 impl std::fmt::Debug for VerifiedImage {

@@ -1,8 +1,8 @@
 use super::{AuthSession, ErrorKind, Result, SessionFile, SourceError};
 use super::crypto::{NativeCrypto, ProtocolCrypto, RequestContext};
 use super::transport::{HttpRequest, HttpResponse, ReqwestTransport, Transport, check_status};
+use crate::image_integrity::sha256_hex;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
 
@@ -467,7 +467,7 @@ impl BiliClient {
             struct Temporary(PathBuf);
             impl Drop for Temporary { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
             if cancel.is_cancelled() { return Err(SourceError::new(ErrorKind::Cancelled, "source_work_cancelled")); }
-            if format!("{:x}", Sha256::digest(&bytes)) != SIGNING_SHA256 {
+            if sha256_hex(&bytes) != SIGNING_SHA256 {
                 return Err(SourceError::capability("signing_asset_integrity_failed"));
             }
             if cancel.is_cancelled() { return Err(SourceError::new(ErrorKind::Cancelled, "source_work_cancelled")); }

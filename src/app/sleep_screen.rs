@@ -353,17 +353,10 @@ impl App {
             }
             worker_token.check()?;
             let Some(encoded) = encoded else { return Ok(None); };
-            let measured = worker_token.trace.map(|_| crate::performance::Span::start());
-            let checked = crate::image_integrity::validate_image_cancellable(&encoded, Some(480 * 640),
-                &|| worker_token.is_cancelled())?.context("Sleep thumbnail validation cancelled")?;
-            anyhow::ensure!(checked.width() <= 480 && checked.height() <= 640,
+            let prepared = decode_cover_cancellable(encoded, &|| worker_token.check(), worker_token.trace)?;
+            anyhow::ensure!(prepared.width <= 480 && prepared.height <= 640,
                 "Cached sleep thumbnail exceeds its prepared pixel budget");
-            if let (Some(trace), Some(measured)) = (worker_token.trace, measured) {
-                trace.record("thumbnail_verify", &measured.finish());
-            }
-            worker_token.check()?;
-            decode_cover_cancellable(encoded, &|| worker_token.check(), worker_token.trace)
-                .map(|prepared| Some(PreparedLocalCover::Thumbnail(prepared)))
+            Ok(Some(PreparedLocalCover::Thumbnail(prepared)))
         }, move |app, result| {
             if !app.complete_sleep_cover_preparation(&identity, &callback_token) { return; }
             match result {

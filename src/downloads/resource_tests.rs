@@ -53,7 +53,7 @@ impl PreparedPageBatch for ResourceBatch {
             let permit = self.state.gate.acquire().await
                 .map_err(|_| AcquisitionFailure::new("resource_fixture_gate_closed", false))?;
             permit.forget();
-            Ok(AcquiredPage { bytes: self.state.bytes[page_index].clone(), width: 8, height: 12, sha256: None })
+            Ok(AcquiredPage { bytes: self.state.bytes[page_index].clone(), width: 8, height: 12, sha256: None, proof: None })
         })
     }
 }
@@ -436,7 +436,7 @@ fn packet_cancellation_is_checked_before_decode_and_is_never_corrupt_evidence() 
         if checks.fetch_add(1, Ordering::SeqCst) == 0 { Ok(()) } else { Err(cancelled().into()) }
     };
     let failure = verify_packet(AcquiredPage { bytes: b"not an image".to_vec(),
-        width: 0, height: 0, sha256: None }, Some(&check)).err().expect("The packet must be cancelled");
+        width: 0, height: 0, sha256: None, proof: None }, Some(&check)).err().expect("The packet must be cancelled");
     assert_eq!(failure.code, "download_cancelled");
     assert!(!failure.retryable);
 }

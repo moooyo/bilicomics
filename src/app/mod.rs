@@ -1012,8 +1012,7 @@ pub(super) fn display_order(order: f64) -> String {
 pub(super) fn now() -> i64 { chrono::Utc::now().timestamp() }
 pub(super) fn load_image(path: &Path) -> slint::Image { slint::Image::load_from_path(path).unwrap_or_default() }
 pub(super) fn hex_digest(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    crate::image_integrity::sha256_hex(bytes)
 }
 
 fn demo_clock(route: &str) -> &'static str {

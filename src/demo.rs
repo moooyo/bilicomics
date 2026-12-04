@@ -12,11 +12,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use ring::digest::{Context as Sha256Context, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::domain::{Comic, ComicDetail, Episode, EpisodeAccess, ImageIndex, PageDescriptor};
+use crate::image_integrity::{format_sha256_hex, sha256_hex};
 
 include!(concat!(env!("OUT_DIR"), "/demo_assets.rs"));
 
@@ -195,13 +196,13 @@ pub fn load(data_dir: &Path) -> Result<DemoData> {
                     templates.iter().find(|template| template.number == number)
                         .unwrap_or(&templates[0])
                 } else { &templates[0] };
-                let mut identity = Sha256::new();
+                let mut identity = Sha256Context::new(&SHA256);
                 identity.update(b"bilicomics-design-page-v1\0");
                 identity.update(episode.id.as_bytes());
-                identity.update([0]);
-                identity.update(position.to_le_bytes());
+                identity.update(&[0]);
+                identity.update(&position.to_le_bytes());
                 identity.update(template.digest.as_bytes());
-                let page_id = format!("{:x}", identity.finalize());
+                let page_id = format_sha256_hex(identity.finish().as_ref());
                 images.push(PageDescriptor { id: page_id.clone(), index: position as usize,
                     width: template.width, height: template.height });
                 local_paths.push(template.path.clone());
@@ -217,12 +218,12 @@ pub fn load(data_dir: &Path) -> Result<DemoData> {
                     "panels": template.panels,
                 }));
             }
-            let mut revision = Sha256::new();
+            let mut revision = Sha256Context::new(&SHA256);
             revision.update(b"bilicomics-design-index-v1\0");
-            revision.update(serde_json::to_vec(&images)?);
+            revision.update(&serde_json::to_vec(&images)?);
             let index = ImageIndex {
                 episode_id: episode.id.clone(),
-                revision: format!("demo-{:x}", revision.finalize()),
+                revision: format!("demo-{}", format_sha256_hex(revision.finish().as_ref())),
                 images,
                 paths,
                 extra: json!({
@@ -313,7 +314,7 @@ fn load_templates(manifest: &Value, assets: &BTreeMap<String, PathBuf>) -> Resul
         }
         pages.push(TemplatePage {
             number: raw["number"].as_u64().context("A design page needs its source number")?,
-            digest: format!("{:x}", Sha256::digest(embedded(&filename)?)),
+            digest: sha256_hex(embedded(&filename)?),
             filename, path, width, height, panels,
         });
     }

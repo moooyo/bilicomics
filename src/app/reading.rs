@@ -339,13 +339,6 @@ fn reader_trace_geometry(core: &ReaderCore) -> serde_json::Value {
     })
 }
 
-fn reader_trace_raster(raster: &Raster) -> serde_json::Value {
-    serde_json::json!({
-        "width": raster.width, "height": raster.height,
-        "rgba_sha256": hex_digest(raster.pixels.as_bytes()),
-    })
-}
-
 pub(super) struct ReaderSleepLease {
     pub(super) generation: u64,
     pub(super) episode_id: String,
@@ -739,12 +732,23 @@ impl ReaderFiles {
             (Self::Demo { .. }, None) => self.local_page(index, position)?
                 .map(|path| crate::reader::load_changed_source(&path, previous).map_err(anyhow::Error::new))
                 .transpose(),
-            (Self::Account(resolver), Some(profile)) => resolver.with_verified_page_profiled(
-                &index.episode_id, &index.revision, &page.id, cancelled, profile,
-                |profile| &mut profile.stages,
-                |input, profile| crate::reader::load_hashed_source_profiled(input, previous, cancelled, profile)),
-            (Self::Account(resolver), None) => resolver.with_verified_page(&index.episode_id, &index.revision,
-                &page.id, cancelled, |input| crate::reader::load_hashed_source(input, previous, cancelled)),
+            (Self::Account(resolver), Some(profile)) => {
+                let before = profile.unchanged_sources;
+                let result = resolver.with_local_page_or_unchanged_profiled(
+                    &index.episode_id, &index.revision, &page.id, previous, cancelled, profile,
+                    |profile| &mut profile.stages,
+                    |receipt, profile| crate::reader::lookup_cached_receipt_source(receipt, Some(profile)),
+                    |receipt, encoded, profile| crate::reader::decode_receipt_source_profiled(
+                        receipt, encoded, cancelled, Some(profile)))?;
+                if matches!(result, Some(None)) && profile.unchanged_sources == before {
+                    profile.unchanged_sources = profile.unchanged_sources.saturating_add(1);
+                }
+                Ok(result)
+            },
+            (Self::Account(resolver), None) => resolver.with_local_page_or_unchanged(
+                &index.episode_id, &index.revision, &page.id, previous, cancelled,
+                |receipt| crate::reader::lookup_cached_receipt_source(receipt, None),
+                |receipt, encoded| crate::reader::decode_receipt_source_profiled(receipt, encoded, cancelled, None)),
         }
     }
 
@@ -759,18 +763,25 @@ impl ReaderFiles {
                     .map_err(anyhow::Error::new)).transpose(),
             (Self::Account(resolver), Some(profile)) => {
                 let before = profile.unchanged_sources;
-                let result = resolver.with_verified_page_or_unchanged_profiled(
+                let result = resolver.with_local_page_or_unchanged_profiled(
                     &index.episode_id, &index.revision, &page.id, previous, cancelled, profile,
                     |profile| &mut profile.stages,
-                    |input, profile| crate::reader::prepare_hashed_source(input, previous, preparation, cancelled, Some(profile)))?;
+                    |receipt, profile| crate::reader::lookup_cached_receipt_source(receipt, Some(profile))
+                        .map(crate::reader::PreparedGraySource::Original),
+                    |receipt, encoded, profile| crate::reader::decode_receipt_source_profiled(
+                        receipt, encoded, cancelled, Some(profile))
+                        .map(|opt| opt.map(|(proof, source)| (proof, crate::reader::PreparedGraySource::Original(source)))))?;
                 if matches!(result, Some(None)) && profile.unchanged_sources == before {
                     profile.unchanged_sources = profile.unchanged_sources.saturating_add(1);
                 }
                 Ok(result)
             },
-            (Self::Account(resolver), None) => resolver.with_verified_page_or_unchanged(
+            (Self::Account(resolver), None) => resolver.with_local_page_or_unchanged(
                 &index.episode_id, &index.revision, &page.id, previous, cancelled,
-                |input| crate::reader::prepare_hashed_source(input, previous, preparation, cancelled, None)),
+                |receipt| crate::reader::lookup_cached_receipt_source(receipt, None)
+                    .map(crate::reader::PreparedGraySource::Original),
+                |receipt, encoded| crate::reader::decode_receipt_source_profiled(receipt, encoded, cancelled, None)
+                    .map(|opt| opt.map(|(proof, source)| (proof, crate::reader::PreparedGraySource::Original(source))))),
         }
     }
 }
@@ -2249,7 +2260,6 @@ impl App {
         };
         let generation = state.generation;
         let version = state.version;
-        let synthetic_content_fingerprints = self.demo.is_some();
         let cancelled = Arc::new(AtomicBool::new(false));
         let viewport = self.reader_render_viewport(core.settings());
         let overview_size = if self.is_scribe() { (88, 125) } else { (58, 84) };
@@ -2311,18 +2321,6 @@ impl App {
                     "outcome": outcome, "elapsed": elapsed, "profile": profile,
                     "stage_scope": crate::reader::ReaderPreparationProfile::STAGE_SCOPE,
                 }));
-                if synthetic_content_fingerprints && let Ok(PreparedOutcome::Ready(frame)) = &prepared {
-                    let diagnostic_started = Span::start();
-                    let page = reader_trace_raster(&frame.page);
-                    let second = frame.second.as_ref().map(reader_trace_raster);
-                    let overview = frame.overview.as_ref().map(reader_trace_raster);
-                    trace.record("reader_raster_prepared", &serde_json::json!({
-                        "version": version, "target": reader_trace_geometry(&core),
-                        "content_scope": "synthetic_demo_only",
-                        "page": page, "second": second, "overview": overview,
-                        "diagnostic_elapsed": diagnostic_started.finish(),
-                    }));
-                }
             }
             let outcome = prepared.unwrap_or(PreparedOutcome::Failed);
             let presented_proof = if matches!(outcome, PreparedOutcome::Ready(_)) { presented_proof } else { None };

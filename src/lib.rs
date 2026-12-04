@@ -1,5 +1,4 @@
 pub mod app;
-pub mod cache;
 pub mod domain;
 pub mod demo;
 pub mod downloads;

@@ -55,7 +55,6 @@ fn page(revision: &str, page_index: usize, encoded: &[u8], retained: bool) -> Re
         episode_id: EPISODE.to_owned(), revision: revision.to_owned(), page_id: format!("page-{page_index}"), page_index,
         file_name: format!("{}.png", proof.sha256()), sha256: proof.sha256().to_owned(), bytes: proof.byte_len(),
         width: proof.width(), height: proof.height(), retained, verified_at: 20,
-        decode_validation_version: proof.validation_version(),
     };
     Ok((receipt, proof))
 }
@@ -88,13 +87,9 @@ fn sql_progress_counts_matching_pages_once_even_when_their_image_bytes_repeat() 
 
     let mut orphan = duplicate.clone();
     orphan.page_id = "obsolete-page-at-the-same-position".to_owned();
-    orphan.decode_validation_version = 0;
     store.connection.execute(
         "INSERT INTO page_receipts(account_key,episode_id,revision,page_id,page_index,payload) VALUES(?1,?2,?3,?4,0,?5)",
         params![ACCOUNT,EPISODE,REVISION,orphan.page_id,to_json(&orphan)?])?;
-    store.connection.execute(
-        "INSERT INTO page_identity_history(account_key,episode_id,revision,page_id,sha256,bytes) VALUES(?1,?2,?3,?4,?5,?6)",
-        params![ACCOUNT,EPISODE,REVISION,orphan.page_id,orphan.sha256,orphan.bytes as i64])?;
     store.save_index("other-account", &manifest(REVISION, 57))?;
     store.save_download("other-account", &task("other-account-task", REVISION, 57))?;
     let (other, other_proof) = page(REVISION, 7, &encoded, false)?;
@@ -157,32 +152,6 @@ fn partial_sql_progress_survives_journal_recovery_replay_and_invalidation() -> R
 }
 
 #[test]
-fn missing_aggregate_history_rolls_back_the_new_page_but_preserves_its_publication_journal() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let mut store = Store::open(directory.path().join("metadata.sqlite3"))?;
-    store.save_index(ACCOUNT, &manifest(REVISION, 2))?;
-    store.save_download(ACCOUNT, &task("reader", REVISION, 2))?;
-    let encoded = image_bytes(77)?;
-    let (first, proof) = page(REVISION, 0, &encoded, false)?;
-    publish(&mut store, ACCOUNT, "reader", &first, &proof)?;
-    let before = store.load_download(ACCOUNT, "reader")?.unwrap();
-    store.connection.execute(
-        "DELETE FROM page_identity_history WHERE account_key=?1 AND episode_id=?2 AND revision=?3 AND page_id='page-0'",
-        params![ACCOUNT,EPISODE,REVISION])?;
-    let (next, proof) = page(REVISION, 1, &encoded, false)?;
-    store.begin_verified_page_commit_generation(ACCOUNT, "reader", 1, &next, &proof)?;
-    assert!(store.commit_verified_page_generation(ACCOUNT, "reader", 1, &next, &proof).is_err());
-    assert_eq!(store.load_download(ACCOUNT, "reader")?, Some(before));
-    assert!(store.page_receipt(ACCOUNT, EPISODE, REVISION, "page-1")?.is_none());
-    let history_present: bool = store.connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM page_identity_history WHERE account_key=?1 AND episode_id=?2 AND revision=?3 AND page_id='page-1')",
-        params![ACCOUNT,EPISODE,REVISION], |row| row.get(0))?;
-    assert!(!history_present);
-    assert_eq!(store.pending_page_commits(ACCOUNT)?.len(), 1);
-    Ok(())
-}
-
-#[test]
 fn reader_metadata_gc_preserves_live_retained_and_unresolved_shared_content() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut store = Store::open(directory.path().join("metadata.sqlite3"))?;
@@ -226,9 +195,6 @@ fn reader_metadata_gc_preserves_live_retained_and_unresolved_shared_content() ->
     store.save_download("other-account", &DownloadRecord { retained: false, status: DownloadStatus::Cancelled,
         terminal_event: None, ..complete.clone() })?;
     let receipts_before = store.page_receipts(ACCOUNT, EPISODE, REVISION)?;
-    let history_before: (String, i64, i64) = store.connection.query_row(
-        "SELECT sha256,bytes,decode_validation_version FROM page_identity_history WHERE account_key=?1", [ACCOUNT],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
     assert_eq!(store.prune_reader_downloads(ACCOUNT, &["live-paused".to_owned()])?, 4);
     assert_eq!(store.prune_reader_downloads(ACCOUNT, &["live-paused".to_owned()])?, 0);
     for id in ["old-completed","old-paused","old-failed","old-cancelled"] {
@@ -239,10 +205,6 @@ fn reader_metadata_gc_preserves_live_retained_and_unresolved_shared_content() ->
     }
     assert!(store.load_download("other-account", "retained")?.is_some());
     assert_eq!(store.page_receipts(ACCOUNT, EPISODE, REVISION)?, receipts_before);
-    let history_after: (String, i64, i64) = store.connection.query_row(
-        "SELECT sha256,bytes,decode_validation_version FROM page_identity_history WHERE account_key=?1", [ACCOUNT],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
-    assert_eq!(history_after, history_before);
     assert_eq!(store.pending_page_commits(ACCOUNT)?.len(), 1);
     assert!(store.load_index(ACCOUNT, EPISODE, Some(REVISION))?.is_some());
     assert!(store.page_object_referenced(ACCOUNT, &receipt.file_name)?);
@@ -363,10 +325,6 @@ fn schema_three_resource_migration_preserves_content_and_installs_bounded_outbox
              ('page_objects_by_name','pending_objects_by_name','reader_downloads_terminal','download_terminal_reconcile','download_events_order')",
         [], |row| row.get(0))?;
     assert_eq!(indexes, 5);
-    let history: (String, i64) = migrated.connection.query_row(
-        "SELECT sha256,bytes FROM page_identity_history WHERE account_key=?1 AND page_id='page-0'", [ACCOUNT],
-        |row| Ok((row.get(0)?,row.get(1)?)))?;
-    assert_eq!(history, (receipt.sha256, receipt.bytes as i64));
     assert!(migrated.pending_download_events(ACCOUNT, 1)?.is_empty());
     assert!(migrated.page_object_referenced(ACCOUNT, &receipt.file_name)?);
     Ok(())

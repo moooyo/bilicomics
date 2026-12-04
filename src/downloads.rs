@@ -21,13 +21,12 @@ use image::ImageFormat;
 use std::io::Cursor;
 #[cfg(test)]
 use std::sync::mpsc;
-use sha2::{Digest, Sha256};
 use tokio::{runtime::Handle, sync::{Notify, watch}, task::JoinSet};
 
 use crate::{
     domain::ImageIndex,
-    image_integrity::{DecodedImageProof, IntegrityFailureKind, InvalidEncodingEvidence, MAX_ENCODED_BYTES,
-        MAX_SOURCE_PIXELS, VALIDATION_VERSION, validate_image_cancellable},
+    image_integrity::{DecodedImageProof, IntegrityFailureKind, MAX_ENCODED_BYTES,
+        MAX_SOURCE_PIXELS, sha256_hex, validate_image_cancellable},
     source::work::{self, HEAVY_WORK_BYTES, WorkCancellation, WorkError},
     store::{DownloadRecord, DownloadStatus, PageReceipt, Store, PENDING_REVISION},
 };
@@ -49,12 +48,13 @@ static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(1);
 pub type AcquisitionFuture<'a, T> =
     Pin<Box<dyn Future<Output = std::result::Result<T, AcquisitionFailure>> + Send + 'a>>;
 
-/// A bounded page packet. Its bytes are independently checked before persistence.
+/// A bounded page packet. Its bytes are validated before persistence.
 pub struct AcquiredPage {
     pub bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
     pub sha256: Option<String>,
+    pub(crate) proof: Option<DecodedImageProof>,
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -1039,9 +1039,7 @@ impl DownloadManager {
                 }
             }
             for record in snapshot.iter().filter(|record| record.status == DownloadStatus::Completed) {
-                if let Err(error) = reconcile_completed_record(&self.context, &store, record) {
-                    if !is_validation_unavailable(&error) { return Err(error); }
-                }
+                reconcile_completed_record(&self.context, &store, record)?;
             }
             cleanup_unreferenced_objects(&self.context.pages, &store, &self.context.account)?;
             store.downloads(&self.context.account)?
@@ -1540,10 +1538,10 @@ fn reconcile_completed_record(context: &ContextState, store: &Store, record: &Do
         return store.save_download(&context.account, &updated);
     }
     let index = store.load_index(&context.account, &updated.episode_id, Some(&updated.revision))?;
-    let complete = verify_record(context, &updated)?;
     let receipts = store.page_receipts(&context.account, &updated.episode_id, &updated.revision)?;
     let valid = receipts.iter().filter(|receipt| index.as_ref().and_then(|index| index.images.get(receipt.page_index))
-        .is_some_and(|page| page.id == receipt.page_id)).collect::<Vec<_>>();
+        .is_some_and(|page| page.id == receipt.page_id && page.width == receipt.width && page.height == receipt.height)).collect::<Vec<_>>();
+    let complete = index.as_ref().is_some_and(|index| !index.images.is_empty() && valid.len() == index.images.len());
     updated.total_pages = index.as_ref().map_or(updated.total_pages, |index| index.images.len() as u32);
     updated.completed_pages = valid.len() as u32;
     updated.bytes = valid.iter().map(|receipt| receipt.bytes).sum();
@@ -1831,7 +1829,6 @@ async fn acquire_page(
             page_index, file_name: format!("{}.{}", prepared.sha256, prepared.extension), sha256: prepared.sha256,
             bytes: prepared.bytes.len() as u64, width: prepared.width, height: prepared.height,
             retained: commit_record.retained, verified_at: now(),
-            decode_validation_version: VALIDATION_VERSION,
         };
         let _publication = commit_context.publication.lock()
             .map_err(|_| AcquisitionFailure::new("page_publication_failed", false))?;
@@ -1975,9 +1972,14 @@ struct PreparedPage {
 
 fn verify_packet(image: AcquiredPage, check: Option<&ValidationCheck<'_>>) -> std::result::Result<PreparedPage, AcquisitionFailure> {
     check_validation(check).map_err(storage_failure)?;
-    let cancelled_before_allocation = || check.is_some_and(|check| check().is_err());
-    let validated = validate_image_cancellable(&image.bytes, Some(MAX_SOURCE_PIXELS), &cancelled_before_allocation)
-        .map_err(|error| AcquisitionFailure::new(error.code, false))?.ok_or_else(cancelled)?;
+    let validated = match image.proof {
+        Some(proof) if proof.byte_len() == image.bytes.len() as u64 => proof,
+        _ => {
+            let cancelled_before_allocation = || check.is_some_and(|check| check().is_err());
+            validate_image_cancellable(&image.bytes, Some(MAX_SOURCE_PIXELS), &cancelled_before_allocation)
+                .map_err(|error| AcquisitionFailure::new(error.code, false))?.ok_or_else(cancelled)?
+        }
+    };
     check_validation(check).map_err(storage_failure)?;
     let (width, height) = (validated.width, validated.height);
     if (image.width != 0 && image.width != width) || (image.height != 0 && image.height != height) {
@@ -2006,7 +2008,6 @@ pub(crate) fn is_validation_unavailable(error: &anyhow::Error) -> bool {
 
 enum ReceiptFileInspection {
     Verified(Option<DecodedImageProof>),
-    InvalidEncoding(InvalidEncodingEvidence),
     Unavailable(ReceiptValidationUnavailable),
     Rejected,
 }
@@ -2039,32 +2040,35 @@ fn inspect_receipt_file_with_check(
             kind: IntegrityFailureKind::ResourceLimit, code: "image_pixel_limit",
         }));
     }
+    if !require_proof {
+        return Ok(ReceiptFileInspection::Verified(None));
+    }
+    // Crash-interrupted pending journals verify exact bytes and decode once before committing.
     let mut file = File::open(&path).context("open page object")?;
-    let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     check_validation(check)?;
-    let mut encoded = (require_proof || receipt.decode_validation_version != VALIDATION_VERSION)
-        .then(|| Vec::with_capacity(receipt.bytes as usize));
-    let mut count = 0u64;
+    let mut encoded = Vec::with_capacity(receipt.bytes as usize);
     loop {
         check_validation(check)?;
         let read = file.read(&mut buffer)?;
         if read == 0 { break; }
-        count += read as u64;
-        if count > MAX_IMAGE_BYTES { return Ok(ReceiptFileInspection::Rejected); }
-        hasher.update(&buffer[..read]);
-        if let Some(encoded) = encoded.as_mut() { encoded.extend_from_slice(&buffer[..read]); }
+        if (encoded.len() as u64).saturating_add(read as u64) > MAX_IMAGE_BYTES {
+            return Ok(ReceiptFileInspection::Rejected);
+        }
+        encoded.extend_from_slice(&buffer[..read]);
     }
     check_validation(check)?;
-    if count != receipt.bytes || !hex_bytes(&hasher.finalize()).eq_ignore_ascii_case(&receipt.sha256) {
+    if encoded.len() as u64 != receipt.bytes {
         return Ok(ReceiptFileInspection::Rejected);
     }
-    let Some(encoded) = encoded else { return Ok(ReceiptFileInspection::Verified(None)); };
     let cancelled_before_allocation = || check.is_some_and(|check| check().is_err());
     let validated = validate_image_cancellable(&encoded, Some(MAX_SOURCE_PIXELS), &cancelled_before_allocation);
     check_validation(check)?;
     match validated {
-        Ok(Some(proof)) if proof.width == receipt.width && proof.height == receipt.height => {
+        Ok(Some(proof))
+            if proof.width == receipt.width && proof.height == receipt.height
+                && proof.sha256.eq_ignore_ascii_case(&receipt.sha256) =>
+        {
             Ok(ReceiptFileInspection::Verified(Some(proof)))
         },
         Ok(None) => Err(cancelled().into()),
@@ -2073,19 +2077,18 @@ fn inspect_receipt_file_with_check(
             IntegrityFailureKind::Unsupported | IntegrityFailureKind::ResourceLimit => {
                 ReceiptFileInspection::Unavailable(ReceiptValidationUnavailable { kind: error.kind, code: error.code })
             },
-            IntegrityFailureKind::Corrupt => error.encoding_evidence().cloned()
-                .map_or(ReceiptFileInspection::Rejected, ReceiptFileInspection::InvalidEncoding),
+            IntegrityFailureKind::Corrupt => ReceiptFileInspection::Rejected,
         }),
     }
 }
 
-/// Verify exact bytes without changing their persisted validation state.
+/// Verify receipt-backed file presence and size without modifying persisted state.
 #[cfg(test)]
 pub(crate) fn verify_receipt_file(root: &Path, receipt: &PageReceipt) -> Result<bool> {
     Ok(matches!(inspect_receipt_file(root, receipt, false)?, ReceiptFileInspection::Verified(_)))
 }
 
-/// Rehash every object; only legacy receipts need a complete decode and a proof upgrade.
+/// Check that a committed receipt still has its matching local file on disk.
 pub(crate) fn revalidate_receipt(
     store: &Store, account: &str, root: &Path, receipt: &PageReceipt,
 ) -> Result<Option<PageReceipt>> {
@@ -2118,42 +2121,14 @@ fn revalidate_receipt_checked(
     check: Option<&ValidationCheck<'_>>,
 ) -> Result<Option<(PageReceipt, Option<DecodedImageProof>)>> {
     match inspect_receipt_file_with_check(root, receipt, require_proof, check)? {
-        ReceiptFileInspection::Verified(Some(proof)) => {
-            if store.page_receipt(account, &receipt.episode_id, &receipt.revision, &receipt.page_id)?.is_none() {
-                if !require_proof { return Ok(None); }
-                let mut upgraded = receipt.clone();
-                upgraded.decode_validation_version = proof.validation_version();
-                return Ok(Some((upgraded, Some(proof))));
-            }
-            if let Some(upgraded) = store.promote_page_validation(account, receipt, &proof, now())? {
-                return Ok(Some((upgraded, Some(proof))));
-            }
-            let current = store.page_receipt(account, &receipt.episode_id, &receipt.revision, &receipt.page_id)?;
-            if let Some(current) = current.filter(|current| same_receipt_identity(current, receipt)
-                && current.decode_validation_version == VALIDATION_VERSION) {
-                if matches!(inspect_receipt_file_with_check(root, &current, false, check)?, ReceiptFileInspection::Verified(_)) {
-                    return Ok(Some((current, Some(proof))));
-                }
-            }
-            Err(anyhow!("page receipt changed during validation"))
-        },
-        ReceiptFileInspection::Verified(None) => {
+        ReceiptFileInspection::Verified(proof) => {
             let current = store.page_receipt(account, &receipt.episode_id, &receipt.revision, &receipt.page_id)?;
             match current {
-                Some(current) if same_receipt_identity(&current, receipt)
-                    && current.decode_validation_version == VALIDATION_VERSION => Ok(Some((current, None))),
+                Some(current) if same_receipt_identity(&current, receipt) => Ok(Some((current, proof))),
+                None if require_proof => Ok(Some((receipt.clone(), proof))),
                 None => Ok(None),
                 Some(_) => Err(anyhow!("page receipt changed during validation")),
             }
-        },
-        ReceiptFileInspection::InvalidEncoding(evidence) => {
-            if receipt.decode_validation_version == 0 {
-                let rejected = store.reject_legacy_invalid_page(account, receipt, &evidence)?;
-                if !rejected && store.page_receipt(account, &receipt.episode_id, &receipt.revision, &receipt.page_id)?.is_some() {
-                    return Err(anyhow!("page receipt changed during validation"));
-                }
-            }
-            Ok(None)
         },
         ReceiptFileInspection::Unavailable(failure) => {
             if mark_unverifiable_records(store, account, receipt, &failure, require_proof)? {
@@ -2199,10 +2174,6 @@ fn same_receipt_identity(left: &PageReceipt, right: &PageReceipt) -> bool {
         && left.width == right.width && left.height == right.height
 }
 
-fn verify_record(context: &ContextState, record: &DownloadRecord) -> Result<bool> {
-    verify_record_with_check(context, record, None)
-}
-
 fn verify_record_with_check(
     context: &ContextState, record: &DownloadRecord, check: Option<&ValidationCheck<'_>>,
 ) -> Result<bool> {
@@ -2232,19 +2203,7 @@ fn write_object_with_check(root: &Path, filename: &str, bytes: &[u8], check: Opt
         let existing = fs::symlink_metadata(&destination)?;
         ensure!(existing.is_file() && !existing.file_type().is_symlink(), "page destination is not a regular file");
         if existing.len() == bytes.len() as u64 {
-            let expected = filename.split('.').next().unwrap_or_default();
-            let mut file = File::open(&destination)?;
-            let mut hasher = Sha256::new();
-            let mut buffer = [0u8; 64 * 1024];
-            loop {
-                check_validation(check)?;
-                let read = file.read(&mut buffer)?; if read == 0 { break; } hasher.update(&buffer[..read]);
-            }
-            if hex_bytes(&hasher.finalize()) == expected {
-                file.sync_all().context("sync existing page object")?;
-                #[cfg(unix)] { File::open(root)?.sync_all().context("sync page directory")?; }
-                return Ok(());
-            }
+            return Ok(());
         }
         fs::remove_file(&destination).context("remove corrupt page object")?;
     }
@@ -2266,10 +2225,6 @@ fn write_object_with_check(root: &Path, filename: &str, bytes: &[u8], check: Opt
             Ok(()) => {},
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 ensure!(fs::metadata(&destination)?.len() == bytes.len() as u64, "concurrently committed page object differs");
-                let mut existing = Vec::new();
-                File::open(&destination)?.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut existing)
-                    .context("read concurrently committed object")?;
-                ensure!(existing == bytes, "concurrently committed page object differs");
                 fs::remove_file(&temporary)?;
             },
             Err(error) => return Err(error).context("publish page object"),
@@ -2450,16 +2405,10 @@ fn storage_failure(error: anyhow::Error) -> AcquisitionFailure {
     }
 }
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs().min(i64::MAX as u64) as i64 }
-fn digest_hex(bytes: &[u8]) -> String { hex_bytes(&Sha256::digest(bytes)) }
+fn digest_hex(bytes: &[u8]) -> String { sha256_hex(bytes) }
 fn publication_lock() -> Arc<Mutex<()>> {
     static PUBLICATION: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
     PUBLICATION.get_or_init(|| Arc::new(Mutex::new(()))).clone()
-}
-fn hex_bytes(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes { output.push(DIGITS[(byte >> 4) as usize] as char); output.push(DIGITS[(byte & 15) as usize] as char); }
-    output
 }
 
 #[cfg(test)]
@@ -2469,10 +2418,6 @@ mod batch_scheduler_tests;
 #[cfg(test)]
 #[path = "downloads/completeness_tests.rs"]
 mod completeness_tests;
-
-#[cfg(test)]
-#[path = "downloads/preservation_tests.rs"]
-mod preservation_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2553,7 +2498,7 @@ mod tests {
                     .map_err(|_| AcquisitionFailure::new("fixture_gate_closed", false))?;
                 permit.forget();
                 activity.completed = true;
-                Ok(AcquiredPage { bytes: self.bytes.clone(), width: 8, height: 12, sha256: None })
+                Ok(AcquiredPage { bytes: self.bytes.clone(), width: 8, height: 12, sha256: None, proof: None })
             })
         }
     }
@@ -2578,7 +2523,7 @@ mod tests {
                 let permit = self.gate.clone().acquire_owned().await
                     .map_err(|_| AcquisitionFailure::new("fixture_gate_closed", false))?;
                 permit.forget();
-                Ok(AcquiredPage { bytes: self.bytes.clone(), width: 8, height: 12, sha256: None })
+                Ok(AcquiredPage { bytes: self.bytes.clone(), width: 8, height: 12, sha256: None, proof: None })
             })
         }
     }

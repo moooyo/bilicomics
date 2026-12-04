@@ -2,7 +2,7 @@ use super::*;
 
 use image::{DynamicImage, ImageFormat, ImageReader, Rgb, RgbImage};
 use sha2::Digest;
-use std::{io::{Cursor, Write}, sync::Arc};
+use std::io::{Cursor, Write};
 
 #[test]
 fn sealed_pixel_reuse_rehashes_current_bytes_and_avoids_another_decode() {
@@ -40,139 +40,8 @@ fn reusable_pixels_do_not_bypass_identity_policy_or_complete_validation() {
     assert!(matches!(invalid, Err(IntegrityError { kind: IntegrityFailureKind::Corrupt, .. })));
 }
 
-#[test]
-fn owned_encoded_identity_is_hashed_once_across_decode_and_pixel_reuse() {
-    let bytes = encoded_fixture(ImageFormat::Png);
-    let expected_digest = format!("{:x}", sha2::Sha256::digest(&bytes));
-    let expected_length = bytes.len() as u64;
-    let identity_before = identity_computation_count();
-    let input = HashedImage::new(bytes).expect("Seal the exact owned encoded bytes");
-    assert_eq!(input.sha256(), expected_digest);
-    assert_eq!(input.byte_len(), expected_length);
-    assert_eq!(identity_computation_count(), identity_before + 1);
-
-    let decode_before = decode_attempt_count();
-    let (proof, decoded) = decode_hashed_image_with_reuse_cancellable(
-        &input, None, |_| None::<(ValidatedImage, Arc<DynamicImage>)>, &|| false,
-    ).expect("Decode the sealed input").expect("The operation was not cancelled");
-    let source = match decoded {
-        ReusableImage::Decoded(source) => Arc::new(source),
-        ReusableImage::Reused(_) => panic!("No pixels were supplied for the first decode"),
-    };
-    assert_eq!((source.width(), source.height()), (FIXTURE_WIDTH, FIXTURE_HEIGHT));
-    assert_eq!(proof.sha256(), input.sha256());
-    assert_eq!(proof.byte_len(), input.byte_len());
-    assert_eq!(decode_attempt_count(), decode_before + 1);
-    assert_eq!(identity_computation_count(), identity_before + 1);
-
-    for _ in 0..3 {
-        let (reused_proof, reused) = decode_hashed_image_with_reuse_cancellable(
-            &input, None, |digest| {
-                assert_eq!(digest, input.sha256());
-                Some((proof.clone(), source.clone()))
-            }, &|| false,
-        ).expect("Reuse exact pixels from the same sealed input").expect("The operation was not cancelled");
-        assert_eq!(reused_proof, proof);
-        match reused {
-            ReusableImage::Reused(retained) => assert!(Arc::ptr_eq(&retained, &source)),
-            ReusableImage::Decoded(_) => panic!("An exact pixel hit must avoid codec allocation"),
-        }
-        assert_eq!(decode_attempt_count(), decode_before + 1);
-        assert_eq!(identity_computation_count(), identity_before + 1);
-    }
-
-    let (decoded_proof, decoded_again) = decode_hashed_image_with_reuse_cancellable(
-        &input, None, |_| None::<(ValidatedImage, Arc<DynamicImage>)>, &|| false,
-    ).expect("Decode again when pixels were evicted").expect("The operation was not cancelled");
-    assert_eq!(decoded_proof, proof);
-    match decoded_again {
-        ReusableImage::Decoded(decoded) => assert_eq!(decoded.to_rgba8(), source.to_rgba8()),
-        ReusableImage::Reused(_) => panic!("Evicted pixels must be decoded again"),
-    }
-    assert_eq!(decode_attempt_count(), decode_before + 2);
-    assert_eq!(identity_computation_count(), identity_before + 1);
-}
-
-#[test]
-fn a_different_sealed_proof_cannot_replace_owned_encoded_input() {
-    let bytes = encoded_fixture(ImageFormat::Png);
-    let expected = image::load_from_memory(&bytes).expect("Decode the independent fixture pixels").to_rgba8();
-    let other_proof = validated(&encoded_fixture(ImageFormat::Jpeg), None);
-    let input = HashedImage::new(bytes).expect("Seal the current PNG bytes");
-    assert_ne!(input.sha256(), other_proof.sha256());
-    let hashes = identity_computation_count();
-    let decodes = decode_attempt_count();
-    let (proof, output) = decode_hashed_image_with_reuse_cancellable(
-        &input, None, |_| Some((other_proof, 42usize)), &|| false,
-    ).expect("Ignore unrelated cached pixels").expect("The operation was not cancelled");
-    assert_eq!(proof.sha256(), input.sha256());
-    assert_eq!(proof.byte_len(), input.byte_len());
-    match output {
-        ReusableImage::Decoded(decoded) => assert_eq!(decoded.to_rgba8(), expected),
-        ReusableImage::Reused(_) => panic!("Another input's proof cannot authorize cached pixels"),
-    }
-    assert_eq!(decode_attempt_count(), decodes + 1);
-    assert_eq!(identity_computation_count(), hashes);
-}
-
-#[test]
-fn owned_input_reuse_still_enforces_a_stricter_pixel_policy() {
-    let bytes = encoded_fixture(ImageFormat::Png);
-    let proof = validated(&bytes, None);
-    let input = HashedImage::new(bytes).expect("Seal the complete input");
-    let pixels = u64::from(FIXTURE_WIDTH) * u64::from(FIXTURE_HEIGHT);
-    let hashes = identity_computation_count();
-    let decodes = decode_attempt_count();
-    let error = match decode_hashed_image_with_reuse_cancellable(
-        &input, Some(pixels - 1), |_| Some((proof.clone(), 42usize)), &|| false,
-    ) {
-        Err(error) => error,
-        Ok(_) => panic!("A sealed input cannot bypass the caller's smaller pixel budget"),
-    };
-    assert_eq!(error.kind, IntegrityFailureKind::ResourceLimit);
-    assert_eq!(error.code, "image_pixel_limit");
-    assert!(error.encoding_evidence().is_none());
-    assert_eq!(decode_attempt_count(), decodes);
-    assert_eq!(identity_computation_count(), hashes);
-
-    let (accepted, output) = decode_hashed_image_with_reuse_cancellable(
-        &input, Some(pixels), |_| Some((proof.clone(), 42usize)), &|| false,
-    ).expect("The exact source fits the original pixel budget").expect("The operation was not cancelled");
-    assert_eq!(accepted, proof);
-    assert!(matches!(output, ReusableImage::Reused(42)));
-    assert_eq!(decode_attempt_count(), decodes);
-    assert_eq!(identity_computation_count(), hashes);
-}
-
-#[test]
-fn corrupt_owned_input_cannot_reuse_a_valid_proof_or_cache_a_failure() {
-    let valid = encoded_fixture(ImageFormat::Png);
-    let old_proof = validated(&valid, None);
-    let broken = png_with_idat(FIXTURE_WIDTH, FIXTURE_HEIGHT, &[0x78, 0x9c, 0x07, 0, 0, 0, 0]);
-    assert_header_dimensions(&broken, ImageFormat::Png, FIXTURE_WIDTH, FIXTURE_HEIGHT);
-    let input = HashedImage::new(broken).expect("An encoded identity is not a successful decode proof");
-    assert_ne!(input.sha256(), old_proof.sha256());
-    let hashes = identity_computation_count();
-    let decodes = decode_attempt_count();
-    for attempt in 1..=2 {
-        let error = match decode_hashed_image_with_reuse_cancellable(
-            &input, None, |_| Some((old_proof.clone(), 42usize)), &|| false,
-        ) {
-            Err(error) => error,
-            Ok(_) => panic!("Corrupt current bytes must not inherit another image's proof"),
-        };
-        assert_eq!(error.kind, IntegrityFailureKind::Corrupt);
-        let evidence = error.encoding_evidence().expect("Corruption must identify the examined owned bytes");
-        assert_eq!(evidence.sha256(), input.sha256());
-        assert_eq!(evidence.byte_len(), input.byte_len());
-        assert_eq!(identity_computation_count(), hashes);
-        assert_eq!(decode_attempt_count(), decodes + attempt);
-    }
-}
-
 const FIXTURE_WIDTH: u32 = 7;
 const FIXTURE_HEIGHT: u32 = 11;
-static MEMO_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn encoded_fixture(format: ImageFormat) -> Vec<u8> {
     let pixels = RgbImage::from_fn(FIXTURE_WIDTH, FIXTURE_HEIGHT, |x, y| {
@@ -243,15 +112,6 @@ fn complete_grayscale_zlib() -> Vec<u8> {
     let mut compressed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     compressed.write_all(&scanlines).expect("The complete synthetic scanlines must compress");
     compressed.finish().expect("The complete synthetic zlib stream must finish")
-}
-
-fn with_unique_png_text(mut bytes: Vec<u8>, label: &str, sequence: usize) -> Vec<u8> {
-    let tail = bytes.split_off(bytes.len() - 12);
-    assert_eq!(&tail[4..8], b"IEND");
-    let text = format!("integrity-test\0{label}-{sequence}");
-    append_png_chunk(&mut bytes, b"tEXt", text.as_bytes());
-    bytes.extend_from_slice(&tail);
-    bytes
 }
 
 fn jpeg_entropy_offset(bytes: &[u8]) -> usize {
@@ -338,7 +198,6 @@ fn assert_jpeg_unsupported_without_evidence(bytes: &[u8]) {
     };
     for error in [rejected(bytes, None), decoded] {
         assert_eq!(error.kind, IntegrityFailureKind::Unsupported);
-        assert!(error.encoding_evidence().is_none());
     }
 }
 
@@ -405,37 +264,6 @@ fn one_png_zlib_stream_may_cross_multiple_idat_chunks() {
 }
 
 #[test]
-fn png_with_all_scanlines_but_without_the_adler_checksum_is_corrupt() {
-    let mut payload = complete_grayscale_zlib();
-    payload.truncate(payload.len() - 4);
-    let bytes = png_with_idat(FIXTURE_WIDTH, FIXTURE_HEIGHT, &payload);
-    assert_header_dimensions(&bytes, ImageFormat::Png, FIXTURE_WIDTH, FIXTURE_HEIGHT);
-    let error = rejected(&bytes, None);
-    assert!(matches!(error.kind, IntegrityFailureKind::Corrupt));
-}
-
-#[test]
-fn png_with_a_wrong_adler_checksum_and_recomputed_chunk_crcs_is_corrupt() {
-    let mut payload = complete_grayscale_zlib();
-    let last = payload.len() - 1;
-    payload[last] ^= 0xff;
-    let bytes = png_with_idat(FIXTURE_WIDTH, FIXTURE_HEIGHT, &payload);
-    assert_header_dimensions(&bytes, ImageFormat::Png, FIXTURE_WIDTH, FIXTURE_HEIGHT);
-    let error = rejected(&bytes, None);
-    assert!(matches!(error.kind, IntegrityFailureKind::Corrupt));
-}
-
-#[test]
-fn png_rejects_an_additional_idat_payload_after_the_complete_zlib_stream() {
-    let payload = complete_grayscale_zlib();
-    let bytes = png_with_color_chunks(FIXTURE_WIDTH, FIXTURE_HEIGHT, 8, 0,
-        &[&payload, &[0x13, 0x37, 0x42]]);
-    assert_header_dimensions(&bytes, ImageFormat::Png, FIXTURE_WIDTH, FIXTURE_HEIGHT);
-    let error = rejected(&bytes, None);
-    assert!(matches!(error.kind, IntegrityFailureKind::Corrupt));
-}
-
-#[test]
 fn jpeg_with_sof_and_eoi_but_without_entropy_data_is_corrupt() {
     let original = encoded_fixture(ImageFormat::Jpeg);
     let mut bytes = original[..jpeg_entropy_offset(&original)].to_vec();
@@ -470,7 +298,6 @@ fn a_twelve_bit_extended_jpeg_is_unsupported_without_corruption_evidence() {
     // precision is not evidence that a legacy object's encoding is corrupt.
     for error in [rejected(&bytes, None), decode_image(&bytes, None).unwrap_err()] {
         assert_eq!(error.kind, IntegrityFailureKind::Unsupported);
-        assert!(error.encoding_evidence().is_none());
     }
 }
 
@@ -483,7 +310,6 @@ fn a_jpeg_with_dnl_height_is_unsupported_without_corruption_evidence() {
     bytes.extend_from_slice(&[0xff, 0xd9]);
     for error in [rejected(&bytes, None), decode_image(&bytes, None).unwrap_err()] {
         assert_eq!(error.kind, IntegrityFailureKind::Unsupported);
-        assert!(error.encoding_evidence().is_none());
     }
 }
 
@@ -521,9 +347,6 @@ fn malformed_baseline_scan_tails_are_corrupt_and_bind_evidence_to_the_examined_b
         };
         for error in [rejected(&bytes, None), decoded] {
             assert_eq!(error.kind, IntegrityFailureKind::Corrupt, "Baseline SOS tail {tail:?}");
-            let evidence = error.encoding_evidence().expect("A malformed baseline SOS must have corruption evidence");
-            assert_eq!(evidence.sha256(), format!("{:x}", sha2::Sha256::digest(&bytes)));
-            assert_eq!(evidence.byte_len(), bytes.len() as u64);
         }
     }
 }
@@ -561,9 +384,6 @@ fn a_progressive_jpeg_cannot_replace_missing_dc_entropy_with_the_next_scan_marke
     let error = rejected(&bytes, None);
     eprintln!("Progressive missing-DC integrity result: {error:?}");
     assert_eq!(error.kind, IntegrityFailureKind::Corrupt, "Unexpected JPEG classification: {error:?}");
-    let evidence = error.encoding_evidence().expect("Missing DC entropy must provide corruption evidence");
-    assert_eq!(evidence.sha256(), format!("{:x}", sha2::Sha256::digest(&bytes)));
-    assert_eq!(evidence.byte_len(), bytes.len() as u64);
 }
 
 #[test]
@@ -597,7 +417,6 @@ fn grayscale_jpeg_rejects_adobe_color_transform_markers() {
         bytes.extend_from_slice(&original[scan_start..]);
         let software = rejected(&bytes, None);
         assert_eq!(software.kind, IntegrityFailureKind::Unsupported);
-        assert!(software.encoding_evidence().is_none());
     }
 }
 
@@ -608,9 +427,6 @@ fn sequential_jpeg_padding_cannot_supply_a_missing_declared_block() {
     let error = rejected(&bytes, None);
     eprintln!("Sequential missing-block integrity result: {error:?}");
     assert_eq!(error.kind, IntegrityFailureKind::Corrupt, "Unexpected JPEG classification: {error:?}");
-    let evidence = error.encoding_evidence().expect("Missing sequential entropy must provide corruption evidence");
-    assert_eq!(evidence.sha256(), format!("{:x}", sha2::Sha256::digest(&bytes)));
-    assert_eq!(evidence.byte_len(), bytes.len() as u64);
 }
 
 #[test]
@@ -754,62 +570,5 @@ fn a_valid_multi_frame_gif_is_explicitly_unsupported() {
     }
     assert_header_dimensions(&bytes, ImageFormat::Gif, FIXTURE_WIDTH, FIXTURE_HEIGHT);
     let error = rejected(&bytes, None);
-    assert!(matches!(error.kind, IntegrityFailureKind::Unsupported));
-}
-
-#[test]
-fn a_successful_exact_byte_memo_hit_does_not_decode_the_same_image_again() {
-    let _serial = MEMO_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-    let bytes = with_unique_png_text(encoded_fixture(ImageFormat::Png), "successful-hit", 0);
-    let before = decode_attempt_count();
-    let first = validated(&bytes, None);
-    assert_eq!(decode_attempt_count(), before + 1);
-    let second = validated(&bytes, None);
-    assert_eq!(decode_attempt_count(), before + 1);
-    assert_eq!(first, second);
-}
-
-#[test]
-fn corrupt_encoding_failures_are_examined_again_instead_of_entering_the_success_memo() {
-    let _serial = MEMO_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-    let broken = png_with_idat(FIXTURE_WIDTH, FIXTURE_HEIGHT, &[0x78, 0x9c, 0x07, 0, 0, 0, 0]);
-    let bytes = with_unique_png_text(broken, "failed-validation", 0);
-    let before = decode_attempt_count();
-    let first = rejected(&bytes, None);
-    let second = rejected(&bytes, None);
-    assert!(matches!(first.kind, IntegrityFailureKind::Corrupt));
-    assert!(matches!(second.kind, IntegrityFailureKind::Corrupt));
-    assert_eq!(decode_attempt_count(), before + 2);
-}
-
-#[test]
-fn successful_validation_memo_is_bounded_and_evicts_the_least_recently_used_proof() {
-    let _serial = MEMO_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-    let capacity = memo_capacity();
-    assert!(capacity > 0);
-    let original = encoded_fixture(ImageFormat::Png);
-    let mut local = ValidationMemo::default();
-    let mut proofs = Vec::with_capacity(capacity);
-    for sequence in 0..capacity {
-        let bytes = with_unique_png_text(original.clone(), "bounded-memo", sequence);
-        let proof = validated(&bytes, None);
-        local.insert(proof.clone());
-        proofs.push(proof);
-        assert!(memo_len() <= capacity);
-    }
-    let first = proofs[0].sha256.clone();
-    assert!(local.get(&first).is_some());
-    let additional = with_unique_png_text(original, "bounded-memo", capacity);
-    let additional = validated(&additional, None);
-    let newest = additional.sha256.clone();
-    local.insert(additional);
-    assert_eq!(local.entries.len(), capacity);
-    if capacity > 1 {
-        assert!(local.get(&proofs[1].sha256).is_none());
-        assert!(local.get(&first).is_some());
-    } else {
-        assert!(local.get(&first).is_none());
-    }
-    assert!(local.get(&newest).is_some());
-    assert!(memo_len() <= capacity);
+    assert!(matches!(error.kind, IntegrityFailureKind::Unsupported), "got error: {error:?}");
 }

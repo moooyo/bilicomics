@@ -137,7 +137,7 @@ fn stage_profiling_preserves_sealed_source_complete_pixels_and_reading_anchor() 
 }
 
 #[test]
-fn profiling_hashes_a_path_once_and_never_rehashes_an_owned_input() {
+fn profiling_hashes_a_raw_path_once_and_never_hashes_a_receipt_decode() {
     let fixture = source_fixture("owned-input-identity");
     let hashes = crate::image_integrity::identity_computation_count();
     let mut path_profile = ReaderPreparationProfile::default();
@@ -146,26 +146,26 @@ fn profiling_hashes_a_path_once_and_never_rehashes_an_owned_input() {
     assert_stage(&path_profile, "source_read", 1, 1, 0);
     assert_stage(&path_profile, "source_hash", 1, 1, 0);
 
-    let input = HashedImage::new(fixture.encoded).unwrap();
+    let receipt = PageReceipt {
+        episode_id: "ep".into(), revision: "rev".into(), page_id: "p0".into(),
+        page_index: 0, file_name: format!("{}.png", source.proof.sha256()),
+        sha256: source.proof.sha256().to_owned(), bytes: fixture.encoded.len() as u64,
+        width: source.proof.width(), height: source.proof.height(), retained: false, verified_at: 1,
+    };
+    ReaderResources::shared().remove_digest(&receipt.sha256);
     let hashes = crate::image_integrity::identity_computation_count();
     let cancelled = AtomicBool::new(false);
-    let mut owned_profile = ReaderPreparationProfile::default();
-    let (proof, prepared) = load_hashed_source_profiled(&input, None, &cancelled, &mut owned_profile)
+    let mut receipt_profile = ReaderPreparationProfile::default();
+    let (proof, prepared) = decode_receipt_source_profiled(&receipt, &fixture.encoded, &cancelled, Some(&mut receipt_profile))
         .unwrap().unwrap();
     assert_eq!(proof, source.proof);
-    assert_eq!(prepared.unwrap().pixels.as_raw(), source.pixels.as_raw());
+    assert_eq!(prepared.pixels.as_raw(), source.pixels.as_raw());
     assert_eq!(crate::image_integrity::identity_computation_count(), hashes);
-    assert_unattempted(&owned_profile, &["source_read", "source_hash"]);
+    assert_unattempted(&receipt_profile, &["source_read", "source_hash"]);
 
-    let mut unchanged_profile = ReaderPreparationProfile::default();
-    let (unchanged_proof, unchanged) = load_hashed_source_profiled(&input, Some(&proof),
-        &cancelled, &mut unchanged_profile).unwrap().unwrap();
-    assert_eq!(unchanged_proof, proof);
-    assert!(unchanged.is_none());
-    assert_eq!((unchanged_profile.decoded_sources, unchanged_profile.reused_sources,
-        unchanged_profile.unchanged_sources), (0, 0, 1));
+    let cached = lookup_cached_receipt_source(&receipt, Some(&mut receipt_profile)).unwrap();
+    assert!(Arc::ptr_eq(&cached.pixels, &prepared.pixels));
     assert_eq!(crate::image_integrity::identity_computation_count(), hashes);
-    assert_unattempted(&unchanged_profile, &["source_read", "source_hash", "decode"]);
 }
 
 #[test]
@@ -227,13 +227,19 @@ fn a_failed_pixel_decode_reports_partial_work_after_complete_container_validatio
 }
 
 #[test]
-fn a_pre_cancelled_owned_input_leaves_the_profile_unattempted() {
+fn a_pre_cancelled_receipt_decode_leaves_the_profile_unattempted() {
     let fixture = source_fixture("pre-cancelled-input");
     let cancelled = AtomicBool::new(true);
-    for input in [HashedImage::new(fixture.encoded).unwrap(), HashedImage::new(vec![b'x'; 19]).unwrap()] {
+    let receipt = PageReceipt {
+        episode_id: "ep".into(), revision: "rev".into(), page_id: "p0".into(),
+        page_index: 0, file_name: format!("{}.png", "a".repeat(64)),
+        sha256: "a".repeat(64), bytes: fixture.encoded.len() as u64,
+        width: 1, height: 1, retained: false, verified_at: 1,
+    };
+    for bytes in [&fixture.encoded[..], &[b'x'; 19][..]] {
         let hashes = crate::image_integrity::identity_computation_count();
         let mut profile = ReaderPreparationProfile::default();
-        assert!(load_hashed_source_profiled(&input, None, &cancelled, &mut profile).unwrap().is_none());
+        assert!(decode_receipt_source_profiled(&receipt, bytes, &cancelled, Some(&mut profile)).unwrap().is_none());
         assert_eq!(profile, ReaderPreparationProfile::default());
         assert_eq!(crate::image_integrity::identity_computation_count(), hashes);
     }

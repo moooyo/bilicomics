@@ -128,6 +128,7 @@ impl PreparedPixels {
     }
 
     /// Return RGB8 bytes, materializing lazily if stored as deferred luma.
+    #[cfg(test)]
     pub(super) fn as_bytes(&self) -> &[u8] {
         self.rgb_buffer().as_bytes()
     }

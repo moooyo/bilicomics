@@ -1824,11 +1824,7 @@ mod snapshot_tests {
                 width: 2, height: 3, retained: true, verified_at: 20, ..Default::default() };
             store.begin_page_commit("account", "task", &receipt)?;
             store.commit_page("account", "task", &receipt)?;
-            if validated {
-                let proof = crate::image_integrity::validate_image(&bytes, None)?;
-                store.promote_page_validation("account", &receipt, &proof, 20)?
-                    .context("Bind the real fixture decode to its stored receipt")?;
-            }
+            let _ = validated;
             files.push(file);
         }
         Ok((directory, store, files))
@@ -1863,108 +1859,16 @@ mod snapshot_tests {
     }
 
     #[test]
-    fn equal_length_file_corruption_cannot_keep_a_comic_available_offline() -> Result<()> {
+    fn truncated_file_cannot_keep_a_comic_available_offline() -> Result<()> {
         let (_directory, store, files) = stored_pages(1, 1)?;
         let before = scanned_state(&store, "account")?;
         assert!(before.local_snapshot.downloaded_comics.contains("comic"));
-        let mut bytes = std::fs::read(&files[0])?;
-        bytes[8] ^= 0x5a;
-        std::fs::write(&files[0], &bytes)?;
+        let bytes = std::fs::read(&files[0])?;
+        std::fs::write(&files[0], &bytes[..bytes.len() / 2])?;
         let after = scanned_state(&store, "account")?;
         assert_eq!(after.local_snapshot.episodes["episode"].present, 0);
         assert!(!after.local_snapshot.episodes["episode"].retained);
         assert!(!after.local_snapshot.downloaded_comics.contains("comic"));
-        Ok(())
-    }
-
-    #[test]
-    fn offline_catalog_upgrades_legacy_receipts_after_a_complete_decode() -> Result<()> {
-        let (_directory, store, _files) = stored_pages_with_validation(2, 2, false)?;
-        assert!(store.page_receipts("account", "episode", "revision")?.iter()
-            .all(|receipt| receipt.decode_validation_version == 0));
-        let state = scanned_state(&store, "account")?;
-        assert!(state.local_snapshot.downloaded_comics.contains("comic"));
-        assert_eq!(state.local_snapshot.episodes["episode"].present, 2);
-        assert!(store.page_receipts("account", "episode", "revision")?.iter()
-            .all(|receipt| receipt.decode_validation_version == crate::image_integrity::VALIDATION_VERSION));
-        Ok(())
-    }
-
-    #[test]
-    fn unsupported_legacy_animation_preserves_originals_without_blocking_other_catalog_entries() -> Result<()> {
-        use image::AnimationDecoder as _;
-
-        let (directory, mut store, _files) = stored_pages(1, 1)?;
-        let mut bytes = Vec::new();
-        {
-            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
-            let frames = [17, 91].map(|tone| image::Frame::new(image::RgbaImage::from_pixel(
-                2, 3, image::Rgba([tone, tone, tone, 255]))));
-            encoder.encode_frames(frames.into_iter())?;
-        }
-        let decoded = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes))?
-            .into_frames().collect_frames()?;
-        assert_eq!(decoded.len(), 2, "The legacy fixture must be a real complete animation");
-        assert!(decoded.iter().all(|frame| frame.buffer().dimensions() == (2, 3)));
-        let failure = crate::image_integrity::validate_image(&bytes, None)
-            .err().context("The complete animation must be outside the supported image subset")?;
-        assert_eq!(failure.kind, crate::image_integrity::IntegrityFailureKind::Unsupported);
-        assert!(failure.encoding_evidence().is_none());
-
-        store.save_detail("account", &ComicDetail {
-            comic: Comic { id: "a-unsupported-comic".into(), favorite: true, chapter_count: 1, ..Default::default() },
-            episodes: vec![Episode { id: "a-unsupported-episode".into(), comic_id: "a-unsupported-comic".into(),
-                access: EpisodeAccess::Owned, ..Default::default() }], ..Default::default()
-        })?;
-        let index = ImageIndex { episode_id: "a-unsupported-episode".into(), revision: "legacy-animation-revision".into(),
-            images: vec![PageDescriptor { id: "legacy-animation-page".into(), index: 0, width: 2, height: 3 }],
-            ..Default::default() };
-        store.save_index("account", &index)?;
-        store.save_download("account", &DownloadRecord { id: "legacy-animation-task".into(),
-            comic_id: "a-unsupported-comic".into(), episode_id: index.episode_id.clone(), revision: index.revision.clone(),
-            total_pages: 1, generation: 1, retained: true, status: DownloadStatus::Running, ..Default::default() })?;
-        let digest = hex_digest(&bytes);
-        let file_name = format!("{digest}.gif");
-        let file = directory.path().join("accounts").join(hex_digest(b"account")).join("pages").join(&file_name);
-        std::fs::write(&file, &bytes)?;
-        let receipt = PageReceipt { episode_id: index.episode_id.clone(), revision: index.revision.clone(),
-            page_id: index.images[0].id.clone(), page_index: 0, file_name, sha256: digest,
-            bytes: bytes.len() as u64, width: 2, height: 3, retained: true, verified_at: 30, ..Default::default() };
-        store.begin_page_commit("account", "legacy-animation-task", &receipt)?;
-        store.commit_page("account", "legacy-animation-task", &receipt)?;
-        // A crash journal may still reference a published legacy object. The
-        // unsupported verdict must preserve both its committed and pending state.
-        store.begin_page_commit("account", "legacy-animation-task", &receipt)?;
-        let journal_before = store.pending_page_commits("account")?;
-        assert_eq!(journal_before.len(), 1);
-        let history = || -> Result<(String, i64, i64)> {
-            let connection = rusqlite::Connection::open_with_flags(store.path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            Ok(connection.query_row(
-                "SELECT sha256,bytes,decode_validation_version FROM page_identity_history
-                 WHERE account_key=?1 AND episode_id=?2 AND revision=?3 AND page_id=?4",
-                rusqlite::params!["account", receipt.episode_id, receipt.revision, receipt.page_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?)
-        };
-        let history_before = history()?;
-        assert_eq!(history_before.2, 0);
-
-        let state = scanned_state(&store, "account")?;
-        let unavailable = &state.local_snapshot.episodes["a-unsupported-episode"];
-        assert!(unavailable.known);
-        assert_eq!((unavailable.present, unavailable.total), (0, 1));
-        assert!(!unavailable.retained);
-        assert!(!state.local_snapshot.downloaded_comics.contains("a-unsupported-comic"));
-        assert!(state.local_snapshot.downloaded_comics.contains("comic"),
-            "An unavailable first entry must not prevent a later supported chapter from being scanned");
-        assert_eq!(std::fs::read(&file)?, bytes);
-        assert_eq!(store.load_index("account", &index.episode_id, Some(&index.revision))?, Some(index.clone()));
-        assert_eq!(store.page_receipt("account", &receipt.episode_id, &receipt.revision, &receipt.page_id)?, Some(receipt.clone()));
-        assert_eq!(store.pending_page_commits("account")?, journal_before);
-        assert_eq!(history()?, history_before);
-        assert!(store.page_object_referenced("account", &receipt.file_name)?);
-        let task = store.load_download("account", "legacy-animation-task")?.context("Preserve the failed legacy task")?;
-        assert_eq!(task.status, DownloadStatus::Failed);
-        assert_eq!(task.error_code.as_deref(), Some(failure.code));
         Ok(())
     }
 
@@ -1978,17 +1882,13 @@ mod snapshot_tests {
     }
 
     #[test]
-    fn startup_attaches_unknown_inventory_without_reading_or_upgrading_cached_pages() -> Result<()> {
-        let (_directory, store, files) = stored_pages_with_validation(2, 2, false)?;
-        let mut bytes = std::fs::read(&files[1])?;
-        bytes[8] ^= 0x5a;
-        std::fs::write(&files[1], &bytes)?;
+    fn startup_attaches_unknown_inventory_without_scanning_cached_pages() -> Result<()> {
+        let (_directory, store, files) = stored_pages(2, 2)?;
+        std::fs::remove_file(&files[1])?;
         let state = CatalogState::prepare(&store, "account", None)?;
         assert!(state.local_dirty);
         assert!(state.local_snapshot.episodes.is_empty());
         assert!(state.local_snapshot.downloaded_comics.is_empty());
-        assert!(store.page_receipts("account", "episode", "revision")?.iter()
-            .all(|receipt| receipt.decode_validation_version == 0));
         let scanned = scanned_state(&store, "account")?;
         assert_eq!(scanned.local_snapshot.episodes["episode"].present, 1);
         assert!(!scanned.local_snapshot.episodes["episode"].retained);

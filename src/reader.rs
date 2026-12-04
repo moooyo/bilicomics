@@ -19,7 +19,11 @@ use std::io::Cursor;
 use image::{ImageFormat, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 
-use crate::{domain::{ImageIndex, ReadingAnchor, ReadingMode}, image_integrity::{HashedImage, IntegrityError, ValidatedImage}};
+use crate::{
+    domain::{ImageIndex, ReadingAnchor, ReadingMode},
+    image_integrity::{IntegrityError, ValidatedImage},
+    store::PageReceipt,
+};
 use crate::performance::Span;
 pub use crate::performance::{StageMap, StageTotals};
 
@@ -1540,19 +1544,57 @@ fn load_changed_source_with_profile(path: &Path, previous: Option<&ValidatedImag
     decode_source_bytes_profiled(&encoded, ReaderResources::shared(), previous, profile)
 }
 
-/// Prepare pixels from the resolver's single immutable read and digest.
-/// The outer None is cancellation; an inner None is an unchanged sealed source.
-pub(crate) fn load_hashed_source(input: &HashedImage, previous: Option<&ValidatedImage>, cancelled: &AtomicBool)
-    -> std::result::Result<Option<(ValidatedImage, Option<ValidatedGraySource>)>, IntegrityError>
-{
-    load_hashed_source_with_profile(input, previous, cancelled, None)
+/// Check the shared decoded source cache for a committed receipt before reading disk.
+pub(crate) fn lookup_cached_receipt_source(
+    receipt: &PageReceipt, mut profile: Option<&mut ReaderPreparationProfile>,
+) -> Option<ValidatedGraySource> {
+    let resources = ReaderResources::shared();
+    let hit = resources.lookup_digest(&receipt.sha256)
+        .filter(|(proof, _)| proof.byte_len() == receipt.bytes
+            && proof.width() == receipt.width && proof.height() == receipt.height)
+        .map(|(proof, pixels)| ValidatedGraySource { proof, pixels });
+    if hit.is_some() {
+        if let Some(profile) = profile.as_deref_mut() {
+            profile.reused_sources = profile.reused_sources.saturating_add(1);
+        }
+    }
+    hit
 }
 
-pub(crate) fn load_hashed_source_profiled(input: &HashedImage, previous: Option<&ValidatedImage>, cancelled: &AtomicBool,
-    profile: &mut ReaderPreparationProfile)
-    -> std::result::Result<Option<(ValidatedImage, Option<ValidatedGraySource>)>, IntegrityError>
-{
-    load_hashed_source_with_profile(input, previous, cancelled, Some(profile))
+/// Decode a committed receipt-backed local page without recomputing SHA-256.
+pub(crate) fn decode_receipt_source_profiled(
+    receipt: &PageReceipt, encoded: &[u8], cancelled: &AtomicBool,
+    mut profile: Option<&mut ReaderPreparationProfile>,
+) -> std::result::Result<Option<(ValidatedImage, ValidatedGraySource)>, IntegrityError> {
+    let resources = ReaderResources::shared();
+    let is_cancelled = || cancelled.load(Ordering::Acquire);
+    if profile.is_some() && is_cancelled() { return Ok(None); }
+    let started = profile_start(&profile);
+    let result = crate::image_integrity::decode_local_image_cancellable_profiled(
+        encoded, None, &is_cancelled,
+        profile.as_deref_mut().map(|profile| &mut profile.stages),
+    );
+    let completed = matches!(&result, Ok(Some(_)));
+    profile_elapsed(&mut profile, started, "aggregate_integrity", completed,
+        completed.then_some(|profile: &mut ReaderPreparationProfile| &mut profile.integrity_decode_us));
+    let Some((format, extension, decoded)) = result.map_err(|error| {
+        if error.kind == crate::image_integrity::IntegrityFailureKind::Corrupt {
+            resources.remove_digest(&receipt.sha256);
+        }
+        error
+    })? else { return Ok(None); };
+    let proof = ValidatedImage::from_verified(
+        decoded.width(), decoded.height(), format, extension,
+        receipt.sha256.clone(), encoded.len() as u64,
+    );
+    let decoded_reusable = crate::image_integrity::ReusableImage::Decoded(decoded);
+    profile_source(&mut profile, &decoded_reusable);
+    let started = profile_start(&profile);
+    let source = prepare_gray_source(&proof, decoded_reusable, resources, &is_cancelled);
+    let completed = profile.is_none() || !is_cancelled();
+    profile_elapsed(&mut profile, started, "grayscale", completed, Some(|profile| &mut profile.grayscale_us));
+    if is_cancelled() { return Ok(None); }
+    Ok(source.map(|source| (proof, source)))
 }
 
 /// A retained proof may suppress preparation only when its caller has already
@@ -1561,65 +1603,12 @@ pub(crate) fn prepare_changed_source(path: &Path, previous: Option<&ValidatedIma
     preparation: SourcePreparation, cancelled: &AtomicBool, mut profile: Option<&mut ReaderPreparationProfile>)
     -> Result<Option<PreparedGraySource>>
 {
+    let _ = preparation;
     if cancelled.load(Ordering::Acquire) { return Ok(None); }
     let encoded = read_source_bytes_profiled(path, &mut profile)?;
-    let input = HashedImage::new_profiled(encoded, profile.as_deref_mut().map(|value| &mut value.stages))
-        .map_err(reader_integrity_error)?;
-    let result = prepare_hashed_source(&input, previous, preparation, cancelled, profile)
-        .map_err(reader_integrity_error)?;
-    Ok(result.and_then(|(_, source)| source))
-}
-
-pub(crate) fn prepare_hashed_source(input: &HashedImage, previous: Option<&ValidatedImage>,
-    preparation: SourcePreparation, cancelled: &AtomicBool, profile: Option<&mut ReaderPreparationProfile>)
-    -> std::result::Result<Option<(ValidatedImage, Option<PreparedGraySource>)>, IntegrityError>
-{
     if cancelled.load(Ordering::Acquire) { return Ok(None); }
-    // The sealed previous proof is bound to this immutable read. Its frame's
-    // preparation identity is checked before the caller supplies it here.
-    let unchanged = previous.filter(|proof| proof.sha256() == input.sha256()
-        && proof.byte_len() == input.byte_len()
-        && proof.validation_version() == crate::image_integrity::VALIDATION_VERSION);
-    let _ = preparation;
-    load_hashed_source_with_profile(input, unchanged, cancelled, profile)
-        .map(|result| result.map(|(proof, source)| (proof, source.map(PreparedGraySource::Original))))
-}
-
-fn reader_integrity_error(error: IntegrityError) -> ReaderError {
-    match error.kind {
-        crate::image_integrity::IntegrityFailureKind::ResourceLimit => ReaderError::SourceImageTooLarge,
-        crate::image_integrity::IntegrityFailureKind::Unsupported => ReaderError::UnsupportedFormat,
-        crate::image_integrity::IntegrityFailureKind::Corrupt => ReaderError::CorruptImage,
-    }
-}
-
-fn load_hashed_source_with_profile(input: &HashedImage, previous: Option<&ValidatedImage>, cancelled: &AtomicBool,
-    mut profile: Option<&mut ReaderPreparationProfile>)
-    -> std::result::Result<Option<(ValidatedImage, Option<ValidatedGraySource>)>, IntegrityError>
-{
-    let resources = ReaderResources::shared();
-    let is_cancelled = || cancelled.load(Ordering::Acquire);
-    // A pre-cancelled call did no image work and retains the original empty
-    // profile outcome. The unprofiled path keeps its existing check ordering.
-    if profile.is_some() && is_cancelled() { return Ok(None); }
-    let started = profile_start(&profile);
-    let result = crate::image_integrity::decode_hashed_image_with_reuse_cancellable_profiled(input, None,
-        |digest| reusable_source(resources, previous, digest), &is_cancelled,
-        profile.as_deref_mut().map(|profile| &mut profile.stages));
-    let completed = matches!(&result, Ok(Some(_)));
-    profile_elapsed(&mut profile, started, "aggregate_integrity", completed,
-        completed.then_some(|profile: &mut ReaderPreparationProfile| &mut profile.integrity_decode_us));
-    let Some((proof, decoded)) = result.map_err(|error| {
-        if let Some(evidence) = error.encoding_evidence() { resources.remove_digest(evidence.sha256()); }
-        error
-    })? else { return Ok(None); };
-    profile_source(&mut profile, &decoded);
-    let started = profile_start(&profile);
-    let source = prepare_gray_source(&proof, decoded, resources, &is_cancelled);
-    let completed = profile.is_none() || !is_cancelled();
-    profile_elapsed(&mut profile, started, "grayscale", completed, Some(|profile| &mut profile.grayscale_us));
-    if is_cancelled() { return Ok(None); }
-    Ok(Some((proof, source)))
+    let source = decode_source_bytes_profiled(&encoded, ReaderResources::shared(), previous, profile)?;
+    Ok(source.map(PreparedGraySource::Original))
 }
 
 fn read_source_bytes_profiled(path: &Path, profile: &mut Option<&mut ReaderPreparationProfile>) -> Result<Vec<u8>> {
@@ -1650,6 +1639,7 @@ fn decode_bounded_bytes_with_resources(encoded: &[u8], resources: &ReaderResourc
     decode_source_bytes(encoded, resources, None)?.map(|source| source.pixels).ok_or(ReaderError::InvalidDescriptor)
 }
 
+#[cfg(test)]
 fn decode_source_bytes(encoded: &[u8], resources: &ReaderResources, previous: Option<&ValidatedImage>)
     -> Result<Option<ValidatedGraySource>>
 {
@@ -1668,7 +1658,6 @@ fn decode_source_bytes_profiled(encoded: &[u8], resources: &ReaderResources, pre
     profile_elapsed(&mut profile, started, "aggregate_integrity", completed,
         completed.then_some(|profile: &mut ReaderPreparationProfile| &mut profile.integrity_decode_us));
     let (proof, decoded) = result.map_err(|error| {
-        if let Some(evidence) = error.encoding_evidence() { resources.remove_digest(evidence.sha256()); }
         match error.kind {
             crate::image_integrity::IntegrityFailureKind::ResourceLimit => ReaderError::SourceImageTooLarge,
             crate::image_integrity::IntegrityFailureKind::Unsupported => ReaderError::UnsupportedFormat,

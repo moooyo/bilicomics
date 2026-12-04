@@ -186,7 +186,7 @@ impl AcquisitionSource for BiliClient {
 }
 
 fn acquired_page(image: VerifiedImage) -> AcquiredPage {
-    AcquiredPage { bytes: image.bytes, width: image.width, height: image.height, sha256: Some(image.sha256) }
+    AcquiredPage { bytes: image.bytes, width: image.width, height: image.height, sha256: Some(image.sha256), proof: image.proof }
 }
 
 fn source_failure(error: SourceError) -> AcquisitionFailure {

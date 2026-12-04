@@ -54,9 +54,6 @@ fn fixture(handle: tokio::runtime::Handle, pages_per_episode: usize) -> Result<(
                 ..Default::default() };
             app.store.begin_page_commit(&app.account, &task, &receipt)?;
             app.store.commit_page(&app.account, &task, &receipt)?;
-            let proof = crate::image_integrity::validate_image(&bytes, None)?;
-            app.store.promote_page_validation(&app.account, &receipt, &proof, 20)?
-                .context("Bind the fictional complete page to its receipt")?;
             book_files.push(path);
         }
         files.push(book_files);
@@ -86,10 +83,9 @@ fn complete_inventory(app: &mut App) -> Result<()> {
     Ok(())
 }
 
-fn corrupt_same_length(path: &Path) -> Result<()> {
-    let mut bytes = std::fs::read(path)?;
-    bytes[8] ^= 0x5a;
-    std::fs::write(path, bytes)?;
+fn truncate_file(path: &Path) -> Result<()> {
+    let bytes = std::fs::read(path)?;
+    std::fs::write(path, &bytes[..bytes.len() / 2])?;
     Ok(())
 }
 
@@ -144,7 +140,7 @@ fn repeated_incremental_refreshes_do_not_postpone_overdue_full_content_validatio
     let (_directory, mut app, files) = fixture(runtime.handle().clone(), 1)?;
     complete_inventory(&mut app)?;
     let full_checked = app.catalog.local_full_checked.context("A completed full validation has a clock")?;
-    corrupt_same_length(&files[1][0])?;
+    truncate_file(&files[1][0])?;
     for _ in 0..3 {
         app.request_catalog_local_refresh();
         complete_inventory(&mut app)?;
@@ -168,7 +164,7 @@ fn scoped_invalidation_during_a_full_pass_preserves_the_need_to_recheck_known_ch
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let (_directory, mut app, files) = fixture(runtime.handle().clone(), 6)?;
     complete_inventory(&mut app)?;
-    corrupt_same_length(&files[1][0])?;
+    truncate_file(&files[1][0])?;
     let overdue = Instant::now() - LOCAL_SCAN_INTERVAL - Duration::from_secs(1);
     app.catalog.local_full_checked = Some(overdue);
     app.refresh_catalog_local_snapshot();

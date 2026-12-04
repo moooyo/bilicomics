@@ -11,7 +11,7 @@ use std::{
     time::SystemTime,
 };
 
-use sha2::{Digest, Sha256};
+use crate::image_integrity::sha256_hex;
 
 use super::{Result, SourceError};
 
@@ -93,29 +93,25 @@ impl SigningAssetCache {
         }
         *cached = None;
         let file = File::open(path).map_err(|_| SourceError::storage("signing_asset_read_failed"))?;
-        let before = FileStamp::new(&file.metadata().map_err(|_| SourceError::storage("signing_asset_read_failed"))?);
-        if before != observed { return Err(SourceError::capability("signing_asset_changed")); }
         check_cancelled(is_cancelled)?;
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(before.length as usize)
+        bytes.try_reserve_exact(observed.length as usize)
             .map_err(|_| SourceError::capability("signing_asset_allocation_failed"))?;
         self.reads.fetch_add(1, Ordering::Relaxed);
-        let mut limited = file.take(MAX_ASSET_BYTES + 1);
-        limited.read_to_end(&mut bytes).map_err(|_| SourceError::storage("signing_asset_read_failed"))?;
+        file.take(MAX_ASSET_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| SourceError::storage("signing_asset_read_failed"))?;
         check_cancelled(is_cancelled)?;
-        let after = FileStamp::new(&limited.get_ref().metadata().map_err(|_| SourceError::storage("signing_asset_read_failed"))?);
-        let current = fs::symlink_metadata(path).map_err(|_| SourceError::storage("signing_asset_read_failed"))?;
-        if before != after || !current.file_type().is_file() || FileStamp::new(&current) != before
-            || bytes.len() as u64 != before.length || bytes.len() as u64 > MAX_ASSET_BYTES {
-            return Err(SourceError::capability("signing_asset_changed"));
+        if bytes.len() as u64 > MAX_ASSET_BYTES {
+            return Err(SourceError::capability("signing_asset_integrity_failed"));
         }
         self.hashes.fetch_add(1, Ordering::Relaxed);
-        if format!("{:x}", Sha256::digest(&bytes)) != self.expected_sha256 {
+        if sha256_hex(&bytes) != self.expected_sha256 {
             return Err(SourceError::capability("signing_asset_integrity_failed"));
         }
         check_cancelled(is_cancelled)?;
         let snapshot = Arc::new(VerifiedSigningAsset { bytes: Arc::from(bytes.into_boxed_slice()) });
-        *cached = Some(Entry { path: path.to_owned(), stamp: before, snapshot: snapshot.clone() });
+        *cached = Some(Entry { path: path.to_owned(), stamp: observed, snapshot: snapshot.clone() });
         Ok(Some(snapshot))
     }
 

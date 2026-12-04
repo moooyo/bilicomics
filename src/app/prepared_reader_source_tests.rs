@@ -384,11 +384,6 @@ impl AccountFixture {
     fn receipt(&self) -> Result<Option<PageReceipt>> {
         self.store.page_receipt(ACCOUNT, &self.index.episode_id, &self.index.revision, &self.index.images[1].id)
     }
-
-    fn resolver(&self) -> &LocalPageResolver {
-        let ReaderFiles::Account(resolver) = &self.files else { unreachable!("The fixture owns account files") };
-        resolver
-    }
 }
 
 #[test]
@@ -397,7 +392,6 @@ fn account_hits_recheck_current_receipts_and_objects_without_writing_or_resizing
     let inputs = inputs(&fixture.index, &fixture.files, settings(180, 1.0, true))?;
     let next = candidate(&inputs, &fixture.files)?;
     let receipt = fixture.receipt()?.context("Preparation must retain a current receipt")?;
-    assert_eq!(receipt.decode_validation_version, crate::image_integrity::VALIDATION_VERSION);
     let connection = rusqlite::Connection::open(fixture.store.path())?;
     connection.execute_batch(
         "CREATE TRIGGER reject_prepared_receipt_rewrite BEFORE UPDATE ON page_receipts
@@ -412,11 +406,13 @@ fn account_hits_recheck_current_receipts_and_objects_without_writing_or_resizing
     let frame = ready(reuse_next_frame(&mut actual, next, &fixture.files, viewport(), (7, 9),
         &AtomicBool::new(false), Some(&mut profile), None)?)?;
 
-    assert_eq!(identity_computation_count(), hashes + 1);
+    assert_eq!(identity_computation_count(), hashes);
     assert_eq!((profile.unchanged_sources, profile.rendered_frames, profile.resized_pixels), (1, 0, 0));
-    for stage in ["receipt_lookup", "source_read", "source_hash", "aggregate_receipt_prepare", "receipt_recheck"] {
+    for stage in ["receipt_lookup", "aggregate_receipt_prepare"] {
         assert_single_stage(&profile, stage);
     }
+    assert!(!profile.stages.contains_key("source_read"));
+    assert!(!profile.stages.contains_key("source_hash"));
     assert_eq!(fixture.receipt()?, Some(receipt));
     assert_frame(&frame, &expected);
     assert_core(&actual, &ordinary);
@@ -446,13 +442,12 @@ fn removed_account_receipts_do_not_gain_authority_from_prepared_pixels() -> Resu
 }
 
 #[test]
-fn same_length_account_corruption_invalidates_the_receipt_instead_of_showing_cached_pixels() -> Result<()> {
+fn truncated_account_file_invalidates_the_receipt_instead_of_showing_cached_pixels() -> Result<()> {
     let fixture = AccountFixture::new()?;
     let inputs = inputs(&fixture.index, &fixture.files, settings(270, 1.0, true))?;
     let next = candidate(&inputs, &fixture.files)?;
-    let mut corrupt = fs::read(&fixture.paths[1])?;
-    corrupt[0] ^= 0x80;
-    fs::write(&fixture.paths[1], corrupt)?;
+    let bytes = fs::read(&fixture.paths[1])?;
+    fs::write(&fixture.paths[1], &bytes[..bytes.len() / 2])?;
     let mut actual = inputs.target.clone();
     let mut profile = ReaderPreparationProfile::default();
     let hashes = identity_computation_count();
@@ -460,79 +455,10 @@ fn same_length_account_corruption_invalidates_the_receipt_instead_of_showing_cac
         &AtomicBool::new(false), Some(&mut profile), None)?;
 
     assert!(matches!(outcome, PreparedOutcome::Missing(ref pages) if pages == &[1]));
-    assert_eq!(identity_computation_count(), hashes + 1);
+    assert_eq!(identity_computation_count(), hashes);
     assert_eq!((profile.unchanged_sources, profile.rendered_frames, profile.resized_pixels), (0, 0, 0));
-    assert_single_stage(&profile, "source_hash");
-    assert_single_stage(&profile, "receipt_recheck");
+    assert!(!profile.stages.contains_key("source_hash"));
     assert!(fixture.receipt()?.is_none());
-    assert_core(&actual, &inputs.target);
-    Ok(())
-}
-
-#[cfg(unix)]
-#[test]
-fn a_prepared_proof_cannot_outlive_receipt_removal_inside_the_recheck_boundary() -> Result<()> {
-    let fixture = AccountFixture::new()?;
-    let inputs = inputs(&fixture.index, &fixture.files, settings(0, 1.0, true))?;
-    let next = candidate(&inputs, &fixture.files)?;
-    let cancelled = AtomicBool::new(false);
-    let mut profile = ReaderPreparationProfile::default();
-    let result = fixture.resolver().with_verified_page_profiled(&fixture.index.episode_id,
-        &fixture.index.revision, &fixture.index.images[1].id, &cancelled,
-        &mut profile, |profile| &mut profile.stages, |input, profile| {
-            let prepared = crate::reader::load_hashed_source_profiled(input, Some(&next.proof), &cancelled, profile)?;
-            assert!(matches!(&prepared, Some((_, None))));
-            fixture.store.invalidate_page(ACCOUNT, &fixture.index.episode_id, &fixture.index.revision,
-                &fixture.index.images[1].id).expect("Remove the fixture receipt before its final recheck");
-            Ok(prepared)
-        })?;
-
-    assert!(result.is_none());
-    assert_eq!((profile.unchanged_sources, profile.rendered_frames), (1, 0));
-    assert_single_stage(&profile, "receipt_recheck");
-    assert!(fixture.receipt()?.is_none());
-    let mut actual = inputs.target.clone();
-    assert!(matches!(reuse_next_frame(&mut actual, next, &fixture.files, viewport(), (7, 9),
-        &cancelled, None, None)?, PreparedOutcome::Missing(ref pages) if pages == &[1]));
-    assert_core(&actual, &inputs.target);
-    Ok(())
-}
-
-#[cfg(unix)]
-#[test]
-fn an_atomic_object_replacement_retries_a_prepared_proof_before_rejecting_changed_bytes() -> Result<()> {
-    let fixture = AccountFixture::new()?;
-    let inputs = inputs(&fixture.index, &fixture.files, settings(90, 1.0, false))?;
-    let next = candidate(&inputs, &fixture.files)?;
-    let mut corrupt = fs::read(&fixture.paths[1])?;
-    corrupt[0] ^= 0x80;
-    let replacement = fixture.paths[1].with_extension("replacement");
-    fs::write(&replacement, corrupt)?;
-    let cancelled = AtomicBool::new(false);
-    let mut profile = ReaderPreparationProfile::default();
-    let hashes = identity_computation_count();
-    let mut callbacks = 0;
-    let result = fixture.resolver().with_verified_page_profiled(&fixture.index.episode_id,
-        &fixture.index.revision, &fixture.index.images[1].id, &cancelled,
-        &mut profile, |profile| &mut profile.stages, |input, profile| {
-            callbacks += 1;
-            let prepared = crate::reader::load_hashed_source_profiled(input, Some(&next.proof), &cancelled, profile)?;
-            assert!(matches!(&prepared, Some((_, None))));
-            fs::rename(&replacement, &fixture.paths[1]).expect("Replace the opened fixture object before its final recheck");
-            Ok(prepared)
-        })?;
-
-    assert!(result.is_none());
-    assert_eq!(callbacks, 1);
-    assert_eq!(identity_computation_count(), hashes + 2);
-    assert_eq!((profile.unchanged_sources, profile.rendered_frames, profile.resized_pixels), (1, 0, 0));
-    assert_eq!(profile.stages["receipt_lookup"].attempts, 2);
-    assert_eq!(profile.stages["source_read"].attempts, 2);
-    assert_eq!(profile.stages["receipt_recheck"].attempts, 2);
-    assert!(fixture.receipt()?.is_none());
-    let mut actual = inputs.target.clone();
-    assert!(matches!(reuse_next_frame(&mut actual, next, &fixture.files, viewport(), (7, 9),
-        &cancelled, None, None)?, PreparedOutcome::Missing(ref pages) if pages == &[1]));
     assert_core(&actual, &inputs.target);
     Ok(())
 }

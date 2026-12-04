@@ -258,12 +258,6 @@ fn decoder_fault(error: DecodeErrors) -> Fault {
     }
 }
 
-/// Decode all pixels with strict entropy consumption while retaining progressive support.
-pub(super) fn decode_jpeg(bytes: &[u8]) -> Result<DynamicImage> {
-    Ok(decode_jpeg_cancellable(bytes, &|| false)?
-        .expect("an uncancelled JPEG decode must not return cancellation"))
-}
-
 fn strict_options(space: ColorSpace) -> DecoderOptions {
     DecoderOptions::default().set_strict_mode(true)
         .set_max_width(u16::MAX as usize).set_max_height(u16::MAX as usize)

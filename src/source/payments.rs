@@ -6,8 +6,8 @@ use super::normalize::safe_extra;
 use super::{AuthSession, BiliClient, ErrorKind, PurchaseMethod, PurchaseRequest, PurchaseScope, QuoteScope,
     RechargeConfig, RechargeOption, RechargeOrder, Result, SourceError};
 use chrono::Datelike;
+use crate::image_integrity::sha256_hex;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -420,7 +420,7 @@ fn option_fingerprint(option: &Map<String, Value>, config: &Map<String, Value>) 
 
 fn hash_json(value: &Value) -> Result<String> {
     let bytes = serde_json::to_vec(value).map_err(|_| SourceError::protocol("recharge_fingerprint_invalid"))?;
-    Ok(format!("{:x}", Sha256::digest(&bytes)))
+    Ok(sha256_hex(&bytes))
 }
 
 fn order_id(value: &Value) -> Option<String> {

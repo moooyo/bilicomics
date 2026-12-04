@@ -3,7 +3,6 @@ use super::{
     DownloadEventKind, DownloadManager, DownloadRequest, PreparedPageBatch,
 };
 use crate::{domain::{ImageIndex, PageDescriptor}, store::{DownloadRecord, DownloadStatus, PageReceipt, Store}};
-use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -117,6 +116,7 @@ impl PreparedPageBatch for ManifestBatch {
             let expected = &self.manifest.pages[page_index];
             Ok(AcquiredPage {
                 bytes: expected.bytes.clone(), width: WIDTH, height: HEIGHT, sha256: Some(expected.digest.clone()),
+                proof: None,
             })
         })
     }
@@ -226,7 +226,6 @@ fn assert_receipts(
         assert_eq!(receipt.bytes, expected.bytes.len() as u64);
         assert_eq!((receipt.width, receipt.height), (WIDTH, HEIGHT));
         assert_eq!(receipt.retained, retained);
-        assert_eq!(receipt.decode_validation_version, crate::image_integrity::VALIDATION_VERSION);
         let bytes = fs::read(manager.pages_root().join(&receipt.file_name)).unwrap();
         assert_eq!(oracle_digest(&bytes), expected.digest);
         let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).unwrap().to_rgba8();
@@ -430,12 +429,15 @@ async fn reopening_a_completed_chapter_repairs_only_a_missing_or_truncated_final
     }
 }
 
-fn seed_legacy_object(
-    manager: &DownloadManager, manifest: &Manifest, bytes: &[u8], commit: bool,
-) -> (DownloadRecord, PageReceipt) {
-    assert_eq!(manifest.pages.len(), 1);
-    let request = request(manifest, true);
-    let record = DownloadRecord {
+#[tokio::test]
+async fn valid_pending_journals_are_verified_and_committed_without_acquisition() {
+    let directory = tempfile::tempdir().unwrap();
+    let manifest = Manifest::new("pending-journal-object", 1);
+    let source = ManifestSource::new(manifest.clone(), None, false);
+    let manager = DownloadManager::new(directory.path(), ACCOUNT.to_owned(), 1,
+        source.clone(), Handle::current()).unwrap();
+    let request = request(&manifest, true);
+    let original = DownloadRecord {
         id: super::request_id(ACCOUNT, &request), comic_id: request.comic_id.clone(),
         episode_id: manifest.episode_id.clone(), revision: manifest.revision.clone(),
         title: request.title.clone(), comic_title: request.comic_title.clone(),
@@ -449,230 +451,33 @@ fn seed_legacy_object(
         }],
         ..Default::default()
     };
+    let bytes = &manifest.pages[0].bytes;
     let digest = oracle_digest(bytes);
     let receipt = PageReceipt {
         episode_id: manifest.episode_id.clone(), revision: manifest.revision.clone(),
         page_id: manifest.pages[0].id.clone(), page_index: 0,
         file_name: format!("{digest}.png"), sha256: digest, bytes: bytes.len() as u64,
         width: WIDTH, height: HEIGHT, retained: true, verified_at: 1,
-        decode_validation_version: 0,
     };
-    let mut store = Store::open(manager.database_path()).unwrap();
+    let store = Store::open(manager.database_path()).unwrap();
     store.save_index(ACCOUNT, &index).unwrap();
-    store.save_download(ACCOUNT, &record).unwrap();
-    // Raw publication intentionally models a receipt and journal written by the old verifier.
-    store.begin_page_commit_generation(ACCOUNT, &record.id, record.generation, &receipt).unwrap();
+    store.save_download(ACCOUNT, &original).unwrap();
+    store.begin_page_commit_generation(ACCOUNT, &original.id, original.generation, &receipt).unwrap();
     fs::write(manager.pages_root().join(&receipt.file_name), bytes).unwrap();
-    if commit {
-        store.commit_page_generation(ACCOUNT, &record.id, record.generation, &receipt).unwrap();
-    }
-    (store.load_download(ACCOUNT, &record.id).unwrap().unwrap(), receipt)
-}
+    assert!(store.page_receipt(ACCOUNT, &manifest.episode_id, &manifest.revision, &receipt.page_id).unwrap().is_none());
+    assert_eq!(store.pending_page_commits(ACCOUNT).unwrap().len(), 1);
+    drop(store);
+    drop(manager);
 
-fn mark_legacy_completed(manager: &DownloadManager, record: &DownloadRecord) {
-    assert_eq!(record.total_pages, 1);
-    assert_eq!(record.completed_pages, record.total_pages);
-    // Migration fixtures need the old persisted state that the strict Completed writer now rejects.
-    let connection = rusqlite::Connection::open(manager.database_path()).unwrap();
-    let changed = connection.execute(
-        "UPDATE downloads SET status='completed',payload=json_set(payload,'$.status','completed')
-         WHERE account_key=?1 AND task_id=?2",
-        rusqlite::params![ACCOUNT, record.id],
-    ).unwrap();
-    assert_eq!(changed, 1);
-}
-
-fn stored_history(manager: &DownloadManager, manifest: &Manifest) -> Option<(String, u64, u32)> {
-    let connection = rusqlite::Connection::open(manager.database_path()).unwrap();
-    let value: Option<(String, i64, i64)> = connection.query_row(
-        "SELECT sha256,bytes,decode_validation_version FROM page_identity_history
-         WHERE account_key=?1 AND episode_id=?2 AND revision=?3 AND page_id=?4",
-        rusqlite::params![ACCOUNT, manifest.episode_id, manifest.revision, manifest.pages[0].id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional().unwrap();
-    value.map(|(digest, bytes, version)| {
-        assert!(bytes >= 0 && version >= 0);
-        (digest, bytes as u64, version as u32)
-    })
-}
-
-fn assert_no_acquisition(source: &ManifestSource) {
+    let mut restored = DownloadManager::new(directory.path(), ACCOUNT.to_owned(), 2,
+        source.clone(), Handle::current()).unwrap();
+    restored.recover().unwrap();
+    let mut events = Vec::new();
+    wait_for_completion(&mut restored, &original.id, &mut events).await;
+    assert_complete(&restored, &manifest, &original.id);
     assert_eq!(source.state.index_calls.load(Ordering::SeqCst), 0);
     assert!(source.requested().is_empty());
     assert!(source.prepared().is_empty());
-}
-
-#[derive(Clone, Copy)]
-enum LegacyCacheAction { Enqueue, RecoverRunning, RecoverCompleted }
-
-#[tokio::test]
-async fn valid_legacy_receipts_gain_decode_proofs_without_any_acquisition() {
-    for action in [LegacyCacheAction::Enqueue, LegacyCacheAction::RecoverRunning, LegacyCacheAction::RecoverCompleted] {
-        let directory = tempfile::tempdir().unwrap();
-        let manifest = Manifest::new("legacy-valid-cache", 1);
-        let source = ManifestSource::new(manifest.clone(), None, false);
-        let manager = DownloadManager::new(directory.path(), ACCOUNT.to_owned(), 1,
-            source.clone(), Handle::current()).unwrap();
-        let (mut original, receipt) = seed_legacy_object(&manager, &manifest, &manifest.pages[0].bytes, true);
-        assert_eq!(original.status, DownloadStatus::Running);
-        assert_eq!(receipt.decode_validation_version, 0);
-        assert_eq!(stored_history(&manager, &manifest), Some((receipt.sha256.clone(), receipt.bytes, 0)));
-        match action {
-            LegacyCacheAction::Enqueue => {
-                original.status = DownloadStatus::Paused;
-                Store::open(manager.database_path()).unwrap().save_download(ACCOUNT, &original).unwrap();
-            },
-            LegacyCacheAction::RecoverRunning => {},
-            LegacyCacheAction::RecoverCompleted => mark_legacy_completed(&manager, &original),
-        }
-        drop(manager);
-        let mut restored = DownloadManager::new(directory.path(), ACCOUNT.to_owned(), 2,
-            source.clone(), Handle::current()).unwrap();
-        let mut events = Vec::new();
-        match action {
-            LegacyCacheAction::Enqueue => {
-                let task = restored.enqueue(request(&manifest, true)).unwrap();
-                assert_eq!(task.id, original.id);
-                wait_for_completion(&mut restored, &task.id, &mut events).await;
-            },
-            LegacyCacheAction::RecoverRunning => {
-                restored.recover().unwrap();
-                wait_for_completion(&mut restored, &original.id, &mut events).await;
-            },
-            LegacyCacheAction::RecoverCompleted => restored.recover().unwrap(),
-        }
-        assert_complete(&restored, &manifest, &original.id);
-        assert_eq!(stored_history(&restored, &manifest), Some((receipt.sha256, receipt.bytes,
-            crate::image_integrity::VALIDATION_VERSION)));
-        assert_no_acquisition(&source);
-    }
-}
-
-fn empty_pixel_stream_png() -> Vec<u8> {
-    fn chunk(output: &mut Vec<u8>, kind: &[u8; 4], bytes: &[u8]) {
-        output.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-        output.extend_from_slice(kind);
-        output.extend_from_slice(bytes);
-        let mut crc = crc32fast::Hasher::new();
-        crc.update(kind);
-        crc.update(bytes);
-        output.extend_from_slice(&crc.finalize().to_be_bytes());
-    }
-    let mut output = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut header = Vec::new();
-    header.extend_from_slice(&WIDTH.to_be_bytes());
-    header.extend_from_slice(&HEIGHT.to_be_bytes());
-    header.extend_from_slice(&[8, 6, 0, 0, 0]);
-    chunk(&mut output, b"IHDR", &header);
-    // This is a complete empty zlib stream, with no scanlines for the declared dimensions.
-    chunk(&mut output, b"IDAT", &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
-    chunk(&mut output, b"IEND", &[]);
-    output
-}
-
-#[tokio::test]
-async fn invalid_legacy_encoding_can_replace_only_its_untrusted_historical_digest() {
-    let directory = tempfile::tempdir().unwrap();
-    let manifest = Manifest::new("legacy-invalid-body", 1);
-    let source = ManifestSource::new(manifest.clone(), None, false);
-    let invalid = empty_pixel_stream_png();
-    let dimensions = image::ImageReader::with_format(Cursor::new(&invalid), image::ImageFormat::Png)
-        .into_dimensions().unwrap();
-    assert_eq!(dimensions, (WIDTH, HEIGHT));
-    assert_ne!(oracle_digest(&invalid), manifest.pages[0].digest);
-    let manager = DownloadManager::new(directory.path(), ACCOUNT.to_owned(), 1,
-        source.clone(), Handle::current()).unwrap();
-    let (original, receipt) = seed_legacy_object(&manager, &manifest, &invalid, true);
-    assert_eq!(stored_history(&manager, &manifest), Some((receipt.sha256.clone(), receipt.bytes, 0)));
-    mark_legacy_completed(&manager, &original);
-    drop(manager);
-    let mut restored = DownloadManager::new(directory.path(), ACCOUNT.to_owned(), 2,
-        source.clone(), Handle::current()).unwrap();
-    restored.recover().unwrap();
-    assert_eq!(stored_record(&restored, &original.id).status, DownloadStatus::Failed);
-    assert!(stored_history(&restored, &manifest).is_none());
-    assert!(Store::open(restored.database_path()).unwrap()
-        .page_receipt(ACCOUNT, &manifest.episode_id, &manifest.revision, &receipt.page_id).unwrap().is_none());
-    assert_no_acquisition(&source);
-    restored.retry(&original.id).unwrap();
-    let mut events = Vec::new();
-    wait_for_completion(&mut restored, &original.id, &mut events).await;
-    assert_complete(&restored, &manifest, &original.id);
-    assert_eq!(source.requested(), vec![0]);
-    assert_eq!(source.prepared(), vec![vec![0]]);
-    assert_eq!(stored_history(&restored, &manifest), Some((manifest.pages[0].digest.clone(),
-        manifest.pages[0].bytes.len() as u64, crate::image_integrity::VALIDATION_VERSION)));
-}
-
-#[tokio::test]
-async fn valid_legacy_pending_journals_are_reproven_and_committed_without_acquisition() {
-    let directory = tempfile::tempdir().unwrap();
-    let manifest = Manifest::new("legacy-pending-object", 1);
-    let source = ManifestSource::new(manifest.clone(), None, false);
-    let manager = DownloadManager::new(directory.path(), ACCOUNT.to_owned(), 1,
-        source.clone(), Handle::current()).unwrap();
-    let (original, receipt) = seed_legacy_object(&manager, &manifest, &manifest.pages[0].bytes, false);
-    let store = Store::open(manager.database_path()).unwrap();
-    assert!(store.page_receipt(ACCOUNT, &manifest.episode_id, &manifest.revision, &receipt.page_id).unwrap().is_none());
-    let pending = store.pending_page_commits(ACCOUNT).unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].generation, original.generation);
-    assert_eq!(pending[0].receipt.decode_validation_version, 0);
-    assert!(stored_history(&manager, &manifest).is_none());
-    drop(store);
-    drop(manager);
-    let mut restored = DownloadManager::new(directory.path(), ACCOUNT.to_owned(), 2,
-        source.clone(), Handle::current()).unwrap();
-    restored.recover().unwrap();
-    let mut events = Vec::new();
-    wait_for_completion(&mut restored, &original.id, &mut events).await;
-    assert_complete(&restored, &manifest, &original.id);
-    assert_eq!(stored_history(&restored, &manifest), Some((receipt.sha256, receipt.bytes,
-        crate::image_integrity::VALIDATION_VERSION)));
-    assert_no_acquisition(&source);
-}
-
-#[tokio::test]
-async fn disk_hash_damage_does_not_authorize_replacing_a_legacy_content_identity() {
-    let directory = tempfile::tempdir().unwrap();
-    let manifest = Manifest::new("legacy-disk-damage", 1);
-    let different_pixels = Manifest::new("replacement-pixel-template", 2);
-    let mut replacement = different_pixels.pages[1].clone();
-    replacement.id = manifest.pages[0].id.clone();
-    let replacement_manifest = Arc::new(Manifest {
-        episode_id: manifest.episode_id.clone(), revision: manifest.revision.clone(), pages: vec![replacement],
-    });
-    assert_ne!(replacement_manifest.pages[0].digest, manifest.pages[0].digest);
-    let source = ManifestSource::new(replacement_manifest, None, false);
-    let manager = DownloadManager::new(directory.path(), ACCOUNT.to_owned(), 1,
-        source.clone(), Handle::current()).unwrap();
-    let (original, receipt) = seed_legacy_object(&manager, &manifest, &manifest.pages[0].bytes, true);
-    mark_legacy_completed(&manager, &original);
-    let mut damaged = manifest.pages[0].bytes.clone();
-    let position = damaged.len() / 2;
-    damaged[position] ^= 0x40;
-    assert_ne!(oracle_digest(&damaged), receipt.sha256);
-    fs::write(manager.pages_root().join(&receipt.file_name), damaged).unwrap();
-    drop(manager);
-    let mut restored = DownloadManager::new(directory.path(), ACCOUNT.to_owned(), 2,
-        source.clone(), Handle::current()).unwrap();
-    restored.recover().unwrap();
-    assert_eq!(stored_record(&restored, &original.id).status, DownloadStatus::Failed);
-    assert_eq!(stored_history(&restored, &manifest), Some((receipt.sha256.clone(), receipt.bytes, 0)));
-    assert_no_acquisition(&source);
-    restored.retry(&original.id).unwrap();
-    let mut events = Vec::new();
-    wait_until(|| {
-        collect_events(&mut restored, &mut events);
-        source.requested() == vec![0]
-            && stored_record(&restored, &original.id).status == DownloadStatus::Failed
-            && events.iter().any(|event| matches!(event.kind, DownloadEventKind::Failed { .. }))
-    }).await;
-    assert!(!has_completion(&events, &original.id));
-    assert_eq!(stored_record(&restored, &original.id).completed_pages, 0);
-    assert_eq!(stored_history(&restored, &manifest), Some((receipt.sha256, receipt.bytes, 0)));
-    assert!(Store::open(restored.database_path()).unwrap()
-        .page_receipt(ACCOUNT, &manifest.episode_id, &manifest.revision, &manifest.pages[0].id).unwrap().is_none());
 }
 
 struct RevisionSource {

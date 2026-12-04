@@ -3,8 +3,8 @@ use super::client::{MANGA_ORIGIN, PostOptions, USER_AGENT, numeric_id};
 use super::normalize;
 use super::transport::{HttpRequest, check_status};
 use crate::domain::{ImageIndex, PageDescriptor};
+use crate::image_integrity::sha256_hex;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{path::Path, sync::{Arc, atomic::Ordering}};
 use url::Url;
 
@@ -41,13 +41,13 @@ impl BiliClient {
                 && !path.chars().any(char::is_control)).ok_or_else(|| SourceError::protocol("image_index_path_invalid"))?;
             let width = geometry(raw.get("x").or_else(|| raw.get("width")))?;
             let height = geometry(raw.get("y").or_else(|| raw.get("height")))?;
-            let id = format!("{:x}", Sha256::digest(path.as_bytes()));
+            let id = sha256_hex(path.as_bytes());
             revision.push(format!("{id}:{width}:{height}"));
             images.push(PageDescriptor { id, index, width, height }); paths.push(path.to_owned());
         }
         let mut extra = normalize::safe_extra(&data);
         if let Some(extra) = extra.as_object_mut() { extra.remove("images"); extra.remove("pages"); }
-        Ok(ImageIndex { episode_id: episode_id.into(), revision: format!("{:x}",Sha256::digest(revision.join("\n").as_bytes())),
+        Ok(ImageIndex { episode_id: episode_id.into(), revision: sha256_hex(revision.join("\n").as_bytes()),
             images, paths, extra })
     }
 
@@ -216,15 +216,22 @@ pub(super) fn inspect_image(bytes: Vec<u8>, max_pixels: Option<u64>) -> Result<V
 }
 
 fn inspect_image_cancellable(bytes: Vec<u8>, max_pixels: Option<u64>, is_cancelled: &dyn Fn() -> bool) -> Result<VerifiedImage> {
-    let checked = crate::image_integrity::validate_image_cancellable(&bytes, max_pixels, is_cancelled).map_err(|error| {
+    let proof = crate::image_integrity::validate_image_cancellable(&bytes, max_pixels, is_cancelled).map_err(|error| {
         match error.kind {
             crate::image_integrity::IntegrityFailureKind::Corrupt => SourceError::protocol(error.code),
             crate::image_integrity::IntegrityFailureKind::ResourceLimit
             | crate::image_integrity::IntegrityFailureKind::Unsupported => SourceError::new(ErrorKind::Capability, error.code),
         }
-    })?.ok_or_else(|| SourceError::new(ErrorKind::Cancelled, "source_work_cancelled"))?.into_metadata();
-    Ok(VerifiedImage { bytes, width: checked.width, height: checked.height, format: checked.extension.into(),
-        sha256: checked.sha256, verification: "decoded_v1" })
+    })?.ok_or_else(|| SourceError::new(ErrorKind::Cancelled, "source_work_cancelled"))?;
+    Ok(VerifiedImage {
+        bytes,
+        width: proof.width,
+        height: proof.height,
+        format: proof.extension.into(),
+        sha256: proof.sha256.clone(),
+        verification: "decoded_v1",
+        proof: Some(proof),
+    })
 }
 
 #[cfg(test)]

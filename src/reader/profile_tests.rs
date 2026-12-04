@@ -150,31 +150,39 @@ fn profiling_cannot_reuse_a_cached_source_after_current_bytes_are_corrupted() {
 }
 
 #[test]
-fn hashed_source_profiling_preserves_unchanged_and_cancelled_outcomes_without_rehashing() {
+fn receipt_source_profiling_decodes_and_caches_without_sha256_hashing() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("profile-hashed-fixture.png");
+    let path = directory.path().join("profile-receipt-fixture.png");
     GrayImage::from_fn(19, 31, |x, y| Luma([((x * 19 + y * 31 + 43) % 256) as u8])).save(&path).unwrap();
-    let input = HashedImage::new(fs::read(&path).unwrap()).unwrap();
+    let encoded = fs::read(&path).unwrap();
+    let digest = crate::image_integrity::sha256_hex(&encoded);
+    let receipt = PageReceipt {
+        episode_id: "ep".into(), revision: "rev".into(), page_id: "p0".into(),
+        page_index: 0, file_name: format!("{digest}.png"), sha256: digest,
+        bytes: encoded.len() as u64, width: 19, height: 31, retained: false, verified_at: 1,
+    };
+    ReaderResources::shared().remove_digest(&receipt.sha256);
     let hashes = crate::image_integrity::identity_computation_count();
     let cancelled = AtomicBool::new(false);
-    let (proof, source) = load_hashed_source(&input, None, &cancelled).unwrap().unwrap();
-    assert!(source.is_some());
     let mut profile = ReaderPreparationProfile::default();
-    let (unchanged_proof, unchanged) = load_hashed_source_profiled(&input, Some(&proof), &cancelled, &mut profile).unwrap().unwrap();
-    assert_eq!(unchanged_proof, proof);
-    assert!(unchanged.is_none());
-    assert_eq!((profile.decoded_sources, profile.reused_sources, profile.unchanged_sources), (0, 0, 1));
+    let (proof, source) = decode_receipt_source_profiled(&receipt, &encoded, &cancelled, Some(&mut profile)).unwrap().unwrap();
+    assert_eq!(proof.sha256(), receipt.sha256);
+    assert_eq!(source.pixels.dimensions(), (19, 31));
+    assert_eq!(crate::image_integrity::identity_computation_count(), hashes);
+
+    let cached = lookup_cached_receipt_source(&receipt, Some(&mut profile)).unwrap();
+    assert!(Arc::ptr_eq(&cached.pixels, &source.pixels));
+    assert_eq!(profile.reused_sources, 1);
     assert_eq!(crate::image_integrity::identity_computation_count(), hashes);
 
     cancelled.store(true, Ordering::Release);
     let mut profile = ReaderPreparationProfile::default();
-    assert!(load_hashed_source_profiled(&input, Some(&proof), &cancelled, &mut profile).unwrap().is_none());
+    assert!(decode_receipt_source_profiled(&receipt, &encoded, &cancelled, Some(&mut profile)).unwrap().is_none());
     assert_eq!(profile, ReaderPreparationProfile::default());
     assert_eq!(crate::image_integrity::identity_computation_count(), hashes);
 
-    let malformed = HashedImage::new(vec![b'x'; 19]).unwrap();
-    let hashes = crate::image_integrity::identity_computation_count();
-    assert!(load_hashed_source_profiled(&malformed, None, &cancelled, &mut profile).unwrap().is_none());
+    let malformed = vec![b'x'; 19];
+    assert!(decode_receipt_source_profiled(&receipt, &malformed, &cancelled, Some(&mut profile)).unwrap().is_none());
     assert_eq!(profile, ReaderPreparationProfile::default());
     assert_eq!(crate::image_integrity::identity_computation_count(), hashes);
 }
@@ -558,8 +566,7 @@ fn verify_full_frame_cancellable_production_paths() {
         report.push(json!({
             "input_index": input_index, "input_sha256": input_sha256,
             "source_proof": { "sha256": source.proof.sha256(), "byte_len": source.proof.byte_len(),
-                "width": source.proof.width(), "height": source.proof.height(),
-                "validation_version": source.proof.validation_version(), "format": "png" },
+                "width": source.proof.width(), "height": source.proof.height(), "format": "png" },
             "cases": cases,
         }));
     }
