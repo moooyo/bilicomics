@@ -23,6 +23,45 @@ EXTERNAL_FONT_FILES = frozenset({
     "bilicomics/assets/fonts/NotoSerifSC-Bold.otf",
 })
 
+EXTERNAL_DEMO_FILES = frozenset({
+    "bilicomics/assets/demo/catalog.json",
+    "bilicomics/assets/demo/manifest.json",
+    "bilicomics/assets/demo/qr-login.png",
+    "bilicomics/assets/demo/covers/cover-28601-detail.png",
+    "bilicomics/assets/demo/covers/cover-28601.png",
+    "bilicomics/assets/demo/covers/cover-28602.png",
+    "bilicomics/assets/demo/covers/cover-28603.png",
+    "bilicomics/assets/demo/covers/cover-28604.png",
+    "bilicomics/assets/demo/covers/cover-28605.png",
+    "bilicomics/assets/demo/covers/cover-28606.png",
+    "bilicomics/assets/demo/covers/cover-28607.png",
+    "bilicomics/assets/demo/covers/cover-28608.png",
+    "bilicomics/assets/demo/covers/cover-28609.png",
+    "bilicomics/assets/demo/covers/cover-28610.png",
+    "bilicomics/assets/demo/covers/cover-28611.png",
+    "bilicomics/assets/demo/covers/cover-28612.png",
+    "bilicomics/assets/demo/covers/cover-28613.png",
+    "bilicomics/assets/demo/covers/cover-28614.png",
+    "bilicomics/assets/demo/covers/cover-28615.png",
+    "bilicomics/assets/demo/covers/cover-28703.png",
+    "bilicomics/assets/demo/covers/cover-28704.png",
+    "bilicomics/assets/demo/covers/cover-28705.png",
+    "bilicomics/assets/demo/covers/cover-28709.png",
+    "bilicomics/assets/demo/covers/cover-28711.png",
+    "bilicomics/assets/demo/covers/cover-28712.png",
+    "bilicomics/assets/demo/covers/cover-28713.png",
+    "bilicomics/assets/demo/covers/cover-28715.png",
+    "bilicomics/assets/demo/covers/cover-28716.png",
+    "bilicomics/assets/demo/covers/cover-28717.png",
+    "bilicomics/assets/demo/covers/cover-28718.png",
+    "bilicomics/assets/demo/covers/cover-28719.png",
+    "bilicomics/assets/demo/covers/cover-28720.png",
+    "bilicomics/assets/demo/covers/cover-28803.png",
+    "bilicomics/assets/demo/pages/page-18.png",
+    "bilicomics/assets/demo/pages/page-19.png",
+    "bilicomics/assets/demo/pages/strip.png",
+})
+
 # Keep this exact pre-Library schema available only to the controlled rebundler.
 LEGACY_ALLOWED_FILES = frozenset({
     "README.md",
@@ -67,7 +106,7 @@ LEGACY_ALLOWED_FILES = frozenset({
     "notices/aidoku-startup-sequence/LICENSE.AIDOKU",
     "notices/aidoku-startup-sequence/README.md",
     "notices/aidoku-startup-sequence/UPSTREAM_FILES.json",
-}) | EXTERNAL_FONT_FILES
+}) | EXTERNAL_FONT_FILES | EXTERNAL_DEMO_FILES
 LIBRARY_DOCUMENT = "documents/bilicomics.sh"
 LIBRARY_DOCUMENT_SOURCE = "packaging/kindle/document-launcher.sh"
 LIBRARY_COVER = "bilicomics/assets/bilicomics-library-cover.png"

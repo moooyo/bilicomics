@@ -302,7 +302,7 @@ impl App {
         self.sleep_screen.title = sleep_comic_title(&comic);
         self.sleep_screen.author = bounded_text(&comic.author, 128);
         if self.sleep_screen.full_resolution { return; }
-        let fixture_artwork = self.demo.as_ref().and_then(|_| crate::demo::sleep_artwork(&comic));
+        let fixture_artwork = self.demo.as_ref().and_then(|_| crate::demo::sleep_artwork_path(&comic));
         if fixture_artwork.is_none() {
             if let Some(thumbnail) = self.cached_cover_preview(&comic) {
                 self.sleep_screen.cover = Some(thumbnail);
@@ -335,7 +335,7 @@ impl App {
             worker_token.check()?;
             let measured = worker_token.trace.map(|_| crate::performance::Span::start());
             let encoded = match fixture_artwork {
-                Some(bytes) => Some(bytes.to_vec()),
+                Some(path) => Some(std::fs::read(&path).context("Read demo sleep cover artwork")?),
                 None => covers::read_sleep_cover(&data_dir, &file_name)?,
             };
             if let (Some(trace), Some(measured)) = (worker_token.trace, measured) {

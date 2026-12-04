@@ -11,15 +11,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ring::digest::{Context as Sha256Context, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::domain::{Comic, ComicDetail, Episode, EpisodeAccess, ImageIndex, PageDescriptor};
 use crate::image_integrity::{format_sha256_hex, sha256_hex};
-
-include!(concat!(env!("OUT_DIR"), "/demo_assets.rs"));
 
 static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
@@ -68,13 +66,16 @@ struct TemplateAssets {
 
 /// The application must pass its isolated demo child, never a real account root.
 pub fn load(data_dir: &Path) -> Result<DemoData> {
-    let fixture: Value = serde_json::from_slice(embedded("catalog.json")?)
-        .context("Read the bundled design catalog")?;
-    let manifest: Value = serde_json::from_slice(embedded("manifest.json")?)
-        .context("Read the bundled design image manifest")?;
+    let source_root = resolve_demo_root()?;
+    let fixture: Value = serde_json::from_slice(
+        &fs::read(source_root.join("catalog.json")).context("Read the external design catalog")?,
+    ).context("Parse the external design catalog")?;
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(source_root.join("manifest.json")).context("Read the external design image manifest")?,
+    ).context("Parse the external design image manifest")?;
     ensure!(fixture["demo_only"] == true && manifest["demo_only"] == true,
         "Only explicitly isolated demo assets can be loaded");
-    let assets = materialize(data_dir)?;
+    let assets = materialize(data_dir, &source_root)?;
     let TemplateAssets { pages: templates, strip, strip_panels } = load_templates(&manifest, &assets)?;
     ensure!(!templates.is_empty(), "The demo needs at least one bundled page image");
 
@@ -312,7 +313,7 @@ fn load_templates(manifest: &Value, assets: &BTreeMap<String, PathBuf>) -> Resul
         }
         pages.push(TemplatePage {
             number: raw["number"].as_u64().context("A design page needs its source number")?,
-            digest: sha256_hex(embedded(&filename)?),
+            digest: sha256_hex(&fs::read(&path).context("Read a materialized design page")?),
             filename, path, width, height, panels,
         });
     }
@@ -341,29 +342,70 @@ fn mark_fixture(mut value: Value) -> Result<Value> {
     Ok(value)
 }
 
-pub(crate) fn sleep_artwork(comic: &Comic) -> Option<&'static [u8]> {
+pub(crate) fn sleep_artwork_path(comic: &Comic) -> Option<PathBuf> {
     let name = comic.extra["sleep_cover_file"].as_str()?;
-    embedded(name).ok()
+    let path = resolve_demo_root().ok()?.join(name);
+    path.is_file().then_some(path)
 }
 
-fn embedded(name: &str) -> Result<&'static [u8]> {
-    DEMO_ASSETS.iter().find_map(|(key, bytes)| (*key == name).then_some(*bytes))
-        .with_context(|| format!("Missing embedded demo asset: {name}"))
+fn resolve_demo_root() -> Result<PathBuf> {
+    if let Some(override_dir) = std::env::var_os("BILICOMICS_DEMO_ASSETS_DIR") {
+        let dir = PathBuf::from(override_dir);
+        if dir.join("catalog.json").is_file() {
+            return Ok(dir);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(app_dir) = exe.parent()
+        && let Some(home_dir) = app_dir.parent()
+    {
+        let staged = home_dir.join("assets").join("demo");
+        if staged.join("catalog.json").is_file() {
+            return Ok(staged);
+        }
+    }
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join("demo");
+    if manifest_dir.join("catalog.json").is_file() {
+        return Ok(manifest_dir);
+    }
+    bail!("External demo assets directory is missing")
 }
 
-fn materialize(data_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
+fn collect_demo_files(root: &Path, current: &Path, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    for entry in fs::read_dir(current).with_context(|| format!("Read demo assets directory {}", current.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_demo_files(root, &path, files)?;
+        } else if path.is_file() {
+            let relative = path.strip_prefix(root)
+                .context("Resolve relative demo asset path")?
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push((relative, path));
+        }
+    }
+    Ok(())
+}
+
+fn materialize(data_dir: &Path, source_root: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let fixtures = data_dir.join("fixtures");
     fs::create_dir_all(&fixtures).context("Create the isolated demo fixture directory")?;
+    let mut sources = Vec::new();
+    collect_demo_files(source_root, source_root, &mut sources)?;
+    sources.sort_by(|left, right| left.0.cmp(&right.0));
     let mut assets = BTreeMap::new();
-    for &(name, bytes) in DEMO_ASSETS {
-        let destination = fixtures.join(name);
+    for (name, source_path) in sources {
+        let bytes = fs::read(&source_path)
+            .with_context(|| format!("Read external demo asset {}", source_path.display()))?;
+        let destination = fixtures.join(&name);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).context("Create a demo fixture directory")?;
         }
-        if fs::read(&destination).ok().as_deref() != Some(bytes) {
-            publish(&destination, bytes)?;
+        if fs::read(&destination).ok().as_deref() != Some(bytes.as_slice()) {
+            publish(&destination, &bytes)?;
         }
-        ensure!(assets.insert(name.to_owned(), destination).is_none(), "Duplicate embedded demo asset path");
+        ensure!(assets.insert(name, destination).is_none(), "Duplicate external demo asset path");
     }
     Ok(assets)
 }

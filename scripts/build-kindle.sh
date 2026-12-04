@@ -37,7 +37,7 @@ cargo zigbuild --locked --offline --release --target armv7-unknown-linux-musleab
     --no-default-features --features kindle --bins > artifacts/verification/kindle-build.log 2>&1 || {
     cat artifacts/verification/kindle-build.log; exit 1;
 }
-mkdir -p "$STAGING/bilicomics/app" "$STAGING/bilicomics/assets/fonts" "$STAGING/bilicomics/data" "$STAGING/documents"
+mkdir -p "$STAGING/bilicomics/app" "$STAGING/bilicomics/assets/fonts" "$STAGING/bilicomics/assets/demo/covers" "$STAGING/bilicomics/assets/demo/pages" "$STAGING/bilicomics/data" "$STAGING/documents"
 mkdir -p "$STAGING/notices/backend" "$STAGING/notices/fonts" "$STAGING/notices/pinyin" "$STAGING/notices/protocol"
 mkdir -p "$STAGING/notices/jpeg"
 mkdir -p "$STAGING/notices/image-triangle"
@@ -52,6 +52,9 @@ install -m 644 packaging/kindle/bilicomics-library-cover.png "$STAGING/bilicomic
 for font in NotoSansSC-Regular.otf NotoSansSC-Medium.otf NotoSansSC-Bold.otf NotoSerifSC-Regular.otf NotoSerifSC-Bold.otf; do
     gzip -dc "assets/fonts/$font.gz" > "$STAGING/bilicomics/assets/fonts/$font"
     chmod 644 "$STAGING/bilicomics/assets/fonts/$font"
+done
+for demo_file in assets/demo/catalog.json assets/demo/manifest.json assets/demo/qr-login.png assets/demo/covers/*.png assets/demo/pages/*.png; do
+    install -m 644 "$demo_file" "$STAGING/bilicomics/$demo_file"
 done
 cp packaging/kindle/document-launcher.sh "$STAGING/documents/bilicomics.sh"
 cp packaging/kindle/device-allowlist.example "$STAGING/bilicomics/data/device-allowlist"

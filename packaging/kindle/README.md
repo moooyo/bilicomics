@@ -13,6 +13,7 @@ bilicomics/app/bilicomics
 bilicomics/app/kindle-launcher-helper
 bilicomics/assets/bilicomics-library-cover.png
 bilicomics/assets/fonts/
+bilicomics/assets/demo/
 bilicomics/data/device-profile
 bilicomics/data/device-allowlist
 notices/backend/

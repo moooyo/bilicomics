@@ -16,9 +16,10 @@ import zipfile
 import zlib
 
 from verify_package import (
-    ALLOWED_FILES, EXECUTABLE_FILES, EXTERNAL_FONT_FILES, FIXED_TIMESTAMP, LIBRARY_COVER, LIBRARY_COVER_SOURCE,
-    LIBRARY_DOCUMENT, LIBRARY_DOCUMENT_SOURCE, LIBRARY_ENTRY_REFERENCE, SPATIAL_DITHER_REFERENCE,
-    STARTUP_REFERENCE, STARTUP_SEQUENCE_REFERENCE, library_cover_has_expected_format, require,
+    ALLOWED_FILES, EXECUTABLE_FILES, EXTERNAL_DEMO_FILES, EXTERNAL_FONT_FILES, FIXED_TIMESTAMP, LIBRARY_COVER,
+    LIBRARY_COVER_SOURCE, LIBRARY_DOCUMENT, LIBRARY_DOCUMENT_SOURCE, LIBRARY_ENTRY_REFERENCE,
+    SPATIAL_DITHER_REFERENCE, STARTUP_REFERENCE, STARTUP_SEQUENCE_REFERENCE,
+    library_cover_has_expected_format, require,
 )
 
 
@@ -89,6 +90,8 @@ def selected_source(app_root, release_dir, name):
         return None  # The official staging script generates this template.
     if name in EXTERNAL_FONT_FILES:
         return source_file(app_root, f"assets/fonts/{Path(name).name}.gz")
+    if name in EXTERNAL_DEMO_FILES:
+        return source_file(app_root, name.removeprefix("bilicomics/"))
     if name in BINARIES:
         return source_file(release_dir, Path(name).name)
     if name in SOURCE_FILES:
@@ -233,7 +236,7 @@ def verify_payload(archive_path, app_root, staging, release_dir):
             require(mode == staged_mode, f"ZIP mode differs from staging: {name}")
             if name in EXECUTABLE_FILES:
                 require(stat.S_IMODE(mode) == 0o755, f"The executable mode is not 0755: {name}")
-            if name == LIBRARY_COVER or name in EXTERNAL_FONT_FILES:
+            if name == LIBRARY_COVER or name in EXTERNAL_FONT_FILES or name in EXTERNAL_DEMO_FILES:
                 require(stat.S_IMODE(mode) == 0o644, f"The static asset mode is not 0644: {name}")
             source = selected_source(app_root, release_dir, name)
             compare_member(archive, info, path, source)
