@@ -15,6 +15,33 @@ use anyhow::{Result, ensure};
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 
 #[derive(Clone, Debug)]
+struct RecycledLuma(Option<Arc<Vec<u8>>>);
+
+impl RecycledLuma {
+    fn new(luma: Vec<u8>) -> Self {
+        Self(Some(Arc::new(luma)))
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.0.as_ref().expect("RecycledLuma is populated until Drop").as_slice()
+    }
+
+    fn arc_clone(&self) -> Arc<Vec<u8>> {
+        self.0.as_ref().expect("RecycledLuma is populated until Drop").clone()
+    }
+}
+
+impl Drop for RecycledLuma {
+    fn drop(&mut self) {
+        if let Some(arc) = self.0.take()
+            && let Ok(buffer) = Arc::try_unwrap(arc)
+        {
+            crate::reader::resources::recycle_pixel_buffer(buffer);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 enum Storage {
     /// Worker-materialized opaque RGB8 buffer (desktop, demo, spreads, thumbnails).
     Rgb(SharedPixelBuffer<Rgb8Pixel>),
@@ -23,7 +50,7 @@ enum Storage {
     DeferredLuma {
         width: u32,
         height: u32,
-        luma: Arc<Vec<u8>>,
+        luma: RecycledLuma,
         rgb: Arc<OnceLock<SharedPixelBuffer<Rgb8Pixel>>>,
     },
 }
@@ -42,8 +69,8 @@ impl PreparedPixels {
         if cancelled() { return Ok(None); }
         validate_luma(&luma, width, height)?;
         let pixels = build_rgb8_buffer(&luma, width, height);
+        crate::reader::resources::recycle_pixel_buffer(luma);
         if cancelled() { return Ok(None); }
-        drop(luma);
         Ok(Some(Self { storage: Storage::Rgb(pixels) }))
     }
 
@@ -58,7 +85,7 @@ impl PreparedPixels {
             storage: Storage::DeferredLuma {
                 width,
                 height,
-                luma: Arc::new(luma),
+                luma: RecycledLuma::new(luma),
                 rgb: Arc::new(OnceLock::new()),
             },
         }))
@@ -85,7 +112,7 @@ impl PreparedPixels {
     /// Return the underlying 1-byte Gray8 buffer when stored in deferred mode.
     pub(super) fn luma_arc(&self) -> Option<Arc<Vec<u8>>> {
         match &self.storage {
-            Storage::DeferredLuma { luma, .. } => Some(luma.clone()),
+            Storage::DeferredLuma { luma, .. } => Some(luma.arc_clone()),
             Storage::Rgb(_) => None,
         }
     }
@@ -95,7 +122,7 @@ impl PreparedPixels {
         match &self.storage {
             Storage::Rgb(pixels) => pixels.as_bytes().len(),
             Storage::DeferredLuma { luma, rgb, .. } => {
-                luma.len().saturating_add(rgb.get().map_or(0, |buf| buf.as_bytes().len()))
+                luma.as_slice().len().saturating_add(rgb.get().map_or(0, |buf| buf.as_bytes().len()))
             }
         }
     }
@@ -110,7 +137,7 @@ impl PreparedPixels {
         match self.storage {
             Storage::Rgb(pixels) => Image::from_rgb8(pixels),
             Storage::DeferredLuma { width, height, luma, rgb } => {
-                let buf = rgb.get_or_init(|| build_rgb8_buffer(&luma, width, height)).clone();
+                let buf = rgb.get_or_init(|| build_rgb8_buffer(luma.as_slice(), width, height)).clone();
                 Image::from_rgb8(buf)
             }
         }
@@ -125,7 +152,7 @@ impl PreparedPixels {
         match &self.storage {
             Storage::Rgb(pixels) => pixels,
             Storage::DeferredLuma { width, height, luma, rgb } => {
-                rgb.get_or_init(|| build_rgb8_buffer(luma, *width, *height))
+                rgb.get_or_init(|| build_rgb8_buffer(luma.as_slice(), *width, *height))
             }
         }
     }
@@ -138,7 +165,7 @@ impl PreparedPixels {
     fn allocation_key(&self) -> (usize, usize) {
         match &self.storage {
             Storage::Rgb(pixels) => (pixels.as_bytes().as_ptr() as usize, pixels.as_bytes().len()),
-            Storage::DeferredLuma { luma, .. } => (luma.as_ptr() as usize, self.byte_len()),
+            Storage::DeferredLuma { luma, .. } => (luma.as_slice().as_ptr() as usize, self.byte_len()),
         }
     }
 }

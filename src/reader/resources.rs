@@ -25,6 +25,117 @@ const DEFAULT_PROCESSED_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SOURCE_CACHE_ENTRIES: usize = 128;
 const MAX_PROCESSED_CACHE_ENTRIES: usize = 16;
 
+// Bounded pool for large (>= 256 KiB) page-sized pixel buffers. On musl ARMv7,
+// large Vec allocations map/unmap directly via mmap/munmap, triggering ~1,200
+// minor page faults and TLB shootdowns per 4.9 MiB page. Recycling unshared
+// buffers avoids repeated kernel zero-faulting during sequential page turns.
+const MIN_POOLED_BUFFER_BYTES: usize = 256 * 1024;
+const MAX_POOLED_BUFFERS: usize = 4;
+const MAX_POOLED_BYTES: usize = 20 * 1024 * 1024;
+
+struct PixelBufferPool {
+    buffers: VecDeque<Vec<u8>>,
+    retained_bytes: usize,
+}
+
+impl PixelBufferPool {
+    const fn new() -> Self {
+        Self { buffers: VecDeque::new(), retained_bytes: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Option<Vec<u8>> {
+        let max_cap = len.saturating_add(len >> 3);
+        let mut best: Option<(usize, usize)> = None;
+        for (index, buffer) in self.buffers.iter().enumerate() {
+            let cap = buffer.capacity();
+            if cap >= len && cap <= max_cap {
+                if best.is_none_or(|(_, best_cap)| cap < best_cap) {
+                    best = Some((index, cap));
+                    if cap == len { break; }
+                }
+            }
+        }
+        let (index, cap) = best?;
+        let mut buffer = self.buffers.remove(index)?;
+        self.retained_bytes -= cap;
+        if buffer.len() >= len {
+            buffer.truncate(len);
+        } else {
+            buffer.resize(len, 0);
+        }
+        Some(buffer)
+    }
+
+    fn recycle(&mut self, buffer: Vec<u8>) {
+        let cap = buffer.capacity();
+        if cap < MIN_POOLED_BUFFER_BYTES || cap > MAX_POOLED_BYTES {
+            return;
+        }
+        while self.buffers.len() >= MAX_POOLED_BUFFERS
+            || cap > MAX_POOLED_BYTES - self.retained_bytes
+        {
+            let Some(evicted) = self.buffers.pop_front() else { return; };
+            self.retained_bytes -= evicted.capacity();
+        }
+        self.retained_bytes += cap;
+        self.buffers.push_back(buffer);
+    }
+
+    fn clear(&mut self) {
+        self.buffers.clear();
+        self.retained_bytes = 0;
+    }
+}
+
+fn pixel_buffer_pool() -> &'static Mutex<PixelBufferPool> {
+    static POOL: OnceLock<Mutex<PixelBufferPool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(PixelBufferPool::new()))
+}
+
+fn lock_pixel_buffer_pool() -> MutexGuard<'static, PixelBufferPool> {
+    let pool = pixel_buffer_pool();
+    match pool.lock() {
+        Ok(guard) => guard,
+        Err(error) => {
+            let mut guard = error.into_inner();
+            guard.clear();
+            pool.clear_poison();
+            guard
+        }
+    }
+}
+
+/// Obtain a `len`-byte pixel buffer for callers that overwrite every byte before
+/// publication (full-cover canvas renders, strict complete JPEG decodes, or
+/// complete resized intermediates). Reuses a pooled large buffer when available;
+/// falls back to a demand-zeroed allocation without an extra `memset` pass.
+pub(crate) fn take_pixel_buffer(len: usize) -> Vec<u8> {
+    if len >= MIN_POOLED_BUFFER_BYTES {
+        if let Some(buffer) = lock_pixel_buffer_pool().take(len) {
+            return buffer;
+        }
+    }
+    vec![0u8; len]
+}
+
+/// Return a completed large pixel buffer to the bounded pool for reuse.
+pub(crate) fn recycle_pixel_buffer(buffer: Vec<u8>) {
+    if buffer.capacity() >= MIN_POOLED_BUFFER_BYTES && buffer.capacity() <= MAX_POOLED_BYTES {
+        lock_pixel_buffer_pool().recycle(buffer);
+    }
+}
+
+fn recycle_arc_gray(source: Arc<GrayImage>) {
+    if let Ok(image) = Arc::try_unwrap(source) {
+        recycle_pixel_buffer(image.into_raw());
+    }
+}
+
+/// Release all pooled pixel buffers (used on reader close, sleep, and cache clear).
+pub(crate) fn clear_pixel_buffer_pool() {
+    lock_pixel_buffer_pool().clear();
+}
+
 struct SourceEntry {
     proof: ValidatedImage,
     source: Arc<GrayImage>,
@@ -109,6 +220,7 @@ impl GraySourceCache {
         {
             let Some(entry) = self.entries.pop_front() else { return false; };
             self.retained_bytes -= entry.bytes;
+            recycle_arc_gray(entry.source);
         }
         self.retained_bytes += bytes;
         self.entries.push_back(SourceEntry { proof: proof.clone(), source, bytes });
@@ -145,7 +257,10 @@ impl GraySourceCache {
     }
 
     fn remove_at(&mut self, position: usize) {
-        if let Some(entry) = self.entries.remove(position) { self.retained_bytes -= entry.bytes; }
+        if let Some(entry) = self.entries.remove(position) {
+            self.retained_bytes -= entry.bytes;
+            recycle_arc_gray(entry.source);
+        }
     }
 }
 
@@ -219,6 +334,7 @@ impl ProcessedSourceCache {
         {
             let Some(entry) = self.entries.pop_front() else { return false; };
             self.retained_bytes -= entry.bytes;
+            recycle_arc_gray(entry.source);
         }
         self.retained_bytes += bytes;
         self.entries.push_back(ProcessedEntry { key, source, bytes });
@@ -573,5 +689,27 @@ mod tests {
         assert!(!resources.insert_source(&proof, source));
         assert_eq!(resources.cache_usage().entries, 0);
         assert!(resources.lookup_digest(proof.sha256()).is_none());
+    }
+
+    #[test]
+    fn pixel_buffer_pool_recycles_exact_large_allocations_within_budget_and_clears() {
+        clear_pixel_buffer_pool();
+        let len = MIN_POOLED_BUFFER_BYTES + 4096;
+        let first = take_pixel_buffer(len);
+        assert_eq!(first.len(), len);
+        let ptr = first.as_ptr();
+        recycle_pixel_buffer(first);
+        let reused = take_pixel_buffer(len);
+        assert_eq!(reused.len(), len);
+        assert_eq!(reused.as_ptr(), ptr, "Exact-size large buffer should be reused without reallocating");
+        recycle_pixel_buffer(reused);
+        // Oversized-slack requests (> 12.5% slack) must not reuse a much larger buffer.
+        let smaller = take_pixel_buffer(MIN_POOLED_BUFFER_BYTES);
+        assert_eq!(smaller.len(), MIN_POOLED_BUFFER_BYTES);
+        // Tiny buffers bypass the pool completely.
+        clear_pixel_buffer_pool();
+        recycle_pixel_buffer(vec![1u8; 1024]);
+        assert_eq!(lock_pixel_buffer_pool().buffers.len(), 0);
+        assert_eq!(lock_pixel_buffer_pool().retained_bytes, 0);
     }
 }

@@ -23,7 +23,7 @@ use crate::{domain::{ImageIndex, ReadingAnchor, ReadingMode}, image_integrity::{
 use crate::performance::Span;
 pub use crate::performance::{StageMap, StageTotals};
 
-mod resources;
+pub(crate) mod resources;
 pub(crate) use resources::ReaderResources;
 mod spatial_dither;
 pub use spatial_dither::SpatialDither;
@@ -2223,9 +2223,9 @@ fn paint_spatial_canvas(source: &GrayImage, viewport: Viewport, left: u32, top: 
 
 fn allocate_luma_canvas(length: usize, full_cover: bool, cancellation: &RenderCancellation<'_>) -> Option<Vec<u8>> {
     if full_cover {
-        // Every byte will be written by the fused image pass; `vec![0; length]`
-        // avoids a 4.6 MB pre-fill memset on large demand-zeroed allocations.
-        return Some(vec![0u8; length]);
+        // Every byte will be written by the fused image pass; reuse a pooled
+        // large buffer when available or fall back to demand-zeroed allocation.
+        return Some(resources::take_pixel_buffer(length));
     }
     let mut canvas = Vec::with_capacity(length);
     while canvas.len() < length {

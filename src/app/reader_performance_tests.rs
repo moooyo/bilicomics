@@ -80,7 +80,7 @@ async fn defer_prepared_render(app: &mut App, files: ReaderFiles) -> Result<Defe
     let finished = app.handle.spawn_blocking(move || {
         let outcome = prepare_reader_frame(&mut core, &files, Viewport::new(16, 24), (8, 12), &cancelled)?;
         anyhow::ensure!(matches!(&outcome, PreparedOutcome::Ready(_)), "The fixture must prepare a real frame");
-        let result = Ok(PreparedReader { core, outcome });
+        let result = Ok(PreparedReader { core, outcome, presented_proof: None });
         prepared_sender.send(()).map_err(|_| anyhow::anyhow!("The fixture preparation receiver closed"))?;
         // Model the completion race after the renderer's final cancellation check.
         // The real pixels and their mailbox ticket remain owned by this worker.
@@ -134,7 +134,7 @@ async fn defer_cancellable_render(app: &mut App) -> Result<AdmittedRender> {
                 anyhow::ensure!(!worker_cancel.is_cancelled(), "Reader cancellation retired the actual worker early");
                 anyhow::ensure!(cancelled.load(Ordering::Acquire), "The obsolete reader task was not cancelled");
                 exited.fetch_add(1, Ordering::SeqCst);
-                Ok((delivery, PreparedReader { core, outcome: PreparedOutcome::Cancelled }))
+                Ok((delivery, PreparedReader { core, outcome: PreparedOutcome::Cancelled, presented_proof: None }))
             },
         ).await.context("The fixture computation was not admitted")??;
         Ok(ticket.publish(super::super::jobs::JobEvent { epoch, sequence, key: "reader-render".into(),

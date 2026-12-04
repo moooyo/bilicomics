@@ -290,6 +290,7 @@ impl App {
         let jobs = &self.jobs;
         self.pending.retain(|key, sequence| jobs.is_current(epoch, *sequence, key));
         self.retry_next_frame_after_delivery();
+        self.drive_ahead_frame_after_idle(jobs_applied);
         self.tick_auth()?;
         self.tick_account()?;
         self.tick_downloads()?;

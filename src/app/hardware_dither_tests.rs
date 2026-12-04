@@ -94,7 +94,7 @@ fn import_target(app: &mut App, files: &ReaderFiles) -> Result<()> {
     state.rendering_version = Some(version);
     state.loading = true;
     app.apply_prepared_reader(generation, version, None,
-        Ok(PreparedReader { core, outcome: PreparedOutcome::Ready(frame) }));
+        Ok(PreparedReader { core, outcome: PreparedOutcome::Ready(frame), presented_proof: None }));
     anyhow::ensure!(!app.reading.as_ref().unwrap().loading, "The replacement frame was not imported");
     Ok(())
 }

@@ -42,7 +42,7 @@ fn fixture_files(directory: &Path) -> Result<ReaderFiles> {
 fn prepare_in_viewport(mut core: ReaderCore, files: &ReaderFiles, viewport: Viewport) -> Result<PreparedReader> {
     let outcome = prepare_reader_frame(&mut core, files, viewport, (8, 12), &AtomicBool::new(false))?;
     anyhow::ensure!(matches!(&outcome, PreparedOutcome::Ready(_)), "The fixture must prepare actual pixels");
-    Ok(PreparedReader { core, outcome })
+    Ok(PreparedReader { core, outcome, presented_proof: None })
 }
 
 fn prepare(core: ReaderCore, files: &ReaderFiles) -> Result<PreparedReader> {

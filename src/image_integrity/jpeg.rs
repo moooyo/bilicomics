@@ -302,9 +302,7 @@ pub(super) fn decode_jpeg_cancellable(bytes: &[u8], is_cancelled: &dyn Fn() -> b
         return Err(Fault::resource("jpeg_decode_allocation_limit"));
     }
     if is_cancelled() { return Ok(None); }
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(length).map_err(|_| Fault::resource("jpeg_decode_allocation_limit"))?;
-    pixels.resize(length, 0);
+    let mut pixels = crate::reader::resources::take_pixel_buffer(length);
     decoder.decode_into(&mut pixels).map_err(decoder_fault)?;
     if is_cancelled() { return Ok(None); }
     if decoder.output_colorspace() != Some(expected_space) {

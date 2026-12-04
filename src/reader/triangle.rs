@@ -170,7 +170,8 @@ where
     let fast = plan.build_fast(intermediate_stride);
     let output_stride = width as usize;
     let mut resized = if keep_resized {
-        Some(view.buffer_with_dimensions(width, height))
+        let pixels = super::resources::take_pixel_buffer(output_stride * height as usize);
+        GrayImage::from_raw(width, height, pixels)
     } else {
         None
     };

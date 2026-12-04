@@ -91,7 +91,7 @@ fn import_target(app: &mut App) -> Result<Vec<u8>> {
     state.rendering_version = Some(version);
     state.loading = true;
     app.apply_prepared_reader(generation, version, None,
-        Ok(PreparedReader { core, outcome: PreparedOutcome::Ready(frame) }));
+        Ok(PreparedReader { core, outcome: PreparedOutcome::Ready(frame), presented_proof: None }));
     Ok(pixels)
 }
 

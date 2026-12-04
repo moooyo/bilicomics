@@ -729,7 +729,7 @@ async fn direct_reader_frame_bypasses_rgb_until_overlay_and_resumes_when_closed(
         state.requested_viewport = Some(vp);
         (state.generation, state.version)
     };
-    app.apply_prepared_reader(generation, version, None, Ok(PreparedReader { core, outcome }));
+    app.apply_prepared_reader(generation, version, None, Ok(PreparedReader { core, outcome, presented_proof: None }));
 
     // Unobstructed reading: direct Gray8 frame published, RGB8 Slint image NOT materialized yet.
     {
@@ -1065,5 +1065,116 @@ async fn leaving_the_reader_retires_deferred_intents_and_the_actual_prediction_t
     assert_eq!(callbacks.load(Ordering::SeqCst), 0);
     assert!(!app.pending.contains_key("reader-prepare-next"));
     assert_eq!(app.reader_resource_snapshot()["prepared_frame_bytes"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_page_lookahead_prepares_page_two_and_promotes_immediately_on_forward_turn() -> Result<()> {
+    let _serial = crate::source::work::process_test_lock().lock().await;
+    let directory = tempfile::tempdir()?;
+    let (mut app, _) = app(directory.path()).await?;
+    readable(&mut app);
+    app.preferences.preload = 3;
+    app.request_next_frame();
+    // Wait until N+1 (page 1) is in next_frame AND N+2 (page 2) is in prepared_cache.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            app.tick()?;
+            let state = app.reading.as_ref().context("The fixture reader disappeared")?;
+            let has_p1 = matches!(&state.next_frame, NextFrameSlot::Ready(f) if f.core.anchor(0).page_index == 1);
+            let has_p2 = state.prepared_cache.iter().any(|entry| entry.core.anchor(0).page_index == 2);
+            if has_p1 && has_p2 {
+                assert!(state.total_prepared_bytes() <= NEXT_FRAME_BYTES);
+                return Ok::<(), anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.context("Lookahead did not prepare both N+1 and N+2")??;
+    let p2_ptr = app.reading.as_ref().unwrap().prepared_cache.iter()
+        .find(|entry| entry.core.anchor(0).page_index == 2).unwrap()
+        .frame.page.pixels.as_bytes().as_ptr();
+    // Turn 0 -> 1: consumes N+1 and immediately promotes cached N+2 into next_frame without spawning a worker.
+    app.reader_action("turn", "next")?;
+    finish_render(&mut app).await?;
+    {
+        let state = app.reading.as_ref().unwrap();
+        assert_eq!(state.presented_core.as_ref().unwrap().anchor(0).page_index, 1);
+        let NextFrameSlot::Ready(promoted) = &state.next_frame else {
+            anyhow::bail!("Page 2 should be immediately promoted from prepared_cache into next_frame");
+        };
+        assert_eq!(promoted.core.anchor(0).page_index, 2);
+        assert_eq!(promoted.frame.page.pixels.as_bytes().as_ptr(), p2_ptr);
+    }
+    // Turn 1 -> 2: consumes promoted page 2 directly.
+    app.reader_action("turn", "next")?;
+    finish_render(&mut app).await?;
+    let state = app.reading.as_ref().unwrap();
+    assert_eq!(state.presented_core.as_ref().unwrap().anchor(0).page_index, 2);
+    assert_eq!(state.page.to_rgb8().unwrap().as_bytes().as_ptr(), p2_ptr);
+    app.close_reader()?;
+    assert_eq!(app.reader_resource_snapshot()["prepared_frame_bytes"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn outgoing_deferred_luma_page_is_retained_and_reused_on_backward_turn() -> Result<()> {
+    let _serial = crate::source::work::process_test_lock().lock().await;
+    let directory = tempfile::tempdir()?;
+    let (mut app, files) = app(directory.path()).await?;
+    readable(&mut app);
+    app.preferences.preload = 2;
+    let size = {
+        let state = app.reading.as_ref().unwrap();
+        viewport(&app, state.presented_core.as_ref().unwrap())
+    };
+    // Prepare page 0 as a deferred-luma raster (matching Kindle direct-frame presentation).
+    let mut p0_core = app.reading.as_ref().unwrap().presented_core.clone().unwrap();
+    let (p0_outcome, p0_proof) = prepare_reader_frame_profiled_mode_with_proof(
+        &mut p0_core, &files, size, (8, 12), &AtomicBool::new(false), None, true,
+    );
+    let PreparedOutcome::Ready(p0_frame) = p0_outcome? else { anyhow::bail!("Page 0 deferred frame failed"); };
+    let p0_luma_ptr = p0_frame.page.pixels.luma_arc().unwrap().as_ptr();
+    {
+        let state = app.reading.as_mut().unwrap();
+        state.page_raster = Some(p0_frame.page);
+        state.page = slint::Image::default();
+        state.presented_viewport = Some(size);
+        state.presented_proof = p0_proof;
+        state.metadata = p0_frame.metadata;
+        state.last_dark_fraction = Some(p0_frame.dark_fraction);
+    }
+    // Turn forward 0 -> 1: outgoing page 0 raster should be retained in prepared_cache.
+    app.reader_action("turn", "next")?;
+    finish_render(&mut app).await?;
+    {
+        let state = app.reading.as_ref().unwrap();
+        assert_eq!(state.presented_core.as_ref().unwrap().anchor(0).page_index, 1);
+        let retained = state.prepared_cache.iter().find(|entry| entry.core.anchor(0).page_index == 0)
+            .context("Outgoing deferred-luma page 0 should be retained for backward turns")?;
+        assert_eq!(retained.frame.page.pixels.luma_arc().unwrap().as_ptr(), p0_luma_ptr);
+        assert!(state.total_prepared_bytes() <= NEXT_FRAME_BYTES);
+    }
+    // Simulate a fresh page-1 ReaderCore whose layout cache does not contain page 0
+    // (the real Kindle state after consuming a predicted frame), so `step(false)`
+    // leaves `source_y = 1.0` as the backward-entry sentinel.
+    {
+        let state = app.reading.as_mut().unwrap();
+        let settings = state.core.as_ref().unwrap().settings().clone();
+        let mut fresh_p1 = ReaderCore::new(index(), settings)?;
+        fresh_p1.set_page(1)?;
+        state.core = Some(fresh_p1.clone());
+        state.presented_core = Some(fresh_p1);
+    }
+    // Turn backward 1 -> 0: consumes retained page 0 from prepared_cache without re-decoding.
+    app.reader_action("turn", "prev")?;
+    finish_render(&mut app).await?;
+    let state = app.reading.as_ref().unwrap();
+    assert_eq!(state.presented_core.as_ref().unwrap().anchor(0).page_index, 0);
+    // Page 0 pixels were reused directly from the deferred-luma Arc without re-decoding.
+    assert_eq!(state.page_raster.as_ref().unwrap().pixels.luma_arc().unwrap().as_ptr(), p0_luma_ptr);
+    // Suspend must clear all cached frames and report 0 prepared bytes.
+    app.suspend()?;
+    assert_eq!(app.reader_resource_snapshot()["prepared_frame_bytes"], 0);
+    app.close_reader()?;
     Ok(())
 }

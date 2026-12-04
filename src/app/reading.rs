@@ -119,6 +119,10 @@ pub(super) struct ReadingState {
     next_frame: NextFrameSlot,
     next_frame_retry_pending: bool,
     next_frame_waiting_for_idle: bool,
+    ahead_frame: NextFrameSlot,
+    ahead_frame_pending: bool,
+    prepared_cache: VecDeque<CachedPreparedFrame>,
+    presented_proof: Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation)>,
     cover_activity_version: u64,
     cover_presented_version: u64,
     queued: VecDeque<(String, String, Option<Operation>)>,
@@ -166,6 +170,8 @@ impl Drop for ReadingState {
         self.cancelled.store(true, Ordering::Release);
         self.render_cancelled.store(true, Ordering::Release);
         self.next_frame.cancel();
+        self.ahead_frame.cancel();
+        self.prepared_cache.clear();
         self.thumbnail_cancelled.store(true, Ordering::Release);
     }
 }
@@ -180,7 +186,9 @@ impl ReadingState {
             render_started: None, missing_pages: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)), render_cancelled: Arc::new(AtomicBool::new(false)),
             next_frame: NextFrameSlot::Empty, next_frame_retry_pending: false,
-            next_frame_waiting_for_idle: false, cover_activity_version: 0, cover_presented_version: 0,
+            next_frame_waiting_for_idle: false, ahead_frame: NextFrameSlot::Empty,
+            ahead_frame_pending: false, prepared_cache: VecDeque::new(), presented_proof: None,
+            cover_activity_version: 0, cover_presented_version: 0,
             queued: VecDeque::new(), performance_request: None,
             performance_presented: None, performance_model_id: None,
             page: slint::Image::default(), page_raster: None, second_page: slint::Image::default(), overview: slint::Image::default(),
@@ -410,7 +418,11 @@ impl RawFrame {
 enum RawOutcome { Ready(RawFrame), Missing(Vec<usize>), Cancelled }
 
 enum PreparedOutcome { Ready(PreparedFrame), Missing(Vec<usize>), Cancelled, Failed }
-struct PreparedReader { core: ReaderCore, outcome: PreparedOutcome }
+struct PreparedReader {
+    core: ReaderCore,
+    outcome: PreparedOutcome,
+    presented_proof: Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation)>,
+}
 
 /// A pre-render input, distinct from the focus written back by rendering.
 /// In particular, rotated pages can acquire different source coordinates.
@@ -518,6 +530,134 @@ fn next_frame_metadata_bytes(key: &NextFrameKey, core: &ReaderCore,
     (std::mem::size_of::<NextFrame>() as u64).saturating_add(key.allocated_bytes())
         .saturating_add(core.retained_preparation_metadata_bytes())
         .saturating_add(proof.sha256.capacity() as u64)
+}
+
+/// A rendered single-page frame cached for multi-page lookahead (`N+2`, `N+3`)
+/// or instant backward turning (`N-1`), sharing the same `NEXT_FRAME_BYTES`
+/// ceiling and requiring the exact same fresh source/receipt verification on reuse.
+struct CachedPreparedFrame {
+    epoch: u64,
+    generation: u64,
+    target: FrameInput,
+    viewport: Viewport,
+    landscape: bool,
+    core: ReaderCore,
+    frame: PreparedFrame,
+    proof: crate::image_integrity::ValidatedImage,
+    preparation: crate::reader::SourcePreparation,
+}
+
+impl CachedPreparedFrame {
+    fn retained_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(self.target.allocated_bytes())
+            .saturating_add(self.core.retained_preparation_metadata_bytes())
+            .saturating_add(self.proof.sha256.capacity() as u64)
+            .saturating_add(self.frame.pixel_bytes())
+    }
+
+    fn matches_target(&self, state: &ReadingState, epoch: u64, core: &ReaderCore,
+        viewport: Viewport, landscape: bool,
+    ) -> bool {
+        if self.epoch != epoch || self.generation != state.generation
+            || self.viewport != viewport || self.landscape != landscape
+            || state.demo_strip || state.cancelled.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if self.target.matches(core) {
+            return true;
+        }
+        // In whole-page Page mode at unit zoom, stepping backward (`step(false)`)
+        // before a page's layout is cached leaves `source_y = 1.0` as a sentinel
+        // even though the single viewport renders identically to `source_y = 0.0`.
+        let anchor = core.anchor(0);
+        self.target.settings.mode == DisplayMode::Page
+            && self.target.settings.zoom_ratio == 1.0
+            && self.target.crop_index == 0
+            && self.target.crop_count == 1
+            && core.crop_index() == 0
+            && core.crop_count() == 1
+            && self.target.settings == *core.settings()
+            && self.target.raster_version == READER_RASTER_VERSION
+            && self.target.dither_identity == reader_dither_identity(core.settings())
+            && self.target.anchor.episode_id == anchor.episode_id
+            && self.target.anchor.revision == anchor.revision
+            && self.target.anchor.page_id == anchor.page_id
+            && self.target.anchor.page_index == anchor.page_index
+            && self.target.anchor.zoom_ratio == anchor.zoom_ratio
+            && self.target.anchor.rotation == anchor.rotation
+            && self.target.anchor.mode == anchor.mode
+    }
+
+    fn source_notified(&self, event: &DownloadEvent) -> bool {
+        match &event.kind {
+            DownloadEventKind::PageReady { episode_id, revision, page_id, page_index, .. } =>
+                episode_id == &self.target.anchor.episode_id && revision == &self.target.anchor.revision
+                    && page_id == &self.target.anchor.page_id && *page_index == self.target.anchor.page_index,
+            DownloadEventKind::IndexReady { index } => index.episode_id == self.target.anchor.episode_id,
+            _ => false,
+        }
+    }
+
+    fn into_next_frame(self, key: NextFrameKey) -> NextFrame {
+        NextFrame { key, core: self.core, frame: self.frame, proof: self.proof, preparation: self.preparation }
+    }
+}
+
+impl ReadingState {
+    fn prepared_cache_bytes(&self) -> u64 {
+        self.prepared_cache.iter().fold(0u64, |sum, entry| sum.saturating_add(entry.retained_bytes()))
+    }
+
+    fn total_prepared_bytes(&self) -> u64 {
+        self.next_frame.retained_bytes()
+            .saturating_add(self.ahead_frame.retained_bytes())
+            .saturating_add(self.prepared_cache_bytes())
+    }
+
+    fn clear_prepared_cache(&mut self) {
+        self.ahead_frame.cancel();
+        self.ahead_frame_pending = false;
+        self.prepared_cache.clear();
+    }
+
+    fn cancel_all_predictions(&mut self) {
+        self.next_frame.cancel();
+        self.clear_prepared_cache();
+    }
+
+    fn trim_prepared_cache_to_budget(&mut self, reserved_bytes: u64) {
+        while self.prepared_cache_bytes().saturating_add(reserved_bytes) > NEXT_FRAME_BYTES {
+            if self.prepared_cache.pop_front().is_none() { break; }
+        }
+    }
+
+    fn insert_prepared_cache(&mut self, entry: CachedPreparedFrame) {
+        self.prepared_cache.retain(|existing| existing.target != entry.target);
+        let entry_bytes = entry.retained_bytes();
+        let fixed = self.next_frame.retained_bytes().saturating_add(self.ahead_frame.retained_bytes());
+        if fixed.saturating_add(entry_bytes) > NEXT_FRAME_BYTES {
+            return;
+        }
+        self.trim_prepared_cache_to_budget(fixed.saturating_add(entry_bytes));
+        if self.total_prepared_bytes().saturating_add(entry_bytes) <= NEXT_FRAME_BYTES {
+            self.prepared_cache.push_back(entry);
+        }
+    }
+
+    fn take_prepared_cache(&mut self, epoch: u64, core: &ReaderCore,
+        viewport: Viewport, landscape: bool,
+    ) -> Option<CachedPreparedFrame> {
+        let index = self.prepared_cache.iter().rposition(|entry| {
+            entry.matches_target(self, epoch, core, viewport, landscape)
+        })?;
+        self.prepared_cache.remove(index)
+    }
+
+    fn has_cached_target(&self, epoch: u64, core: &ReaderCore, viewport: Viewport, landscape: bool) -> bool {
+        self.prepared_cache.iter().any(|entry| entry.matches_target(self, epoch, core, viewport, landscape))
+    }
 }
 
 enum NextFrameSlot {
@@ -692,7 +832,7 @@ impl App {
         if let Some(state) = self.reading.as_mut() {
             state.requested_viewport = Some(viewport);
             state.version = state.version.wrapping_add(1);
-            state.next_frame.cancel();
+            state.cancel_all_predictions();
             state.error = None;
             state.render_again = true;
         }
@@ -822,7 +962,7 @@ impl App {
                 settings.spatial_dither = spatial_dither;
                 settings.hardware_dither = hardware_dither;
                 core.update_settings(settings)?;
-                state.next_frame.cancel();
+                state.cancel_all_predictions();
                 state.version = state.version.wrapping_add(1);
                 true
             } else { false }
@@ -1027,13 +1167,15 @@ impl App {
         let mut released = Ok(());
         if let Some(state) = self.reading.as_mut() {
             state.page_raster = None;
+            state.presented_proof = None;
             state.cancelled.store(true, Ordering::Release);
             state.render_cancelled.store(true, Ordering::Release);
             state.thumbnail_cancelled.store(true, Ordering::Release);
-            state.next_frame.cancel();
+            state.cancel_all_predictions();
             if let Some(manager) = self.downloads.as_mut() { released = manager.cancel_reader(state.generation); }
         }
-        for key in ["reader-render", "reader-prepare-next", "reader-thumbnails", "reader-index", "reader-detail", "reader-light-read", "reader-light-write"] { self.invalidate(key); }
+        crate::reader::resources::clear_pixel_buffer_pool();
+        for key in ["reader-render", "reader-prepare-next", "reader-prepare-ahead", "reader-thumbnails", "reader-index", "reader-detail", "reader-light-read", "reader-light-write"] { self.invalidate(key); }
         released
     }
 
@@ -1085,7 +1227,7 @@ impl App {
 
     fn install_reader_index(&mut self, generation: u64, index: ImageIndex, anchor: Option<ReadingAnchor>) -> Result<()> {
         if !self.reader_is_current(generation) { return Ok(()); }
-        if let Some(state) = self.reading.as_mut() { state.next_frame.cancel(); }
+        if let Some(state) = self.reading.as_mut() { state.cancel_all_predictions(); }
         if let Some(previous) = anchor.as_ref().filter(|anchor| anchor.revision != index.revision) {
             if let Some(state) = self.reading.as_mut() {
                 state.pending_index = Some(index);
@@ -1130,7 +1272,7 @@ impl App {
     fn fail_reader(&mut self, key: &str) {
         self.platform.set_reader_performance_operation(None);
         if let Some(state) = self.reading.as_mut() {
-            state.next_frame.cancel(); state.loading = false; state.error = Some(i18n::text(key));
+            state.cancel_all_predictions(); state.loading = false; state.error = Some(i18n::text(key));
         }
         self.sync_presented_reader_dithering();
         self.dirty = true;
@@ -1291,7 +1433,14 @@ impl App {
         if matches!(action, "turn" | "page" | "source-page" | "seek" | "beginning" | "last-view"
             | "retry" | "episode" | "next" | "purchase" | "open-comic" | "open-episode")
             && (action != "turn" || value != "next") {
-            if let Some(state) = self.reading.as_mut() { state.next_frame.cancel(); }
+            if let Some(state) = self.reading.as_mut() {
+                state.next_frame.cancel();
+                state.ahead_frame.cancel();
+                state.ahead_frame_pending = false;
+                if !matches!(action, "turn" | "page" | "source-page" | "seek" | "beginning" | "last-view") {
+                    state.prepared_cache.clear();
+                }
+            }
         }
         if self.reading.as_ref().is_some_and(|state| state.sheet == "grid")
             && (matches!(action, "menu" | "refresh" | "back" | "shelf" | "turn" | "page" | "source-page"
@@ -1513,7 +1662,7 @@ impl App {
             "show-footer" if ["on", "off"].contains(&value) => { state.saved.footer = value == "on"; self.preferences.footer = value == "on"; }
             _ => return Ok(()),
         }
-        state.next_frame.cancel();
+        state.cancel_all_predictions();
         let saved = state.saved.clone();
         let comic = state.comic_id.clone();
         if key == "show-footer" {
@@ -1569,7 +1718,7 @@ impl App {
         self.save_reading_position()?;
         let Some(state) = self.reading.as_mut() else { return Ok(()); };
         if state.demo_strip == enable { return Ok(()); }
-        state.next_frame.cancel();
+        state.cancel_all_predictions();
         let Some(index) = state.original_index.clone() else { return Ok(()); };
         if let Some((anchor, false)) = state.displayed_anchor(now()) {
             state.paged_anchor = Some(anchor);
@@ -1648,8 +1797,13 @@ impl App {
             state.next_frame = NextFrameSlot::Empty;
             state.next_frame_retry_pending = false;
             state.next_frame_waiting_for_idle = false;
+            state.ahead_frame.cancel();
+            state.ahead_frame = NextFrameSlot::Empty;
+            state.ahead_frame_pending = false;
+            state.prepared_cache.clear();
         }
         self.invalidate("reader-prepare-next");
+        self.invalidate("reader-prepare-ahead");
     }
 
     /// Consume deferred work only after actual computation and result capacity
@@ -1665,6 +1819,21 @@ impl App {
                 retry
             });
         if retry { self.request_next_frame(); }
+    }
+
+    /// Schedule additional lookahead (`N+2`, `N+3`) on the next idle event-loop
+    /// turn after `N+1` has settled, keeping `N+1` delivery strictly separated.
+    pub(super) fn drive_ahead_frame_after_idle(&mut self, jobs_applied: bool) {
+        if self.is_suspended() || self.route != "reader" || self.preferences.preload <= 1 { return; }
+        let pending = self.reading.as_ref().is_some_and(|state| state.ahead_frame_pending);
+        if !pending { return; }
+        if jobs_applied {
+            self.jobs.wake_next_turn();
+            return;
+        }
+        if !crate::source::work::speculative_admission_idle() || !self.jobs.speculative_delivery_available() { return; }
+        if let Some(state) = self.reading.as_mut() { state.ahead_frame_pending = false; }
+        self.request_ahead_frame();
     }
 
     /// Optional work reports a real drain; the ordinary next UI tick retries
@@ -1698,7 +1867,7 @@ impl App {
             settings.hardware_dither = reader_hardware_dither(&saved, self.platform.hardware_y4_available());
             core.update_settings(settings)?;
         }
-        state.next_frame.cancel();
+        state.cancel_all_predictions();
         state.version = state.version.wrapping_add(1);
         state.error = None;
         if self.store.set_preference(&self.account, &format!("reader_preferences_{comic}"), &saved).is_err() {
@@ -1725,7 +1894,7 @@ impl App {
             settings.hardware_dither = false;
             core.update_settings(settings)?;
         }
-        state.next_frame.cancel();
+        state.cancel_all_predictions();
         state.version = state.version.wrapping_add(1);
         state.error = None;
         if self.store.set_preference(&self.account, &format!("reader_preferences_{comic}"), &saved).is_err() {
@@ -1774,6 +1943,25 @@ impl App {
         let key = NextFrameKey { epoch: self.epoch, generation: state.generation,
             origin_version: state.version, origin, target: FrameInput::new(&core),
             viewport, landscape: self.options.landscape };
+        // Promote an already-prepared frame (e.g. N+2 from lookahead or N-1 on
+        // back-and-forth) straight into the primary next-frame slot with zero I/O.
+        let cached = self.reading.as_mut().and_then(|state| {
+            state.take_prepared_cache(self.epoch, &core, viewport, self.options.landscape)
+        });
+        if let Some(cached) = cached {
+            let promoted = cached.into_next_frame(key.clone());
+            let retained_bytes = promoted.retained_bytes();
+            if retained_bytes <= NEXT_FRAME_BYTES {
+                if let Some(state) = self.reading.as_mut() {
+                    state.trim_prepared_cache_to_budget(retained_bytes);
+                    state.next_frame = NextFrameSlot::Ready(Box::new(promoted));
+                    if self.preferences.preload > 1 {
+                        state.ahead_frame_pending = true;
+                    }
+                }
+                return;
+            }
+        }
         let defer_rgb = self.platform.supports_direct_reader_frame()
             && !self.options.demo && !self.options.landscape;
         let bytes_per_pixel = if defer_rgb { 1u64 } else { 3u64 };
@@ -1784,6 +1972,7 @@ impl App {
             .saturating_add(key.allocated_bytes())
             .saturating_add(core.retained_preparation_metadata_bytes());
         if planned_bytes > NEXT_FRAME_BYTES { return; }
+        let Some(state) = self.reading.as_ref() else { return; };
         let Some(files) = self.reader_files(state) else { return; };
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = cancelled.clone();
@@ -1840,7 +2029,11 @@ impl App {
             Ok(Some(frame)) if current => {
                 let retained_bytes = frame.retained_bytes();
                 if frame.key == key && retained_bytes <= NEXT_FRAME_BYTES {
+                    state.trim_prepared_cache_to_budget(retained_bytes);
                     state.next_frame = NextFrameSlot::Ready(Box::new(frame));
+                    if self.preferences.preload > 1 {
+                        state.ahead_frame_pending = true;
+                    }
                     if let Some(trace) = trace {
                         trace.record("next_frame_retained", &serde_json::json!({"retained_bytes": retained_bytes}));
                     }
@@ -1852,6 +2045,118 @@ impl App {
         // Its callback still owns the sole speculative delivery permit here.
         // Offer the new origin once, after this callback returns to the UI tick.
         state.next_frame_retry_pending |= retry;
+    }
+
+    /// Pre-render additional sequential pages (`N+2`, `N+3`) into `prepared_cache`
+    /// while `N+1` is already ready, sharing the single speculative worker lane
+    /// and the same `NEXT_FRAME_BYTES` budget.
+    fn request_ahead_frame(&mut self) {
+        if self.preferences.preload <= 1 || self.is_suspended() || self.route != "reader" { return; }
+        let Some(state) = self.reading.as_ref() else { return; };
+        if !matches!(state.next_frame, NextFrameSlot::Ready(_))
+            || !matches!(state.ahead_frame, NextFrameSlot::Empty)
+            || state.loading || state.rendering || !state.queued.is_empty() || state.error.is_some()
+            || state.demo_strip || state.cancelled.load(Ordering::Acquire)
+            || !state.has_presented_page()
+            || !state.episode().is_some_and(|episode| episode.readable_at(now()))
+        { return; }
+        let Some(presented) = state.presented_core.as_ref() else { return; };
+        if presented.is_transition() || presented.is_spread()
+            || presented.settings().mode != DisplayMode::Page
+            || !matches!(presented.settings().fit,
+                FitMode::Page | FitMode::Original | FitMode::Height | FitMode::Width)
+        { return; }
+        let origin = FrameInput::new(presented);
+        if !state.core.as_ref().is_some_and(|core| origin.matches(core)) { return; }
+        let viewport = self.reader_render_viewport(presented.settings());
+        let defer_rgb = self.platform.supports_direct_reader_frame()
+            && !self.options.demo && !self.options.landscape;
+        let bytes_per_pixel = if defer_rgb { 1u64 } else { 3u64 };
+        let lookahead = self.preferences.preload.min(3) as usize;
+        let mut core = presented.clone();
+        // Step past N+1 (already in `state.next_frame`).
+        if core.step(true) != ReaderMove::Moved || core.is_transition() || core.is_spread()
+            || core.page_index() == presented.page_index()
+        { return; }
+        let mut chosen = None;
+        for _ in 2..=lookahead {
+            let previous_page = core.page_index();
+            if core.step(true) != ReaderMove::Moved || core.is_transition() || core.is_spread()
+                || core.page_index() == previous_page
+            { break; }
+            if !state.has_cached_target(self.epoch, &core, viewport, self.options.landscape) {
+                chosen = Some(core.clone());
+                break;
+            }
+        }
+        let Some(core) = chosen else { return; };
+        let key = NextFrameKey {
+            epoch: self.epoch, generation: state.generation, origin_version: state.version,
+            origin, target: FrameInput::new(&core), viewport, landscape: self.options.landscape,
+        };
+        let planned_bytes = u64::from(viewport.width).saturating_mul(u64::from(viewport.height))
+            .saturating_mul(bytes_per_pixel).saturating_add(std::mem::size_of::<CachedPreparedFrame>() as u64)
+            .saturating_add(key.allocated_bytes())
+            .saturating_add(core.retained_preparation_metadata_bytes());
+        // Require the new lookahead frame to fit alongside `next_frame` and
+        // already-cached frames without evicting closer pages.
+        if state.total_prepared_bytes().saturating_add(planned_bytes) > NEXT_FRAME_BYTES {
+            return;
+        }
+        let Some(files) = self.reader_files(state) else { return; };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        let worker_key = key.clone();
+        let apply_key = key.clone();
+        let apply_cancelled = cancelled.clone();
+        if let Some(state) = self.reading.as_mut() {
+            state.ahead_frame = NextFrameSlot::Preparing { key, cancelled: cancelled.clone() };
+        }
+        let admitted = self.background_speculative("reader-prepare-ahead", None, cancelled,
+            move || prepare_next_frame_mode(core, worker_key, &files, &worker_cancelled, None, defer_rgb),
+            move |app, result| app.apply_ahead_frame(apply_key, apply_cancelled, result));
+        if !admitted {
+            if let Some(state) = self.reading.as_mut() {
+                state.ahead_frame = NextFrameSlot::Empty;
+                state.ahead_frame_pending = true;
+            }
+        }
+    }
+
+    fn apply_ahead_frame(&mut self, key: NextFrameKey, cancelled: Arc<AtomicBool>,
+        result: Result<Option<NextFrame>>,
+    ) {
+        let Some(state) = self.reading.as_ref() else { return; };
+        if !matches!(&state.ahead_frame, NextFrameSlot::Preparing { key: active, cancelled: token }
+            if active == &key && Arc::ptr_eq(token, &cancelled)) { return; }
+        let current = state.presented_core.as_ref().is_some_and(|presented| {
+            let viewport = self.reader_render_viewport(presented.settings());
+            key.origin_is_current(state, self.epoch, viewport, self.options.landscape)
+        }) && !self.is_suspended() && self.route == "reader" && self.preferences.preload > 1
+            && !cancelled.load(Ordering::Acquire)
+            && state.episode().is_some_and(|episode| episode.readable_at(now()));
+        let Some(state) = self.reading.as_mut() else { return; };
+        state.ahead_frame = NextFrameSlot::Empty;
+        if let Ok(Some(frame)) = result && current && frame.key == key {
+            let cached = CachedPreparedFrame {
+                epoch: key.epoch,
+                generation: key.generation,
+                target: key.target,
+                viewport: key.viewport,
+                landscape: key.landscape,
+                core: frame.core,
+                frame: frame.frame,
+                proof: frame.proof,
+                preparation: frame.preparation,
+            };
+            let entry_bytes = cached.retained_bytes();
+            if state.total_prepared_bytes().saturating_add(entry_bytes) <= NEXT_FRAME_BYTES {
+                state.insert_prepared_cache(cached);
+                if self.preferences.preload > 2 {
+                    state.ahead_frame_pending = true;
+                }
+            }
+        }
     }
 
     fn request_reader_render(&mut self) -> Result<()> {
@@ -1871,6 +2176,8 @@ impl App {
         if let Some(state) = self.reading.as_mut() { state.requested_viewport = requested_viewport; }
         if let Some(state) = self.reading.as_mut() {
             if matches!(state.next_frame, NextFrameSlot::Preparing { .. }) { state.next_frame.cancel(); }
+            if matches!(state.ahead_frame, NextFrameSlot::Preparing { .. }) { state.ahead_frame.cancel(); }
+            state.ahead_frame_pending = false;
         }
         let Some(state) = self.reading.as_ref() else { return Ok(()); };
         if state.cancel_obsolete_render() {
@@ -1917,9 +2224,10 @@ impl App {
             self.platform.set_reader_performance_operation(None);
             if let Some(trace) = trace { trace.mark("reader_transition"); }
             if let Some(state) = self.reading.as_mut() {
-                state.next_frame.cancel();
+                state.cancel_all_predictions();
                 state.loading = false; state.error = None; state.missing_pages.clear();
                 state.presented_core = Some(core); state.presented_strip = state.demo_strip;
+                state.presented_proof = None;
             }
             self.sync_presented_reader_dithering();
             self.queue_reading_position()?;
@@ -1947,7 +2255,20 @@ impl App {
         let overview_size = if self.is_scribe() { (88, 125) } else { (58, 84) };
         let matches_next = self.preferences.preload > 0 && matches!(&state.next_frame, NextFrameSlot::Ready(frame)
             if frame.key.target_is_current(state, self.epoch, viewport, self.options.landscape));
-        let next_frame = self.reading.as_mut().and_then(|state| state.next_frame.take_matching(|_| matches_next));
+        let mut next_frame = self.reading.as_mut().and_then(|state| state.next_frame.take_matching(|_| matches_next));
+        if next_frame.is_none() && self.preferences.preload > 0 {
+            let cached = self.reading.as_mut().and_then(|state| {
+                state.take_prepared_cache(self.epoch, &core, viewport, self.options.landscape)
+            });
+            if let Some(cached) = cached {
+                let target = FrameInput::new(&core);
+                let key = NextFrameKey {
+                    epoch: self.epoch, generation, origin_version: version.wrapping_sub(1),
+                    origin: target.clone(), target, viewport, landscape: self.options.landscape,
+                };
+                next_frame = Some(cached.into_next_frame(key));
+            }
+        }
         if let Some(trace) = trace {
             trace.record("prepared_frame_lookup", &serde_json::json!({"candidate": next_frame.is_some()}));
         }
@@ -1965,18 +2286,15 @@ impl App {
             let mut core = core;
             let mut profile = trace.map(|_| crate::reader::ReaderPreparationProfile::default());
             let measured = trace.map(|_| Span::start());
-            let prepared = if cancelled.load(Ordering::Acquire) { Ok(PreparedOutcome::Cancelled) }
-                else if let Some(next_frame) = next_frame {
-                    reuse_next_frame_mode(&mut core, next_frame, &files, viewport, overview_size,
-                        &cancelled, profile.as_mut(), trace, defer_rgb)
-                }
-                else if let Some(profile) = profile.as_mut() {
-                    prepare_reader_frame_profiled_mode(&mut core, &files, viewport, overview_size,
-                        &cancelled, Some(profile), defer_rgb)
-                } else {
-                    prepare_reader_frame_profiled_mode(&mut core, &files, viewport, overview_size,
-                        &cancelled, None, defer_rgb)
-                };
+            let (prepared, presented_proof) = if cancelled.load(Ordering::Acquire) {
+                (Ok(PreparedOutcome::Cancelled), None)
+            } else if let Some(next_frame) = next_frame {
+                reuse_next_frame_mode_with_proof(&mut core, next_frame, &files, viewport, overview_size,
+                    &cancelled, profile.as_mut(), trace, defer_rgb)
+            } else {
+                prepare_reader_frame_profiled_mode_with_proof(&mut core, &files, viewport, overview_size,
+                    &cancelled, profile.as_mut(), defer_rgb)
+            };
             let elapsed = measured.map(Span::finish);
             if let Some(trace) = trace {
                 record_pixel_prepare(trace, profile.as_ref(), match &prepared {
@@ -2007,7 +2325,8 @@ impl App {
                 }
             }
             let outcome = prepared.unwrap_or(PreparedOutcome::Failed);
-            Ok(PreparedReader { core, outcome })
+            let presented_proof = if matches!(outcome, PreparedOutcome::Ready(_)) { presented_proof } else { None };
+            Ok(PreparedReader { core, outcome, presented_proof })
         }, move |app, result| app.apply_prepared_reader(generation, version, trace, result));
         Ok(())
     }
@@ -2041,7 +2360,7 @@ impl App {
                 if viewport_stale && state.version == version {
                     state.version = state.version.wrapping_add(1);
                     state.requested_viewport = current_viewport;
-                    state.next_frame.cancel();
+                    state.cancel_all_predictions();
                 }
             }
             if !current {
@@ -2070,16 +2389,59 @@ impl App {
                             let pixel_payload_bytes = trace.map(|_| frame.pixel_bytes());
                             let shared_handles = 1 + usize::from(frame.second.is_some()) + usize::from(frame.overview.is_some());
                             let measured = trace.map(|_| Span::start());
+                            let retain_outgoing = app.preferences.preload > 0;
+                            let epoch = app.epoch;
+                            let landscape = app.options.landscape;
                             if let Some(state) = app.reading.as_mut() {
+                                // Retain the outgoing single-page deferred-luma frame (N-1)
+                                // inside the shared prepared-frame budget so a backward turn
+                                // hits without re-decoding or copying pixels.
+                                if retain_outgoing
+                                    && !state.presented_strip
+                                    && state.presented_viewport.is_some()
+                                    && state.presented_viewport == rendered_viewport
+                                    && let (Some(old_raster), Some(old_core), Some((old_proof, old_prep)), Some(new_core)) = (
+                                        state.page_raster.take(),
+                                        state.presented_core.as_ref(),
+                                        state.presented_proof.take(),
+                                        state.core.as_ref(),
+                                    )
+                                    && old_core.anchor(0) != new_core.anchor(0)
+                                    && !old_core.is_transition()
+                                    && !old_core.is_spread()
+                                    && old_core.settings().mode == DisplayMode::Page
+                                    && old_core.settings() == new_core.settings()
+                                {
+                                    let cached = CachedPreparedFrame {
+                                        epoch,
+                                        generation: state.generation,
+                                        target: FrameInput::new(old_core),
+                                        viewport: state.presented_viewport.unwrap(),
+                                        landscape,
+                                        core: old_core.clone(),
+                                        frame: PreparedFrame {
+                                            page: old_raster,
+                                            second: None,
+                                            overview: None,
+                                            metadata: state.metadata,
+                                            dark_fraction: state.last_dark_fraction.unwrap_or(0.0),
+                                        },
+                                        proof: old_proof,
+                                        preparation: old_prep,
+                                    };
+                                    state.insert_prepared_cache(cached);
+                                }
                                 if frame.page.pixels.is_deferred_luma()
                                     && frame.second.is_none()
                                     && frame.overview.is_none()
                                 {
                                     state.page_raster = Some(frame.page);
                                     state.page = slint::Image::default();
+                                    state.presented_proof = prepared.presented_proof;
                                 } else {
                                     state.page_raster = None;
                                     state.page = raster_image(frame.page);
+                                    state.presented_proof = None;
                                 }
                                 state.second_page = frame.second.map(raster_image).unwrap_or_default();
                                 state.overview = frame.overview.map(raster_image).unwrap_or_default();
@@ -2225,6 +2587,13 @@ impl App {
             NextFrameSlot::Empty => false,
         };
         if predicted_source { state.next_frame.cancel(); }
+        let ahead_source = match &state.ahead_frame {
+            NextFrameSlot::Preparing { key, .. } => key.source_notified(event),
+            NextFrameSlot::Ready(frame) => frame.key.source_notified(event),
+            NextFrameSlot::Empty => false,
+        };
+        if ahead_source { state.ahead_frame.cancel(); }
+        state.prepared_cache.retain(|entry| !entry.source_notified(event));
         state.depends_on_download(event)
     }
 
@@ -2796,6 +3165,7 @@ impl App {
         // Sleep does not drain the UI mailbox. Retire any completed speculative
         // pixels there while the actual worker retains its own compute lease.
         self.retire_next_frame();
+        crate::reader::resources::clear_pixel_buffer_pool();
         let Some(state) = self.reading.as_mut() else { return; };
         state.performance_model_id = None;
         let pending = state.rendering || state.loading || state.render_again || state.render_after_sleep
@@ -2875,7 +3245,7 @@ impl App {
         snapshot["prepared_frame_state"] = serde_json::json!(self.reading.as_ref()
             .map_or("empty", |state| state.next_frame.label()));
         snapshot["prepared_frame_bytes"] = serde_json::json!(self.reading.as_ref()
-            .map_or(0, |state| state.next_frame.retained_bytes()));
+            .map_or(0, ReadingState::total_prepared_bytes));
         snapshot["prepared_frame_budget"] = serde_json::json!(NEXT_FRAME_BYTES);
         snapshot["reader_checkpoint"] = serde_json::to_value(self.lifecycle.reader_checkpoints.diagnostics())
             .unwrap_or(serde_json::Value::Null);
@@ -3155,18 +3525,29 @@ fn prepare_reader_frame_profiled(core: &mut ReaderCore, files: &ReaderFiles, vie
     prepare_reader_frame_profiled_mode(core, files, viewport, overview_size, cancelled, profile, false)
 }
 
+#[cfg(test)]
 fn prepare_reader_frame_profiled_mode(core: &mut ReaderCore, files: &ReaderFiles, viewport: Viewport,
     overview_size: (u32, u32), cancelled: &AtomicBool,
-    mut profile: Option<&mut crate::reader::ReaderPreparationProfile>, defer_rgb: bool,
+    profile: Option<&mut crate::reader::ReaderPreparationProfile>, defer_rgb: bool,
 ) -> Result<PreparedOutcome> {
-    let raw = prepare_reader_raw_frame(core, files, viewport, overview_size, cancelled, profile.as_deref_mut())?;
-    prepare_raw_outcome_mode(raw, cancelled, profile, defer_rgb)
+    prepare_reader_frame_profiled_mode_with_proof(core, files, viewport, overview_size, cancelled, profile, defer_rgb).0
 }
 
-fn prepare_reader_raw_frame(core: &mut ReaderCore, files: &ReaderFiles, viewport: Viewport,
+fn prepare_reader_frame_profiled_mode_with_proof(core: &mut ReaderCore, files: &ReaderFiles, viewport: Viewport,
+    overview_size: (u32, u32), cancelled: &AtomicBool,
+    mut profile: Option<&mut crate::reader::ReaderPreparationProfile>, defer_rgb: bool,
+) -> (Result<PreparedOutcome>, Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation)>) {
+    let (raw, proof) = match prepare_reader_raw_frame_with_proof(core, files, viewport, overview_size, cancelled, profile.as_deref_mut()) {
+        Ok(value) => value,
+        Err(error) => return (Err(error), None),
+    };
+    (prepare_raw_outcome_mode(raw, cancelled, profile, defer_rgb), proof)
+}
+
+fn prepare_reader_raw_frame_with_proof(core: &mut ReaderCore, files: &ReaderFiles, viewport: Viewport,
     overview_size: (u32, u32), cancelled: &AtomicBool,
     mut profile: Option<&mut crate::reader::ReaderPreparationProfile>,
-) -> Result<RawOutcome> {
+) -> Result<(RawOutcome, Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation)>)> {
     let index = core.index();
     let primary_index = core.page_index();
     let spread = core.is_spread();
@@ -3175,15 +3556,18 @@ fn prepare_reader_raw_frame(core: &mut ReaderCore, files: &ReaderFiles, viewport
     let mut sources = Vec::new();
     let mut missing = Vec::new();
     for position in pair.into_iter().flatten() {
-        if cancelled.load(Ordering::Acquire) { return Ok(RawOutcome::Cancelled); }
+        if cancelled.load(Ordering::Acquire) { return Ok((RawOutcome::Cancelled, None)); }
         let source = files.prepared_source_profiled(&index, position, None, preparation, cancelled, profile.as_deref_mut());
-        if cancelled.load(Ordering::Acquire) { return Ok(RawOutcome::Cancelled); }
+        if cancelled.load(Ordering::Acquire) { return Ok((RawOutcome::Cancelled, None)); }
         if let Some(Some(source)) = source? { sources.push((position, source)); }
         else { missing.push(position); }
     }
-    if cancelled.load(Ordering::Acquire) { return Ok(RawOutcome::Cancelled); }
-    if !missing.is_empty() { return Ok(RawOutcome::Missing(missing)); }
-    render_reader_sources(core, sources, viewport, overview_size, cancelled, profile)
+    if cancelled.load(Ordering::Acquire) { return Ok((RawOutcome::Cancelled, None)); }
+    if !missing.is_empty() { return Ok((RawOutcome::Missing(missing), None)); }
+    let single_proof = (!spread && core.settings().mode == DisplayMode::Page && sources.len() == 1)
+        .then(|| (sources[0].1.proof().clone(), preparation));
+    let raw = render_reader_sources(core, sources, viewport, overview_size, cancelled, profile)?;
+    Ok((raw, single_proof))
 }
 
 fn render_reader_sources(core: &mut ReaderCore,
@@ -3296,42 +3680,49 @@ fn reuse_next_frame(core: &mut ReaderCore, next: NextFrame, files: &ReaderFiles,
     viewport: Viewport, overview_size: (u32, u32), cancelled: &AtomicBool,
     profile: Option<&mut crate::reader::ReaderPreparationProfile>, trace: Option<Operation>,
 ) -> Result<PreparedOutcome> {
-    reuse_next_frame_mode(core, next, files, viewport, overview_size, cancelled, profile, trace, false)
+    reuse_next_frame_mode_with_proof(core, next, files, viewport, overview_size, cancelled, profile, trace, false).0
 }
 
-fn reuse_next_frame_mode(core: &mut ReaderCore, next: NextFrame, files: &ReaderFiles,
+fn reuse_next_frame_mode_with_proof(core: &mut ReaderCore, next: NextFrame, files: &ReaderFiles,
     viewport: Viewport, overview_size: (u32, u32), cancelled: &AtomicBool,
     mut profile: Option<&mut crate::reader::ReaderPreparationProfile>, trace: Option<Operation>,
     defer_rgb: bool,
-) -> Result<PreparedOutcome> {
-    if cancelled.load(Ordering::Acquire) { return Ok(PreparedOutcome::Cancelled); }
+) -> (Result<PreparedOutcome>, Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation)>) {
+    if cancelled.load(Ordering::Acquire) { return (Ok(PreparedOutcome::Cancelled), None); }
     let preparation = core.source_preparation(viewport);
     let same_preparation = next.preparation == preparation
         && next.key.target.matches(core);
     let previous = same_preparation.then_some(&next.proof);
-    let source = files.prepared_source_profiled(core.index(), core.page_index(), previous,
-        preparation, cancelled, profile.as_deref_mut());
-    if cancelled.load(Ordering::Acquire) { return Ok(PreparedOutcome::Cancelled); }
-    match source? {
+    let source = match files.prepared_source_profiled(core.index(), core.page_index(), previous,
+        preparation, cancelled, profile.as_deref_mut()) {
+        Ok(source) => source,
+        Err(error) => return (Err(error), None),
+    };
+    if cancelled.load(Ordering::Acquire) { return (Ok(PreparedOutcome::Cancelled), None); }
+    match source {
         Some(None) => {
             // Only a fresh read/hash and the resolver's current receipt/object
             // checks can authorize using the previously rendered pixels.
             if let Some(trace) = trace { trace.mark("prepared_frame_hit"); }
             *core = next.core;
-            Ok(PreparedOutcome::Ready(next.frame))
+            (Ok(PreparedOutcome::Ready(next.frame)), Some((next.proof, next.preparation)))
         }
         Some(Some(source)) => {
             if let Some(trace) = trace { trace.mark("prepared_frame_source_changed"); }
             // Drop old pixels before the fallback allocates a replacement.
             drop(next);
+            let proof = source.proof().clone();
             let position = core.page_index();
-            let raw = render_reader_sources(core, vec![(position, source)], viewport,
-                overview_size, cancelled, profile.as_deref_mut())?;
-            prepare_raw_outcome_mode(raw, cancelled, profile, defer_rgb)
+            let raw = match render_reader_sources(core, vec![(position, source)], viewport,
+                overview_size, cancelled, profile.as_deref_mut()) {
+                Ok(raw) => raw,
+                Err(error) => return (Err(error), None),
+            };
+            (prepare_raw_outcome_mode(raw, cancelled, profile, defer_rgb), Some((proof, preparation)))
         }
         None => {
             if let Some(trace) = trace { trace.mark("prepared_frame_source_missing"); }
-            Ok(PreparedOutcome::Missing(vec![core.page_index()]))
+            (Ok(PreparedOutcome::Missing(vec![core.page_index()])), None)
         }
     }
 }

@@ -139,7 +139,7 @@ fn fixture(directory: &Path, handle: tokio::runtime::Handle, fast: bool) -> Resu
 fn result_for(core: &ReaderCore, files: &ReaderFiles, viewport: Viewport) -> Result<PreparedReader> {
     let mut core = core.clone();
     let outcome = prepare_reader_frame(&mut core, files, viewport, (1, 1), &AtomicBool::new(false))?;
-    Ok(PreparedReader { core, outcome })
+    Ok(PreparedReader { core, outcome, presented_proof: None })
 }
 
 fn import_target(fixture: &mut Fixture) -> Result<Vec<u8>> {

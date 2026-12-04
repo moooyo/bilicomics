@@ -124,6 +124,21 @@ impl JobMailbox {
         if let Some(notify) = notify { notify(); }
     }
 
+    /// Schedule one follow-up event-loop turn for deferred idle work (such as
+    /// multi-page reader lookahead after `N+1` has settled).
+    pub(super) fn wake_next_turn(&self) {
+        let notify = {
+            let mut state = self.inner.lock();
+            if state.closed || state.wakeup_scheduled { None }
+            else {
+                let wakeup = state.wakeup.clone();
+                if wakeup.is_some() { state.wakeup_scheduled = true; }
+                wakeup
+            }
+        };
+        if let Some(notify) = notify { notify(); }
+    }
+
     /// Admit metadata without starting work or allocating a result payload.
     /// A failed admission leaves the previous generation current.
     pub(super) fn begin(&self, epoch: u64, sequence: u64, key: &str, durable: bool)
