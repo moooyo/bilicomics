@@ -1,0 +1,14 @@
+[package]
+name = "bilicomics-ui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Compiled Slint UI component tree for BiliComics"
+publish = false
+
+[dependencies]
+slint = { version = "=1.17.1", default-features = false, features = ["std", "compat-1-2"] }
+
+[build-dependencies]
+serde_json = "1"
+slint-build = "=1.17.1"

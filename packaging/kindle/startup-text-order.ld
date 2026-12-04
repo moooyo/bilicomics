@@ -1,27 +1,28 @@
 /* Order cold-startup text sections contiguously ahead of .text to reduce
  * random FUSE page faults on Kindle eMMC during launch-to-first-Shelf.
- * Includes the Slint 1.17 software renderer, graphics/text shaping crates
- * (parley/harfrust/skrifa/swash/zeno), and Shelf/Startup UI while leaving
- * cold screens (Reader, Purchase, Auth, Downloads, Keyboard) in .text. */
+ * Includes process entry, Kindle backend, Slint 1.17 software renderer,
+ * text shaping, startup/SQLite workers, and ONLY the Startup/Shelf UI
+ * components while leaving cold screens (Account, Reader, Downloads, Search,
+ * Store, Purchase, Recharge, Keyboard) and diagnostic dumps in .text. */
 SECTIONS {
   .text.startup_hot : {
     /* Process entry, CLI, lifecycle signal bridge, native presentation */
     *(.text._start*)
     *(.text.__libc_start_main*)
     *(.text.main)
-    *(.text.*bilicomics*main*)
-    *(.text.*bilicomics*run*)
-    *(.text.*bilicomics*runtime_wakeup*)
-    *(.text.*bilicomics*power_events*)
-    *(.text.*bilicomics*native_presentation*)
-    *(.text.*bilicomics*platform*)
-    *(.text.*bilicomics*performance*startup_profile*)
-    *(.text.*bilicomics*shelf_render_trace*)
-    *(.text.*bilicomics*startup_admission*)
+    *(.text.*10bilicomics4main*)
+    *(.text.*10bilicomics3run*)
+    *(.text.*10bilicomics14runtime_wakeup*)
+    *(.text.*10bilicomics12power_events*)
+    *(.text.*10bilicomics19native_presentation*)
+    *(.text.*10bilicomics8platform*)
+    *(.text.*10bilicomics11performance15startup_profile*)
+    *(.text.*10bilicomics18shelf_render_trace*)
+    *(.text.*10bilicomics17startup_admission*)
 
     /* Kindle backend, framebuffer, input, and external font mmap */
     *(.text.*slint_backend_kindle*)
-    *(.text.*bilicomics*fonts*)
+    *(.text.*10bilicomics5fonts*)
 
     /* Slint 1.17 software renderer, window, graphics, and text shaping */
     *(.text.*i_slint_renderer_software*)
@@ -40,15 +41,40 @@ SECTIONS {
     *(.text.*swash*)
     *(.text.*zeno*)
 
-    /* Tokio runtime, startup worker, SQLite/session, and generated UI */
+    /* Tokio runtime, startup worker, SQLite/session */
     *(.text.*tokio*runtime*)
-    *(.text.*bilicomics*app*startup*)
-    *(.text.*bilicomics*app*catalog*)
-    *(.text.*bilicomics*source*session*)
-    *(.text.*bilicomics*store*)
+    *(.text.*10bilicomics3app7startup*)
+    *(.text.*10bilicomics3app7catalog*)
+    *(.text.*10bilicomics6source7session*)
+    *(.text.*10bilicomics5store*)
     *(.text.*rusqlite*)
     *(.text.sqlite3*)
-    *(.text.*bilicomics*ui*)
-    *(.text.*slint_generatedAppWindow*)
+
+    /* Generated UI: AppWindow root, globals, StartupScreen, Shelf, BottomNav */
+    *(.text.*slint_generatedAppWindow*InnerAppWindow*)
+    *(.text.*slint_generatedAppWindow*InnerStartupScreen*)
+    *(.text.*slint_generatedAppWindow*InnerComponent_startupscreen*)
+    *(.text.*slint_generatedAppWindow*InnerComponent_waitingindicator*)
+    *(.text.*slint_generatedAppWindow*InnerComponent_shelf*)
+    *(.text.*slint_generatedAppWindow*InnerShelf*)
+    *(.text.*slint_generatedAppWindow*InnerBookCover*)
+    *(.text.*slint_generatedAppWindow*InnerBottomNav*)
+    *(.text.*slint_generatedAppWindow*InnerComponent_bottomnav*)
+    *(.text.*slint_generatedAppWindow*InnerNavigationButton*)
+    *(.text.*slint_generatedAppWindow*InnerComponent_navigationbutton*)
+    *(.text.*slint_generatedAppWindow*InnerCatalog*)
+    *(.text.*slint_generatedAppWindow*InnerComponent_catalog*)
+    *(.text.*slint_generatedAppWindow*InnerTheme*)
+    *(.text.*slint_generatedAppWindow*InnerStrings*)
+    *(.text.*slint_generatedAppWindow*InnerShellModel*)
+    *(.text.*slint_generatedAppWindow*InnerAccountModel*)
+    *(.text.*slint_generatedAppWindow*InnerAuthModel*)
+    *(.text.*slint_generatedAppWindow*InnerReaderModel*)
+    *(.text.*slint_generatedAppWindow*InnerDownloadModel*)
+    *(.text.*slint_generatedAppWindow*InnerSleepScreenModel*)
+    *(.text.*slint_generatedAppWindow*InnerComponent_icon*)
+    *(.text.*slint_generatedAppWindow*InnerComponent_text*)
+    *(.text.*slint_generatedAppWindow*InnerComponent_image*)
+    *(.text.*slint_generatedAppWindow*InnerComponent_path*)
   }
 } INSERT BEFORE .text;

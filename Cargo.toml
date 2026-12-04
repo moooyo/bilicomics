@@ -20,6 +20,7 @@ kindle = ["dep:slint-backend-kindle"]
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+bilicomics-ui = { path = "ui/crate" }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
@@ -51,15 +52,33 @@ slint-backend-kindle = { path = "vendor/slint-backend-kindle", optional = true }
 cc = "1"
 flate2 = "1"
 serde_json = "1"
-slint-build = "=1.17.1"
 
 [dev-dependencies]
 tempfile = "3"
 
 [profile.release]
-lto = "thin"
+opt-level = 3
+lto = "fat"
 codegen-units = 1
 strip = true
+
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.zune-core]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.slint-backend-kindle]
+opt-level = 3
 
 [profile.dev]
 debug = 0

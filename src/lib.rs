@@ -16,5 +16,5 @@ pub mod source;
 pub mod store;
 
 pub mod ui {
-    slint::include_modules!();
+    pub use bilicomics_ui::*;
 }
