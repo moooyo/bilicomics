@@ -21,7 +21,6 @@ enum Query {
 
 trait CaptureSource {
     fn elapsed(&self) -> Duration;
-    fn check_context(&mut self) -> Result<(), PlatformError>;
     fn query(&mut self, query: Query, remaining: Duration) -> Result<String, PlatformError>;
     fn metadata(&mut self, remaining: Duration) -> Result<PortraitMetadata, PlatformError>;
 }
@@ -32,17 +31,6 @@ fn failure(message: &'static str) -> PlatformError {
 
 fn timeout() -> PlatformError {
     failure("Native display capture timed out")
-}
-
-fn checkpoint(source: &mut impl CaptureSource) -> Result<Duration, PlatformError> {
-    if source.elapsed() >= CAPTURE_TIMEOUT {
-        return Err(timeout());
-    }
-    source.check_context()?;
-    CAPTURE_TIMEOUT
-        .checked_sub(source.elapsed())
-        .filter(|remaining| !remaining.is_zero())
-        .ok_or_else(timeout)
 }
 
 /// Firmware values may have one final LF, but no other framing or control bytes.
@@ -67,7 +55,7 @@ fn remaining_budget(source: &impl CaptureSource) -> Result<Duration, PlatformErr
 fn read_query(source: &mut impl CaptureSource, query: Query) -> Result<String, PlatformError> {
     let remaining = remaining_budget(source)?;
     let raw = source.query(query, remaining)?;
-    checkpoint(source)?;
+    remaining_budget(source)?;
     record_text(&raw)?;
     Ok(raw)
 }
@@ -75,7 +63,7 @@ fn read_query(source: &mut impl CaptureSource, query: Query) -> Result<String, P
 fn read_metadata(source: &mut impl CaptureSource) -> Result<PortraitMetadata, PlatformError> {
     let remaining = remaining_budget(source)?;
     let metadata = source.metadata(remaining)?;
-    checkpoint(source)?;
+    remaining_budget(source)?;
     if metadata.rotation > 3 {
         return Err(failure("Native framebuffer rotation is not a quarter-turn value"));
     }
@@ -96,7 +84,7 @@ fn capture_with(
     profile: DeviceProfile,
     source: &mut impl CaptureSource,
 ) -> Result<String, PlatformError> {
-    checkpoint(source)?;
+    remaining_budget(source)?;
     let power = read_query(source, Query::Power)?;
     if record_text(&power)? != "active" {
         return Ok("not-active".into());
@@ -132,82 +120,37 @@ pub(super) fn capture(profile: DeviceProfile) -> Result<String, PlatformError> {
 }
 
 #[cfg(all(feature = "kindle", target_os = "linux"))]
-pub(super) fn capture_startup(
-    profile: DeviceProfile,
-    permit: crate::native_presentation::StartupReadPermit,
-) -> Result<String, PlatformError> {
-    system::capture_startup(profile, permit)
-}
-
-#[cfg(all(feature = "kindle", target_os = "linux"))]
 mod system {
     use super::*;
-    use crate::native_presentation::{NativeReadPermit, StartupReadPermit};
     use crate::platform::{DeviceControl, native::NativeControl, validate_native_launch_approval};
     use crate::power_events::dbus_observer::DbusLipcClient;
     use std::time::Instant;
 
-    fn context_error(error: anyhow::Error) -> PlatformError {
-        PlatformError::Operation(format!("Invalid native-read context: {error:#}"))
-    }
-
     pub(super) fn capture(profile: DeviceProfile) -> Result<String, PlatformError> {
         let started = Instant::now();
         validate_native_launch_approval(profile)?;
-        let permit = NativeReadPermit::acquire().map_err(context_error)?;
-        permit.recheck().map_err(context_error)?;
-        capture_permitted(profile, started, None, || permit.recheck())
-    }
-
-    pub(super) fn capture_startup(
-        profile: DeviceProfile,
-        permit: StartupReadPermit,
-    ) -> Result<String, PlatformError> {
-        let started = Instant::now();
-        validate_native_launch_approval(profile)?;
-        permit.recheck().map_err(context_error)?;
-        capture_permitted(profile, started, Some(permit.deadline()), || permit.recheck())
-    }
-
-    fn capture_permitted(
-        profile: DeviceProfile,
-        started: Instant,
-        cutoff: Option<Instant>,
-        recheck: impl Fn() -> anyhow::Result<()>,
-    ) -> Result<String, PlatformError> {
-        let deadline = effective_deadline(started, cutoff)?;
-        let dbus = DbusLipcClient::connect_with_recheck(deadline, || recheck())
+        let deadline = started.checked_add(CAPTURE_TIMEOUT).ok_or_else(timeout)?;
+        let dbus = DbusLipcClient::connect(deadline)
             .map_err(|error| PlatformError::Operation(format!("Connect native D-Bus LIPC client: {error:#}")))?;
         let mut source = NativeSource {
             profile,
             started,
-            cutoff,
-            recheck,
+            deadline,
             dbus,
         };
         capture_with(profile, &mut source)
     }
 
-    fn effective_deadline(started: Instant, cutoff: Option<Instant>) -> Result<Instant, PlatformError> {
-        let deadline = started.checked_add(CAPTURE_TIMEOUT).ok_or_else(timeout)?;
-        Ok(cutoff.map_or(deadline, |cutoff| deadline.min(cutoff)))
-    }
-
-    struct NativeSource<F> {
+    struct NativeSource {
         profile: DeviceProfile,
         started: Instant,
-        cutoff: Option<Instant>,
-        recheck: F,
+        deadline: Instant,
         dbus: DbusLipcClient,
     }
 
-    impl<F: Fn() -> anyhow::Result<()>> CaptureSource for NativeSource<F> {
+    impl CaptureSource for NativeSource {
         fn elapsed(&self) -> Duration {
             self.started.elapsed()
-        }
-
-        fn check_context(&mut self) -> Result<(), PlatformError> {
-            (self.recheck)().map_err(context_error)
         }
 
         fn query(&mut self, query: Query, _: Duration) -> Result<String, PlatformError> {
@@ -216,20 +159,14 @@ mod system {
                 Query::Mode => ("com.lab126.winmgr", "epdcMode"),
                 Query::Holding => ("com.lab126.winmgr", "accelerometer"),
             };
-            let deadline = effective_deadline(self.started, self.cutoff)?;
             self.dbus
-                .get_string_property(service, property, deadline, || (self.recheck)())
+                .get_string_property(service, property, self.deadline)
                 .map_err(|error| PlatformError::Operation(format!("Native D-Bus LIPC query failed: {error:#}")))
         }
 
         fn metadata(&mut self, _: Duration) -> Result<PortraitMetadata, PlatformError> {
-            // NativeControl::new itself opens /dev/fb0. Authenticate again
-            // before that first native I/O, not merely before the later probe.
-            checkpoint(self)?;
             let native = NativeControl::new(self.profile)?;
-            checkpoint(self)?;
             let observed = slint_backend_kindle::probe_native_framebuffer(native.native_viewport())?;
-            checkpoint(self)?;
             let automatic = slint_backend_kindle::native_accelerometer_available()?;
             Ok(PortraitMetadata {
                 automatic,
@@ -242,68 +179,33 @@ mod system {
     mod tests {
         use super::*;
         use std::{
-            cell::Cell,
             io::Read,
             os::unix::net::UnixListener,
             thread,
         };
 
         #[test]
-        fn dbus_lipc_connect_and_query_enforce_context_and_deadline_cancellation() {
+        fn dbus_lipc_connect_enforces_deadline() {
             let dir = tempfile::tempdir().unwrap();
             let sock = dir.path().join("stall_bus");
             let listener = UnixListener::bind(&sock).unwrap();
 
-            // Context failure precedes socket connect
-            let err = DbusLipcClient::connect_path_with_recheck(
-                &dir.path().join("nonexistent"),
-                Instant::now() + Duration::from_secs(1),
-                &mut || anyhow::bail!("Injected context failure before connect"),
-            )
-            .unwrap_err();
-            assert!(format!("{err:#}").contains("context failure before connect"));
-
             // Expired deadline fails immediately
-            let err = DbusLipcClient::connect_path_with_recheck(
-                &sock,
-                Instant::now(),
-                &mut || Ok(()),
-            )
-            .unwrap_err();
+            let err = DbusLipcClient::connect_path(&sock, Instant::now()).unwrap_err();
             assert!(format!("{err:#}").contains("deadline"));
 
-            // Active cancellation & timeout during stalled D-Bus reply
+            // Timeout during stalled D-Bus reply
             let server = thread::spawn(move || {
-                for _ in 0..2 {
-                    let (mut conn, _) = listener.accept().unwrap();
-                    let mut buf = [0u8; 256];
-                    let _ = conn.read(&mut buf);
-                    thread::sleep(Duration::from_millis(250));
-                }
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 256];
+                let _ = conn.read(&mut buf);
+                thread::sleep(Duration::from_millis(250));
             });
 
-            let checks = Cell::new(0);
             let started = Instant::now();
-            let err = DbusLipcClient::connect_path_with_recheck(
-                &sock,
-                started + Duration::from_secs(1),
-                &mut || {
-                    checks.set(checks.get() + 1);
-                    if checks.get() > 2 {
-                        anyhow::bail!("Injected active-query cancellation");
-                    }
-                    Ok(())
-                },
-            )
-            .unwrap_err();
-            assert!(format!("{err:#}").contains("cancellation"));
-            assert!(started.elapsed() < Duration::from_millis(200));
-
-            let started = Instant::now();
-            let err = DbusLipcClient::connect_path_with_recheck(
+            let err = DbusLipcClient::connect_path(
                 &sock,
                 started + Duration::from_millis(90),
-                &mut || Ok(()),
             )
             .unwrap_err();
             assert!(format!("{err:#}").contains("timed out") || format!("{err:#}").contains("expired"));
@@ -331,7 +233,6 @@ mod tests {
         budgets: Vec<Duration>,
         elapsed: Duration,
         cost: Duration,
-        cancel_after: Option<usize>,
         query_failure: Option<Query>,
     }
 
@@ -349,7 +250,6 @@ mod tests {
                 budgets: Vec::new(),
                 elapsed: Duration::ZERO,
                 cost: Duration::from_millis(5),
-                cancel_after: None,
                 query_failure: None,
             }
         }
@@ -362,14 +262,6 @@ mod tests {
 
     impl CaptureSource for Fixture {
         fn elapsed(&self) -> Duration { self.elapsed }
-
-        fn check_context(&mut self) -> Result<(), PlatformError> {
-            if self.cancel_after.is_some_and(|count| self.reads.len() >= count) {
-                Err(failure("Injected native-read permission withdrawal"))
-            } else {
-                Ok(())
-            }
-        }
 
         fn query(&mut self, query: Query, remaining: Duration) -> Result<String, PlatformError> {
             self.reads.push(Read::Query(query));
@@ -486,16 +378,6 @@ mod tests {
             let mut fixture = Fixture::new(true);
             fixture.replace(query, 0, &"a".repeat(RECORD_LIMIT + 1));
             assert!(capture_with(DeviceProfile::Scribe, &mut fixture).is_err());
-        }
-    }
-
-    #[test]
-    fn context_failure_precedes_all_native_io_and_withdrawal_stops_the_transaction() {
-        for count in 0..=7 {
-            let mut fixture = Fixture::new(true);
-            fixture.cancel_after = Some(count);
-            assert!(capture_with(DeviceProfile::Scribe, &mut fixture).is_err());
-            assert_eq!(fixture.reads.len(), count);
         }
     }
 

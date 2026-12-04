@@ -530,7 +530,6 @@ pub fn install_kindle_backend(
 }
 
 /// Capture one consistent native display record without installing the UI backend.
-/// The existing private native-read context must be proven before native I/O.
 /// Returns `ready:<Y8|Y8INV>:<U|D|FIXED>:<0..3>` or `not-active`, without an LF.
 pub fn capture_native_display_record(profile: DeviceProfile) -> Result<String, PlatformError> {
     #[cfg(all(feature = "kindle", target_os = "linux"))]
@@ -544,24 +543,12 @@ pub fn capture_native_display_record(profile: DeviceProfile) -> Result<String, P
     }
 }
 
-#[cfg(all(target_os = "linux", any(test, feature = "kindle")))]
-pub(crate) use native_capture::CAPTURE_TIMEOUT as NATIVE_CAPTURE_TIMEOUT;
-
-/// Read the same ordered device observations through only the startup-specific grant.
-#[cfg(all(feature = "kindle", target_os = "linux"))]
-pub(crate) fn capture_native_startup_display_record(
-    profile: DeviceProfile,
-    permit: crate::native_presentation::StartupReadPermit,
-) -> Result<String, PlatformError> {
-    native_capture::capture_startup(profile, permit)
-}
-
 /// Produce one bounded-launcher record without starting UI, workers, or input.
 ///
-/// The owning launcher runs this internal helper in its existing private read
-/// group before pausing the native WM. Successful inventory reads distinguish
-/// fixed portrait devices from accelerometer devices; absolute rotation codes
-/// are metadata only and never select a direction here.
+/// The owning launcher runs this internal helper before pausing the native WM.
+/// Successful inventory reads distinguish fixed portrait devices from
+/// accelerometer devices; absolute rotation codes are metadata only and never
+/// select a direction here.
 pub fn native_portrait_framebuffer_record(profile: DeviceProfile) -> Result<String, PlatformError> {
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     {
@@ -578,23 +565,6 @@ pub fn native_portrait_framebuffer_record(profile: DeviceProfile) -> Result<Stri
     {
         let _ = profile;
         Err(PlatformError::Unsupported("kindle_backend"))
-    }
-}
-
-/// Publish only an authenticated portrait sidecar, without opening native I/O.
-pub fn publish_native_portrait_orientation(
-    profile: DeviceProfile,
-    value: &str,
-) -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        validate_native_launch_approval(profile)?;
-        crate::native_presentation::publish_native_portrait_orientation(value)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (profile, value);
-        Err(PlatformError::Unsupported("kindle_backend").into())
     }
 }
 

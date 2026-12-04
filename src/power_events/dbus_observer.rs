@@ -35,7 +35,6 @@ const BLANKET_SERVICE: &str = "com.lab126.blanket";
 const LIPC_DEFAULT_PATH: &str = "/default";
 const BLANKET_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const LIPC_MAX_STRING_BYTES: usize = 128;
-const RECHECK_POLL_SLICE: Duration = Duration::from_millis(20);
 
 const MSG_METHOD_CALL: u8 = 1;
 const MSG_METHOD_RETURN: u8 = 2;
@@ -375,20 +374,12 @@ pub(crate) struct DbusLipcClient {
 
 #[cfg_attr(not(feature = "kindle"), allow(dead_code))]
 impl DbusLipcClient {
-    pub(crate) fn connect_with_recheck(
-        deadline: Instant,
-        mut recheck: impl FnMut() -> Result<()>,
-    ) -> Result<Self> {
+    pub(crate) fn connect(deadline: Instant) -> Result<Self> {
         let path = system_bus_socket_path()?;
-        Self::connect_path_with_recheck(&path, deadline, &mut recheck)
+        Self::connect_path(&path, deadline)
     }
 
-    pub(crate) fn connect_path_with_recheck(
-        path: &Path,
-        deadline: Instant,
-        recheck: &mut impl FnMut() -> Result<()>,
-    ) -> Result<Self> {
-        recheck()?;
+    pub(crate) fn connect_path(path: &Path, deadline: Instant) -> Result<Self> {
         ensure!(Instant::now() < deadline, "System D-Bus connection deadline expired");
         let stream = UnixStream::connect(path)
             .with_context(|| format!("Connect to system D-Bus socket {}", path.display()))?;
@@ -398,8 +389,8 @@ impl DbusLipcClient {
             read_buf: Vec::with_capacity(1024),
             next_serial: 1,
         };
-        client.authenticate_external(deadline, recheck)?;
-        client.hello(deadline, recheck)?;
+        client.authenticate_external(deadline)?;
+        client.hello(deadline)?;
         Ok(client)
     }
 
@@ -408,21 +399,18 @@ impl DbusLipcClient {
         service: &str,
         property: &str,
         deadline: Instant,
-        mut recheck: impl FnMut() -> Result<()>,
     ) -> Result<String> {
-        recheck()?;
         ensure!(Instant::now() < deadline, "Native D-Bus LIPC query timed out");
         let serial = self.next_serial;
         self.next_serial = self.next_serial.checked_add(1).context("D-Bus serial overflow")?;
         let member = format!("get{property}Str");
         let call = encode_method_call(serial, service, LIPC_DEFAULT_PATH, service, &member, None);
-        self.write_all_until(&call, deadline, &mut recheck)
+        self.write_all_until(&call, deadline)
             .with_context(|| format!("Send D-Bus LIPC {service}.{property}"))?;
         loop {
-            let message = self.read_message_until(deadline, &mut recheck)?;
+            let message = self.read_message_until(deadline)?;
             match (message.msg_type, message.reply_serial) {
                 (MSG_METHOD_RETURN, Some(s)) if s == serial => {
-                    recheck()?;
                     return decode_lipc_string_reply(&message, LIPC_MAX_STRING_BYTES);
                 }
                 (MSG_ERROR, Some(s)) if s == serial => {
@@ -436,18 +424,14 @@ impl DbusLipcClient {
         }
     }
 
-    fn authenticate_external(
-        &mut self,
-        deadline: Instant,
-        recheck: &mut impl FnMut() -> Result<()>,
-    ) -> Result<()> {
+    fn authenticate_external(&mut self, deadline: Instant) -> Result<()> {
         // SAFETY: geteuid has no preconditions and always succeeds.
         let uid = unsafe { libc::geteuid() };
         let hex_uid = encode_hex(uid.to_string().as_bytes());
         let auth = format!("\0AUTH EXTERNAL {hex_uid}\r\n");
-        self.write_all_until(auth.as_bytes(), deadline, recheck)
+        self.write_all_until(auth.as_bytes(), deadline)
             .context("Send D-Bus SASL AUTH EXTERNAL")?;
-        let line = self.read_sasl_line_until(deadline, recheck)?;
+        let line = self.read_sasl_line_until(deadline)?;
         let Some(guid) = line.strip_prefix(b"OK ") else {
             bail!("D-Bus SASL AUTH EXTERNAL rejected");
         };
@@ -455,22 +439,18 @@ impl DbusLipcClient {
             !guid.is_empty() && guid.iter().all(|byte| byte.is_ascii_hexdigit()),
             "D-Bus SASL OK line has invalid GUID"
         );
-        self.write_all_until(b"BEGIN\r\n", deadline, recheck)
+        self.write_all_until(b"BEGIN\r\n", deadline)
             .context("Send D-Bus SASL BEGIN")?;
         Ok(())
     }
 
-    fn hello(
-        &mut self,
-        deadline: Instant,
-        recheck: &mut impl FnMut() -> Result<()>,
-    ) -> Result<()> {
+    fn hello(&mut self, deadline: Instant) -> Result<()> {
         let serial = self.next_serial;
         self.next_serial = self.next_serial.checked_add(1).context("D-Bus serial overflow")?;
         let hello = encode_method_call(serial, DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "Hello", None);
-        self.write_all_until(&hello, deadline, recheck).context("Send D-Bus Hello")?;
+        self.write_all_until(&hello, deadline).context("Send D-Bus Hello")?;
         loop {
-            let message = self.read_message_until(deadline, recheck)?;
+            let message = self.read_message_until(deadline)?;
             match (message.msg_type, message.reply_serial) {
                 (MSG_METHOD_RETURN, Some(s)) if s == serial => return Ok(()),
                 (MSG_ERROR, Some(s)) if s == serial => {
@@ -484,20 +464,14 @@ impl DbusLipcClient {
         }
     }
 
-    fn write_all_until(
-        &mut self,
-        mut bytes: &[u8],
-        deadline: Instant,
-        recheck: &mut impl FnMut() -> Result<()>,
-    ) -> Result<()> {
+    fn write_all_until(&mut self, mut bytes: &[u8], deadline: Instant) -> Result<()> {
         while !bytes.is_empty() {
-            recheck()?;
             match self.stream.write(bytes) {
                 Ok(0) => bail!("System D-Bus socket closed during write"),
                 Ok(written) => bytes = &bytes[written..],
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    poll_single_rechecked(self.stream.as_raw_fd(), libc::POLLOUT, deadline, recheck)?;
+                    poll_single(self.stream.as_raw_fd(), libc::POLLOUT, deadline)?;
                 }
                 Err(error) => return Err(error).context("Write to system D-Bus socket"),
             }
@@ -505,14 +479,9 @@ impl DbusLipcClient {
         Ok(())
     }
 
-    fn read_sasl_line_until(
-        &mut self,
-        deadline: Instant,
-        recheck: &mut impl FnMut() -> Result<()>,
-    ) -> Result<Vec<u8>> {
+    fn read_sasl_line_until(&mut self, deadline: Instant) -> Result<Vec<u8>> {
         let mut chunk = [0u8; 256];
         loop {
-            recheck()?;
             if let Some(pos) = self.read_buf.windows(2).position(|window| window == b"\r\n") {
                 ensure!(pos <= MAX_SASL_LINE_BYTES, "D-Bus SASL line exceeded bounds");
                 let line = self.read_buf[..pos].to_vec();
@@ -525,21 +494,16 @@ impl DbusLipcClient {
                 Ok(count) => self.read_buf.extend_from_slice(&chunk[..count]),
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    poll_single_rechecked(self.stream.as_raw_fd(), libc::POLLIN, deadline, recheck)?;
+                    poll_single(self.stream.as_raw_fd(), libc::POLLIN, deadline)?;
                 }
                 Err(error) => return Err(error).context("Read D-Bus SASL response"),
             }
         }
     }
 
-    fn read_message_until(
-        &mut self,
-        deadline: Instant,
-        recheck: &mut impl FnMut() -> Result<()>,
-    ) -> Result<DbusMessage> {
+    fn read_message_until(&mut self, deadline: Instant) -> Result<DbusMessage> {
         let mut chunk = [0u8; 4096];
         loop {
-            recheck()?;
             if let Some(message) = try_decode_message(&mut self.read_buf)? {
                 return Ok(message);
             }
@@ -554,7 +518,7 @@ impl DbusLipcClient {
                 }
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    poll_single_rechecked(self.stream.as_raw_fd(), libc::POLLIN, deadline, recheck)?;
+                    poll_single(self.stream.as_raw_fd(), libc::POLLIN, deadline)?;
                 }
                 Err(error) => return Err(error).context("Read D-Bus reply"),
             }
@@ -716,37 +680,6 @@ fn poll_single(fd: RawFd, events: libc::c_short, deadline: Instant) -> Result<()
         }
         ensure!(rc > 0, "System D-Bus handshake timed out");
         ensure!(pfd.revents & libc::POLLNVAL == 0, "System D-Bus descriptor became invalid");
-        return Ok(());
-    }
-}
-
-fn poll_single_rechecked(
-    fd: RawFd,
-    events: libc::c_short,
-    deadline: Instant,
-    recheck: &mut impl FnMut() -> Result<()>,
-) -> Result<()> {
-    loop {
-        recheck()?;
-        let now = Instant::now();
-        ensure!(now < deadline, "System D-Bus query timed out");
-        let slice = deadline.saturating_duration_since(now).min(RECHECK_POLL_SLICE);
-        let timeout_ms = slice.as_millis().max(1).min(i32::MAX as u128) as i32;
-        let mut pfd = libc::pollfd { fd, events, revents: 0 };
-        // SAFETY: pfd is a live stack-allocated pollfd for a valid open descriptor.
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if rc < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error).context("Poll system D-Bus socket");
-        }
-        if rc == 0 {
-            continue;
-        }
-        ensure!(pfd.revents & libc::POLLNVAL == 0, "System D-Bus descriptor became invalid");
-        recheck()?;
         return Ok(());
     }
 }
@@ -1206,11 +1139,11 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut client = DbusLipcClient::connect_path_with_recheck(&sock, deadline, &mut || Ok(())).unwrap();
-        assert_eq!(client.get_string_property("com.lab126.powerd", "state", deadline, || Ok(())).unwrap(), "active");
-        assert_eq!(client.get_string_property("com.lab126.winmgr", "epdcMode", deadline, || Ok(())).unwrap(), "Y8INV");
-        assert!(client.get_string_property("com.lab126.winmgr", "missing", deadline, || Ok(())).is_err());
-        assert!(client.get_string_property("com.lab126.winmgr", "oversize", deadline, || Ok(())).is_err());
+        let mut client = DbusLipcClient::connect_path(&sock, deadline).unwrap();
+        assert_eq!(client.get_string_property("com.lab126.powerd", "state", deadline).unwrap(), "active");
+        assert_eq!(client.get_string_property("com.lab126.winmgr", "epdcMode", deadline).unwrap(), "Y8INV");
+        assert!(client.get_string_property("com.lab126.winmgr", "missing", deadline).is_err());
+        assert!(client.get_string_property("com.lab126.winmgr", "oversize", deadline).is_err());
         server.join().unwrap();
     }
 

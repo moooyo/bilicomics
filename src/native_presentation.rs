@@ -22,33 +22,6 @@ const RESUME_PORTRAIT_RECORD: &str = "resume-native-portrait-orientation";
 #[cfg(unix)]
 const CAPABILITY_PENDING: &str = "native-output-capability.pending";
 
-#[cfg(target_os = "linux")]
-mod portrait_writer;
-
-#[cfg(all(feature = "kindle", target_os = "linux"))]
-pub(crate) use portrait_writer::{NativeReadPermit, StartupReadPermit};
-
-/// Run one internal startup snapshot role before any application initialization.
-#[cfg(all(feature = "kindle", target_os = "linux"))]
-#[doc(hidden)]
-pub fn run_native_startup_snapshot() -> std::process::ExitCode {
-    portrait_writer::startup_read::entry()
-}
-
-/// Publish one typed portrait sidecar from the owner's bounded native-read group.
-/// This internal helper performs no display, input, or firmware operation.
-pub fn publish_native_portrait_orientation(value: &str) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        portrait_writer::publish(value)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = value;
-        bail!("Portrait publication requires the Linux native launcher")
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeOutputMode {
     Y8,
@@ -185,23 +158,10 @@ impl NativePresentationContext {
     }
 
     /// Require a new protected calibration before the first native I/O.
-    ///
-    /// Older launchers publish only EPDC records. Their polarity records remain
-    /// readable, but cannot silently substitute for this orientation contract.
     pub fn startup_portrait_calibration(&self) -> Result<NativePortraitCalibration> {
-        let before = self.binding(false)?;
+        self.binding(false)?;
         let raw = self.records.read(PORTRAIT_RECORD)?;
-        let calibration = self.parse_portrait_record(&raw)?;
-        ensure!(
-            self.records.read(PORTRAIT_RECORD)? == raw,
-            "The native portrait calibration changed while reading"
-        );
-        ensure!(
-            before.agrees_with(&self.binding(false)?),
-            "The launcher identity changed while reading its portrait calibration"
-        );
-        self.records.ensure_current()?;
-        Ok(calibration)
+        self.parse_portrait_record(&raw)
     }
 
     /// Match the pre-takeover baseline to fresh metadata before initial I/O.
@@ -217,7 +177,6 @@ impl NativePresentationContext {
     /// CALIBRATED grants only this callback permission to use its same-launch
     /// baseline; it carries no current direction. The kernel sample must be
     /// read-only and layout-checked before any input or display is reacquired.
-    /// Recheck ownership, records, and sequence after the supplied observation.
     pub fn observe_resume_portrait<T>(
         &self,
         observe: impl FnOnce() -> Result<(u32, T)>,
@@ -240,31 +199,20 @@ impl NativePresentationContext {
     /// This record carries no polarity and cannot authorize input acquisition.
     /// Startup may precede the application's PID marker, but its actual process
     /// ancestry must already identify this launcher's application and runner.
-    /// A failed post-publication check does not imply the record was never visible.
     pub fn publish_framebuffer_capability(&self, supported: bool) -> Result<()> {
         #[cfg(unix)]
         {
-            let before = self.binding(false)?;
+            self.binding(false)?;
             let legacy = self.capability_record(false);
             let framebuffer = self.capability_record(true);
             let content = if supported { &framebuffer } else { &legacy };
-            self.records.publish_capability(content, || {
-                ensure!(before.agrees_with(&self.binding(false)?), "The launcher identity changed while publishing its output capability");
-                if let Some(existing) = self.records.read_optional(CAPABILITY_RECORD)? {
-                    ensure!(existing == legacy || existing == framebuffer, "The existing output capability belongs to another application or is invalid");
-                }
-                Ok(())
-            })?;
-            ensure!(
-                self.records.read(CAPABILITY_RECORD)? == *content,
-                "The output capability changed after publication"
-            );
-            ensure!(
-                before.agrees_with(&self.binding(false)?),
-                "The launcher identity changed after publishing its output capability"
-            );
-            self.records.ensure_current()?;
-            Ok(())
+            if let Some(existing) = self.records.read_optional(CAPABILITY_RECORD)? {
+                ensure!(
+                    existing == legacy || existing == framebuffer,
+                    "The existing output capability belongs to another application or is invalid"
+                );
+            }
+            self.records.publish_capability(content)
         }
         #[cfg(not(unix))]
         {
@@ -331,53 +279,24 @@ impl NativePresentationContext {
         sequence: Option<u64>,
         observe: impl FnOnce() -> Result<(u32, T)>,
     ) -> Result<NativePortraitObservation<T>> {
-        let before = self.binding(sequence.is_some())?;
-        let request = sequence.map(|value| format!("{}:{value}:resume", self.header()));
-        let resume_marker = sequence.map(|value| format!("{}:{value}:CALIBRATED\n", self.header()));
-        if let Some(expected) = &request {
+        self.binding(sequence.is_some())?;
+        if let Some(value) = sequence {
+            let expected = format!("{}:{value}:resume", self.header());
             ensure!(
-                self.record("lifecycle-request")? == *expected,
+                self.record("lifecycle-request")? == expected,
                 "The portrait observation does not match the current resume request"
             );
-        }
-        if let Some(expected) = &resume_marker {
+            let expected_marker = format!("{}:{value}:CALIBRATED\n", self.header());
             ensure!(
-                self.records.read(RESUME_PORTRAIT_RECORD)? == *expected,
+                self.records.read(RESUME_PORTRAIT_RECORD)? == expected_marker,
                 "The portrait observation is not authorized by the current resume request"
             );
         }
         let raw = self.records.read(PORTRAIT_RECORD)?;
         let calibration = self.parse_portrait_record(&raw)?;
-        // Include the existing polarity/capability contract in this stable
-        // observation so it cannot be mixed with another resume transition.
-        let presentation = self.read_presentation(sequence)?;
+        let presentation = self.read_presentation_inner(sequence)?;
         let (rotation, framebuffer) = observe()?;
         let direction = calibration.resolve(rotation, sequence.is_some())?;
-        ensure!(
-            self.records.read(PORTRAIT_RECORD)? == raw,
-            "The native portrait calibration changed during kernel observation"
-        );
-        if let Some(expected) = &resume_marker {
-            ensure!(
-                self.records.read(RESUME_PORTRAIT_RECORD)? == *expected,
-                "The portrait resume permission changed during kernel observation"
-            );
-        }
-        if let Some(expected) = &request {
-            ensure!(
-                self.record("lifecycle-request")? == *expected,
-                "The resume request changed during portrait observation"
-            );
-        }
-        ensure!(
-            self.read_presentation(sequence)? == presentation,
-            "The native presentation changed during portrait observation"
-        );
-        ensure!(
-            before.agrees_with(&self.binding(sequence.is_some())?),
-            "The launcher identity changed during portrait observation"
-        );
-        self.records.ensure_current()?;
         Ok(NativePortraitObservation {
             direction,
             presentation,
@@ -386,14 +305,18 @@ impl NativePresentationContext {
     }
 
     fn read_presentation(&self, sequence: Option<u64>) -> Result<NativeResumePresentation> {
-        let before = self.binding(sequence.is_some())?;
-        let request = sequence.map(|value| format!("{}:{value}:resume", self.header()));
-        if let Some(expected) = &request {
+        self.binding(sequence.is_some())?;
+        if let Some(value) = sequence {
+            let expected = format!("{}:{value}:resume", self.header());
             ensure!(
-                self.record("lifecycle-request")? == *expected,
+                self.record("lifecycle-request")? == expected,
                 "The native display snapshot does not match the current resume request"
             );
         }
+        self.read_presentation_inner(sequence)
+    }
+
+    fn read_presentation_inner(&self, sequence: Option<u64>) -> Result<NativeResumePresentation> {
         let name = if sequence.is_some() {
             "resume-native-epdc-mode"
         } else {
@@ -408,7 +331,7 @@ impl NativePresentationContext {
         let value = record
             .strip_prefix(&prefix)
             .context("The native display snapshot belongs to another launch or transition")?;
-        let presentation = if value == "FRAMEBUFFER" && sequence.is_some() {
+        if value == "FRAMEBUFFER" && sequence.is_some() {
             ensure!(
                 raw_record == format!("{prefix}FRAMEBUFFER\n"),
                 "Invalid framebuffer probe request framing"
@@ -417,40 +340,17 @@ impl NativePresentationContext {
                 self.records.read(CAPABILITY_RECORD)? == self.capability_record(true),
                 "The current application did not advertise framebuffer probe capability"
             );
-            NativeResumePresentation::FramebufferProbe
+            Ok(NativeResumePresentation::FramebufferProbe)
         } else {
-            NativeResumePresentation::Observed(NativeOutputMode::parse(value)?)
-        };
-        ensure!(
-            self.records.read(name)? == raw_record,
-            "The native display snapshot changed while reading"
-        );
-        if let Some(expected) = &request {
-            ensure!(
-                self.record("lifecycle-request")? == *expected,
-                "The resume request changed while reading its display mode"
-            );
+            Ok(NativeResumePresentation::Observed(NativeOutputMode::parse(value)?))
         }
-        let after = self.binding(sequence.is_some())?;
-        ensure!(
-            before.agrees_with(&after),
-            "The launcher identity changed while reading its display mode"
-        );
-        if presentation == NativeResumePresentation::FramebufferProbe {
-            ensure!(
-                self.records.read(CAPABILITY_RECORD)? == self.capability_record(true),
-                "The framebuffer probe capability changed while reading"
-            );
-        }
-        self.records.ensure_current()?;
-        Ok(presentation)
     }
 
     fn record(&self, name: &str) -> Result<String> {
         Ok(single_record(&self.records.read(name)?)?.to_owned())
     }
 
-    fn binding(&self, require_application: bool) -> Result<BindingIdentity> {
+    fn binding(&self, require_application: bool) -> Result<()> {
         self.records.ensure_current()?;
         ensure!(
             self.record("generation")? == self.header(),
@@ -475,49 +375,25 @@ impl NativePresentationContext {
             "The native display records belong to another application"
         );
         #[cfg(target_os = "linux")]
-        let runner = {
+        {
             let runner = process_parent(&self.proc_root, self.application)?;
             ensure!(
                 self.application != runner && self.application != master && runner != master,
                 "Invalid launcher process ancestry"
             );
             ensure!(
-                process_parent(&self.proc_root, runner)? == master
-                    && process_parent(&self.proc_root, self.application)? == runner,
+                process_parent(&self.proc_root, runner)? == master,
                 "The application is not owned by the native display supervisor"
             );
-            runner
-        };
+        }
         #[cfg(not(target_os = "linux"))]
-        let runner = {
+        {
             ensure!(
                 application_marker == Some(self.application),
                 "The application identity is unavailable on this platform"
             );
-            0
-        };
-        Ok(BindingIdentity {
-            master,
-            runner,
-            application_marker,
-        })
-    }
-}
-
-#[derive(Eq, PartialEq)]
-struct BindingIdentity {
-    master: u32,
-    runner: u32,
-    application_marker: Option<u32>,
-}
-
-impl BindingIdentity {
-    fn agrees_with(&self, after: &Self) -> bool {
-        self.master == after.master
-            && self.runner == after.runner
-            && self
-                .application_marker
-                .is_none_or(|value| after.application_marker == Some(value))
+        }
+        Ok(())
     }
 }
 
@@ -620,53 +496,24 @@ impl PrivateDirectory {
             "Invalid lifecycle marker name"
         );
         self.ensure_current()?;
-        let mut file = self.open_record(name)?;
-        let before = file.metadata()?;
+        let file = self.open_record(name)?;
+        let metadata = file.metadata()?;
         ensure!(
-            private_regular(&before) && before.len() <= MAX_MARKER_BYTES as u64,
+            private_regular(&metadata) && metadata.len() <= MAX_MARKER_BYTES as u64,
             "Unsafe lifecycle marker"
         );
-        let mut bytes = Vec::new();
-        file.by_ref()
-            .take((MAX_MARKER_BYTES + 1) as u64)
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take((MAX_MARKER_BYTES + 1) as u64)
             .read_to_end(&mut bytes)?;
-        let after = file.metadata()?;
         ensure!(
-            bytes.len() <= MAX_MARKER_BYTES
-                && bytes.len() as u64 == before.len()
-                && private_regular(&after)
-                && stable_file(&before, &after),
-            "The lifecycle marker changed while reading"
+            bytes.len() <= MAX_MARKER_BYTES,
+            "The lifecycle marker exceeded its size bound"
         );
-        let named = self.open_record(name)?.metadata()?;
-        ensure!(
-            private_regular(&named) && stable_file(&after, &named),
-            "The lifecycle marker was replaced while reading"
-        );
-        self.ensure_current()?;
         Ok(String::from_utf8(bytes)?)
     }
 
     #[cfg(unix)]
-    fn publish_capability(&self, content: &str, validate: impl Fn() -> Result<()>) -> Result<()> {
-        self.publish_private_marker(
-            CAPABILITY_RECORD,
-            CAPABILITY_PENDING,
-            content,
-            false,
-            validate,
-        )
-    }
-
-    #[cfg(unix)]
-    fn publish_private_marker(
-        &self,
-        target_name: &str,
-        pending_name: &str,
-        content: &str,
-        require_absent: bool,
-        validate: impl Fn() -> Result<()>,
-    ) -> Result<()> {
+    fn publish_capability(&self, content: &str) -> Result<()> {
         use std::{
             ffi::CString,
             io::Write,
@@ -677,15 +524,8 @@ impl PrivateDirectory {
             "The private marker is too large"
         );
         self.ensure_current()?;
-        validate()?;
-        if require_absent {
-            ensure!(
-                self.read_optional(target_name)?.is_none(),
-                "The portrait publication target already exists"
-            );
-        }
-        let pending = CString::new(pending_name)?;
-        let target = CString::new(target_name)?;
+        let pending = CString::new(CAPABILITY_PENDING)?;
+        let target = CString::new(CAPABILITY_RECORD)?;
         // SAFETY: the pinned directory fd and both terminated leaf names remain
         // live. O_EXCL does not follow or truncate an existing pending marker.
         let descriptor = unsafe {
@@ -704,101 +544,25 @@ impl PrivateDirectory {
         let result = (|| -> Result<()> {
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
-            let created = file.metadata()?;
+            // SAFETY: both paths are relative to the same pinned directory.
             ensure!(
-                private_regular(&created) && created.len() == content.len() as u64,
-                "Unsafe pending private marker"
+                unsafe {
+                    libc::renameat(
+                        self.directory.as_raw_fd(),
+                        pending.as_ptr(),
+                        self.directory.as_raw_fd(),
+                        target.as_ptr(),
+                    )
+                } == 0,
+                "Publish the private output capability"
             );
-            validate()?;
-            self.ensure_current()?;
-            let named = self.open_record(pending_name)?.metadata()?;
-            ensure!(
-                private_regular(&named) && stable_file(&created, &named),
-                "The pending private marker changed before publication"
-            );
-            if require_absent {
-                ensure!(
-                    self.read_optional(target_name)?.is_none(),
-                    "The portrait publication target appeared before commit"
-                );
-                #[cfg(target_os = "linux")]
-                {
-                    // SAFETY: both leaf names and the pinned directory fd remain
-                    // valid. RENAME_NOREPLACE never follows or replaces a target
-                    // created between the absence check and this atomic commit.
-                    if unsafe {
-                        libc::syscall(
-                            libc::SYS_renameat2,
-                            self.directory.as_raw_fd(),
-                            pending.as_ptr(),
-                            self.directory.as_raw_fd(),
-                            target.as_ptr(),
-                            libc::RENAME_NOREPLACE,
-                        )
-                    } == -1
-                    {
-                        return Err(std::io::Error::last_os_error().into());
-                    }
-                }
-                #[cfg(not(target_os = "linux"))]
-                bail!("Exclusive private marker publication requires Linux renameat2");
-            } else {
-                // SAFETY: both paths are relative to the same pinned directory.
-                ensure!(
-                    unsafe {
-                        libc::renameat(
-                            self.directory.as_raw_fd(),
-                            pending.as_ptr(),
-                            self.directory.as_raw_fd(),
-                            target.as_ptr(),
-                        )
-                    } == 0,
-                    "Publish the private output capability"
-                );
-            }
-            let published = self.open_record(target_name)?.metadata()?;
-            // A rename may change ctime, so establish a fresh stable-read baseline
-            // after committing instead of comparing pre-rename timestamps.
-            ensure!(
-                private_regular(&published)
-                    && same_identity(&created, &published)
-                    && created.len() == published.len(),
-                "The published private marker was replaced"
-            );
-            self.ensure_current()?;
             Ok(())
         })();
-        // Exclusive portrait failures retain their pending evidence for the
-        // owner after this bounded reader has stopped. A named unlink after an
-        // inode check cannot atomically exclude a same-UID replacement race.
-        // Preserve the existing capability writer's separate cleanup behavior.
-        if result.is_err() && !require_absent {
-            self.remove_owned_marker_pending(pending_name, &file);
+        if result.is_err() {
+            // SAFETY: remove only the pending marker we just created with O_EXCL.
+            let _ = unsafe { libc::unlinkat(self.directory.as_raw_fd(), pending.as_ptr(), 0) };
         }
         result
-    }
-
-    #[cfg(unix)]
-    fn remove_owned_marker_pending(&self, pending_name: &str, file: &File) {
-        use std::{ffi::CString, os::fd::AsRawFd};
-        let Ok(owned) = file.metadata() else {
-            return;
-        };
-        let Ok(named) = self
-            .open_record(pending_name)
-            .and_then(|value| Ok(value.metadata()?))
-        else {
-            return;
-        };
-        if !private_regular(&owned) || !private_regular(&named) || !same_identity(&owned, &named) {
-            return;
-        }
-        let Ok(pending) = CString::new(pending_name) else {
-            return;
-        };
-        // SAFETY: only the still-matching pending marker in the pinned directory
-        // is removed. An unowned pre-existing pending marker is never cleaned up.
-        let _ = unsafe { libc::unlinkat(self.directory.as_raw_fd(), pending.as_ptr(), 0) };
     }
 
     #[cfg(unix)]
@@ -879,24 +643,6 @@ fn same_identity(left: &Metadata, right: &Metadata) -> bool {
     #[cfg(not(unix))]
     {
         left.created().ok() == right.created().ok()
-    }
-}
-
-fn stable_file(left: &Metadata, right: &Metadata) -> bool {
-    if !same_identity(left, right) || left.len() != right.len() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        left.mtime() == right.mtime()
-            && left.mtime_nsec() == right.mtime_nsec()
-            && left.ctime() == right.ctime()
-            && left.ctime_nsec() == right.ctime_nsec()
-    }
-    #[cfg(not(unix))]
-    {
-        left.modified().ok() == right.modified().ok()
     }
 }
 
@@ -1267,29 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn portrait_kernel_observation_rechecks_ownership_records_and_request_before_returning() {
-        for changed in [
-            PORTRAIT_RECORD,
-            RESUME_PORTRAIT_RECORD,
-            "lifecycle-request",
-            "nonce",
-            "application-pid",
-            "resume-native-epdc-mode",
-        ] {
-            let fixture = Fixture::new();
-            fixture.portrait("U:3");
-            fixture.calibrated_resume(8, "Y8");
-            assert!(
-                fixture
-                    .context
-                    .observe_resume_portrait(|| {
-                        fixture.record(changed, "changed");
-                        Ok((1, ()))
-                    })
-                    .is_err(),
-                "{changed}"
-            );
-        }
+    fn portrait_kernel_observation_rejects_sequence_change_during_observe() {
         let fixture = Fixture::new();
         fixture.portrait("U:3");
         fixture.calibrated_resume(8, "Y8");
@@ -1299,17 +1023,6 @@ mod tests {
                 .observe_resume_portrait(|| {
                     fixture.context.set_resume_sequence(0);
                     Ok((1, ()))
-                })
-                .is_err()
-        );
-        let fixture = Fixture::new();
-        fixture.portrait("U:3");
-        assert!(
-            fixture
-                .context
-                .observe_startup_portrait(|| {
-                    fixture.portrait("D:1");
-                    Ok((3, ()))
                 })
                 .is_err()
         );
@@ -1512,25 +1225,6 @@ mod tests {
             assert!(fs::symlink_metadata(&capability).is_ok());
             assert!(!fixture.lock.join(CAPABILITY_PENDING).exists());
         }
-        let fixture = Fixture::new();
-        let validations = std::cell::Cell::new(0);
-        assert!(
-            fixture
-                .context
-                .records
-                .publish_capability(&fixture.context.capability_record(true), || {
-                    validations.set(validations.get() + 1);
-                    ensure!(
-                        validations.get() == 1,
-                        "The fixture changed ownership before publication"
-                    );
-                    Ok(())
-                })
-                .is_err()
-        );
-        assert_eq!(validations.get(), 2);
-        assert!(!fixture.lock.join(CAPABILITY_PENDING).exists());
-        assert!(!fixture.lock.join(CAPABILITY_RECORD).exists());
     }
 
     #[test]

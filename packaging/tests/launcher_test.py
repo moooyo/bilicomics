@@ -16,7 +16,6 @@ import unittest
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "kindle" / "launch.sh"
-STARTUP_FIXTURE = SOURCE.parents[2] / "scripts/verification/startup_snapshot_fixture.py"
 
 APPLICATION = r'''#!/usr/bin/env python3
 import json
@@ -62,67 +61,14 @@ if sys.argv[1:2] == ["--probe-native-portrait-framebuffer"]:
         sys.exit(93)
     os.write(1, portrait_metadata_fixture())
     sys.exit(0)
-if sys.argv[1:2] == ["--native-startup-snapshot"]:
-    if env.get("TEST_STARTUP_OWNER_MISSING") == "1":
-        sys.exit(2)
-    os.execv(sys.executable, [sys.executable, "-IB", env["TEST_STARTUP_FIXTURE"], sys.argv[0], *sys.argv[1:]])
-if sys.argv[1:2] in (["--capture-native-display"], ["--fixture-startup-sample"]):
-    startup = sys.argv[1] == "--fixture-startup-sample"
-    expected = [sys.argv[1], "--kindle", "--device", env["BILICOMICS_APPROVED_PROFILE"]]
-    if sys.argv[1:] != expected or env["BILICOMICS_APPROVED_FIRMWARE"] != "5.20.1":
+if sys.argv[1:2] == ["--capture-native-display"]:
+    expected = ["--capture-native-display", "--kindle", "--device", env.get("BILICOMICS_APPROVED_PROFILE", "")]
+    if sys.argv[1:] != expected or env.get("BILICOMICS_APPROVED_FIRMWARE") != "5.20.1":
         sys.exit(93)
     try:
-        # Fail before any synthetic native query unless the launcher supplied
-        # this invocation's private lifecycle binding and reader permission.
-        directory = Path(env["BILICOMICS_LIFECYCLE_DIR"])
-        generation = env["BILICOMICS_LAUNCH_GENERATION"]
-        token = env["BILICOMICS_LAUNCH_TOKEN"]
-        if (not directory.is_absolute() or directory.is_symlink() or not generation.isdigit()
-                or generation.startswith("0") or len(token) != 32
-                or any(byte not in "0123456789abcdef" for byte in token)):
-            raise ValueError("Invalid fixture capture environment")
-        header = f"{generation}:{token}"
-        if ((directory / "generation").read_text() != header + "\n"
-                or (directory / "nonce").read_text() != token + "\n"):
-            raise ValueError("Invalid fixture capture generation")
-        master = (directory / "pid").read_text().strip()
-        if startup:
-            leader = str(os.getpid())
-            owner = Path(f"/proc/{os.getppid()}/stat").read_text().rsplit(") ", 1)[1].split()
-            if (os.getpgrp() != os.getpid() or os.getsid(0) != os.getpid() or owner[1] != master
-                    or (directory / "native-read-go").exists() or (directory / "application-pid").exists()):
-                raise ValueError("Invalid synthetic startup sampler ancestry")
-        else:
-            permission = (directory / "native-read-go").read_text()
-            leader, sequence, nonce = permission.rstrip("\n").split(":")
-            if (permission != f"{leader}:{sequence}:{nonce}\n" or nonce != token
-                    or not sequence.isdigit() or sequence.startswith("0")
-                    or leader != str(os.getpgrp()) or leader != str(os.getsid(0))):
-                raise ValueError("Invalid fixture capture reader group")
-            member = os.getpid()
-            for _ in range(12):
-                identity = Path(f"/proc/{member}/stat").read_text().rsplit(") ", 1)[1].split()
-                if identity[0] in ("Z", "X") or identity[2:4] != [leader, leader]:
-                    raise ValueError("Invalid fixture capture ancestry")
-                if str(member) == leader:
-                    if identity[1] != master:
-                        raise ValueError("Invalid fixture capture owner")
-                    break
-                member = int(identity[1])
-            else:
-                raise ValueError("Missing fixture capture ancestor")
-        if (directory / "application-pid").exists():
-            request = (directory / "lifecycle-request").read_text()
-            if (not request.startswith(header + ":") or not request.endswith(":suspend\n")
-                    or (directory / "lifecycle-ready").read_text() != header + "\n"
-                    or (directory / "lifecycle-ack").read_text() not in
-                    (request, request[:-1] + ":ok\n", request[:-1] + ":checkpoint-error\n")):
-                raise ValueError("Invalid fixture capture suspension")
-        elif (directory / "lifecycle-request").exists():
-            raise ValueError("Unexpected fixture capture lifecycle request")
         with Path(env["TEST_NATIVE_CAPTURES"]).open("a") as output:
-            output.write(json.dumps({"pid": os.getpid(), "group": int(leader), "session": os.getsid(0),
-                                     "arguments": sys.argv[1:], "generation": generation}) + "\n")
+            output.write(json.dumps({"pid": os.getpid(), "group": os.getpgrp(), "session": os.getsid(0),
+                                     "arguments": sys.argv[1:]}) + "\n")
         time.sleep(float(env["TEST_NATIVE_CAPTURE_DELAY"]))
         override = Path(env["TEST_NATIVE_CAPTURE_RECORD"])
         if override.exists():
@@ -183,67 +129,6 @@ if sys.argv[1:2] in (["--capture-native-display"], ["--fixture-startup-sample"])
             print("not-active")
     except (OSError, ValueError, KeyError):
         sys.exit(93)
-    sys.exit(0)
-if sys.argv[1:2] == ["--publish-native-portrait-orientation"]:
-    if (len(sys.argv[1:]) != 5 or sys.argv[3:5] != ["--kindle", "--device"]
-            or sys.argv[5] != env["BILICOMICS_APPROVED_PROFILE"]):
-        sys.exit(93)
-    publication_directory = Path(env["BILICOMICS_LIFECYCLE_DIR"])
-    publication_header = f"{env['BILICOMICS_LAUNCH_GENERATION']}:{env['BILICOMICS_LAUNCH_TOKEN']}"
-    if ((publication_directory / "generation").read_text() != publication_header + "\n"
-            or (publication_directory / "nonce").read_text() != env["BILICOMICS_LAUNCH_TOKEN"] + "\n"):
-        sys.exit(93)
-    payload = sys.argv[2].split(":")
-    if len(payload) != 2:
-        sys.exit(93)
-    if payload[0] == "CALIBRATED":
-        if not payload[1].isdigit() or payload[1].startswith("0") or int(payload[1]) <= 1:
-            sys.exit(93)
-        previous = f"{publication_header}:{int(payload[1]) - 1}:suspend"
-        if ((publication_directory / "lifecycle-request").read_text() != previous + "\n"
-                or (publication_directory / "lifecycle-ack").read_text() not in (previous + "\n", previous + ":ok\n", previous + ":checkpoint-error\n")
-                or (publication_directory / "lifecycle-ready").read_text() != publication_header + "\n"
-                or not (publication_directory / "application-pid").is_file()):
-            sys.exit(93)
-        publication_name = "resume-native-portrait-orientation"
-        publication_record = f"{publication_header}:{payload[1]}:CALIBRATED\n"
-    elif payload[0] in ("U", "D", "FIXED") and payload[1] in ("0", "1", "2", "3"):
-        if ((publication_directory / "application-pid").exists()
-                or (publication_directory / "lifecycle-request").exists()):
-            sys.exit(93)
-        publication_name = "native-portrait-orientation"
-        publication_record = f"{publication_header}:{payload[0]}:{payload[1]}\n"
-    else:
-        sys.exit(93)
-    directory_fd = os.open(publication_directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    publication_pending = publication_name + ".pending"
-    pending_identity = None
-    try:
-        descriptor = os.open(publication_pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                             0o600, dir_fd=directory_fd)
-        with os.fdopen(descriptor, "w") as output:
-            pending_identity = os.fstat(output.fileno())
-            output.write(publication_record)
-            output.flush()
-            os.fsync(output.fileno())
-        current = os.stat(publication_pending, dir_fd=directory_fd, follow_symlinks=False)
-        if (current.st_dev, current.st_ino, current.st_nlink) != (pending_identity.st_dev, pending_identity.st_ino, 1):
-            raise OSError("The fixture publication leaf changed")
-        # An absent-only link models the fixture publication contract without
-        # shell redirection or destination-directory move semantics. Production
-        # uses the application's reviewed descriptor-relative no-replace rename.
-        os.link(publication_pending, publication_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd,
-                follow_symlinks=False)
-        os.unlink(publication_pending, dir_fd=directory_fd)
-        with Path(env["TEST_PORTRAIT_PUBLISHERS"]).open("a") as output:
-            output.write(sys.argv[2] + "\n")
-    except OSError:
-        # Preserve a failed exclusive writer's pending evidence. The owning
-        # launcher performs cleanup only after its bounded reader group stops.
-        sys.exit(93)
-    finally:
-        os.close(directory_fd)
-    print("PUBLISHED")
     sys.exit(0)
 if sys.argv[1:] == ["--relay-power-events"]:
     import select
@@ -621,14 +506,12 @@ class LauncherLifecycleTests(unittest.TestCase):
             TEST_PORTRAIT_METADATA=str(self.root / "portrait-metadata"),
             TEST_PORTRAIT_SEQUENCE=str(self.root / "portrait-sequence.json"),
             TEST_PORTRAIT_PROBES=str(self.root / "portrait-probes"),
-            TEST_PORTRAIT_PUBLISHERS=str(self.root / "portrait-publishers"),
             TEST_PORTRAIT_PROBE_DELAY="0",
             TEST_PORTRAIT_PROBE_EXIT="0",
             TEST_NATIVE_CAPTURES=str(self.root / "native-captures"),
             TEST_NATIVE_CAPTURE_RECORD=str(self.root / "native-capture-record"),
             TEST_NATIVE_CAPTURE_DELAY="0",
             TEST_NATIVE_CAPTURE_EXIT="0",
-            TEST_STARTUP_FIXTURE=str(STARTUP_FIXTURE),
             TEST_NATIVE_ORIENTATION=str(self.root / "native-orientation"),
             TEST_OUTPUT_CAPABILITY="legacy",
             TEST_NATIVE_QUERIES=str(self.root / "native-queries"),
@@ -2100,8 +1983,7 @@ class LauncherLifecycleTests(unittest.TestCase):
         captures = self.captures()
         self.assertEqual(len(captures), 1, "Startup executed more than one capture helper")
         self.assertEqual(captures[0]["arguments"],
-                         ["--fixture-startup-sample", "--kindle", "--device", "pw6"])
-        self.assertEqual(captures[0]["generation"], "1")
+                         ["--capture-native-display", "--kindle", "--device", "pw6"])
         self.assertEqual(captures[0]["group"], captures[0]["session"])
         probes = [entry.split(":", 3) for entry in self.lines("portrait-probes")]
         self.assertEqual(len(probes), 2, "The capture fixture skipped a framebuffer observation")
@@ -2112,12 +1994,9 @@ class LauncherLifecycleTests(unittest.TestCase):
         self.assertNotEqual(int(self.starts()[0]), captures[0]["pid"])
         self.assertFalse((self.root / "lock").exists())
 
-    def test_capture_fixture_rejects_missing_context_and_extra_arguments_before_native_reads(self):
+    def test_capture_fixture_rejects_unapproved_or_extra_arguments_before_native_reads(self):
         environment = dict(self.env, BILICOMICS_APPROVED_PROFILE="pw6", BILICOMICS_APPROVED_FIRMWARE="5.20.1")
-        for name in ("BILICOMICS_LIFECYCLE_DIR", "BILICOMICS_LAUNCH_GENERATION", "BILICOMICS_LAUNCH_TOKEN"):
-            environment.pop(name, None)
-        for arguments in (["--capture-native-display", "--kindle", "--device", "pw6"],
-                          ["--capture-native-display", "--kindle", "--device", "pw6", "--demo"],
+        for arguments in (["--capture-native-display", "--kindle", "--device", "pw6", "--demo"],
                           ["--capture-native-display", "--device", "pw6", "--kindle"],
                           ["--capture-native-display", "--kindle", "--device", "scribe"]):
             with self.subTest(arguments=arguments):
@@ -2376,17 +2255,6 @@ class LauncherLifecycleTests(unittest.TestCase):
         self.assertEqual(self.starts(), [])
         self.assertFalse((self.root / "lock").exists())
 
-    def test_missing_startup_owner_keeps_the_unproven_lock_without_takeover(self):
-        self.env["TEST_STARTUP_OWNER_MISSING"] = "1"
-        status, _, error = self.run_launcher()
-        self.assertEqual(status, 1, error)
-        self.assertIn("could not be read before startup", error)
-        self.assertEqual(self.trace(), [])
-        self.assertEqual(self.starts(), [])
-        self.assertEqual(self.lines("native-queries"), [])
-        self.assertEqual(self.lines("portrait-probes"), [])
-        self.assertEqual({leaf.name for leaf in (self.root / "lock").iterdir()}, {"pid", "nonce", "generation"})
-
     def test_sleep_or_usb_queued_during_portrait_sampling_precedes_the_startup_barrier(self):
         self.env["TEST_PORTRAIT_PROBE_DELAY"] = "0.2"
         for event, expected_status in (("goingToScreenSaver 2", 1), ("usbConfigured 1", 143)):
@@ -2402,52 +2270,6 @@ class LauncherLifecycleTests(unittest.TestCase):
                 self.assertEqual(self.trace(), [])
                 self.assertEqual(self.starts(), [])
                 self.assertFalse((self.root / "lock").exists())
-
-    def test_portrait_publication_rejects_hostile_leaves_without_external_writes(self):
-        self.env["TEST_PORTRAIT_PROBE_DELAY"] = "0.2"
-        external_file = self.root / "external-publication-target"
-        external_directory = self.root / "external-publication-directory"
-        external_missing = self.root / "external-publication-missing"
-        external_file.write_text("unchanged\n")
-        external_directory.mkdir()
-        for kind in ("pending-fifo", "pending-symlink", "pending-dangling-symlink",
-                     "final-directory", "final-directory-symlink", "final-file-symlink"):
-            with self.subTest(kind=kind):
-                (self.root / "portrait-probes").unlink(missing_ok=True)
-                injected = []
-
-                def drive(_):
-                    self.wait_until(lambda: bool(self.lines("portrait-probes")))
-                    name = "native-portrait-orientation.pending" if kind.startswith("pending-") else "native-portrait-orientation"
-                    leaf = self.root / "lock" / name
-                    if kind == "pending-fifo":
-                        os.mkfifo(leaf, 0o600)
-                    elif kind == "pending-dangling-symlink":
-                        leaf.symlink_to(external_missing)
-                    elif kind == "final-directory":
-                        leaf.mkdir()
-                    elif kind == "final-directory-symlink":
-                        leaf.symlink_to(external_directory, target_is_directory=True)
-                    else:
-                        leaf.symlink_to(external_file)
-                    injected.append(leaf)
-
-                started = time.monotonic()
-                status, _, error = self.run_launcher(drive)
-                self.assertEqual(status, 1, error)
-                self.assertLess(time.monotonic() - started, 6)
-                self.assertEqual(self.trace(), [])
-                self.assertEqual(self.starts(), [])
-                self.assertEqual(external_file.read_text(), "unchanged\n")
-                self.assertEqual(list(external_directory.iterdir()), [])
-                self.assertFalse(external_missing.exists())
-                for leaf in injected:
-                    if leaf.is_dir() and not leaf.is_symlink():
-                        self.assertEqual(list(leaf.iterdir()), [])
-                        leaf.rmdir()
-                if (self.root / "lock").exists():
-                    self.assertEqual(list((self.root / "lock").iterdir()), [])
-                    (self.root / "lock").rmdir()
 
     def test_resume_samples_the_new_native_mode_for_each_exact_request(self):
         self.env["TEST_HOLD"] = "1"

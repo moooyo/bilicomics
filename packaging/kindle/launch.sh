@@ -251,10 +251,7 @@ COVER_SLEEP_SUPPORTED=0
 SLEEP_COVER_ACTIVE=0
 SLEEP_COVER_SEQUENCE=0
 NATIVE_READ_PID=''
-NATIVE_READ_BIRTH=''
 NATIVE_READ_SEQUENCE=0
-NATIVE_READ_REAPED=1
-STARTUP_SNAPSHOT_PENDING=0
 NATIVE_MODE_SEQUENCE=0
 NATIVE_MODE_PENDING=0
 NATIVE_EPDC_MODE=''
@@ -549,323 +546,49 @@ stop_logging() {
         "$LOCK_DIR/log-launcher-empty.pending" "$LOCK_DIR/log-application-empty.pending"
 }
 
-native_read_is_owned() {
-    [ -n "$NATIVE_READ_PID" ] && [ -n "$NATIVE_READ_BIRTH" ] || return 1
-    read_process "$NATIVE_READ_PID" 2>/dev/null || return 1
-    [ "$PROCESS_PARENT" = "$$" ] && [ "$PROCESS_BIRTH" = "$NATIVE_READ_BIRTH" ]
-}
-
-native_read_group_is_owned() {
-    native_read_is_owned || return 1
-    [ "$PROCESS_GROUP:$PROCESS_SESSION" = "$NATIVE_READ_PID:$NATIVE_READ_PID" ]
-}
-
 stop_native_read() {
-    NATIVE_READ_REAPED=0
-    if native_read_group_is_owned; then
-        # The verified leader remains alive after the getter exits. Kill its
-        # entire private group so a timed-out descendant cannot reply later.
-        kill -KILL "-$NATIVE_READ_PID" 2>/dev/null || :
-    elif native_read_is_owned; then
-        # Before setsid completes the gated wrapper has not started an IPC.
-        kill -KILL "$NATIVE_READ_PID" 2>/dev/null || :
-    fi
-    native_read_reap=50
-    while native_read_is_owned && [ "$native_read_reap" -gt 0 ]; do
-        case "$PROCESS_STATE" in
-            Z|X) break ;;
-        esac
-        usleep 20000
-        native_read_reap=$((native_read_reap - 1))
-    done
-    if [ -n "$NATIVE_READ_PID" ]; then
-        if ! read_process "$NATIVE_READ_PID" 2>/dev/null || [ "$PROCESS_STATE" = Z ] || [ "$PROCESS_STATE" = X ]; then
-            wait "$NATIVE_READ_PID" 2>/dev/null || :
-            NATIVE_READ_REAPED=1
-        fi
-    else
-        NATIVE_READ_REAPED=1
-    fi
-    if [ "$NATIVE_READ_REAPED" -eq 1 ]; then
-        NATIVE_READ_PID=''
-        NATIVE_READ_BIRTH=''
-    fi
-    rm -f "$LOCK_DIR/native-read-done" "$LOCK_DIR/native-read-done.pending" "$LOCK_DIR/native-read-command" "$LOCK_DIR/native-read-command.pending" "$LOCK_DIR/native-read-go" "$LOCK_DIR/native-read-go.pending"
+    [ -n "$NATIVE_READ_PID" ] || return 0
+    kill -KILL "-$NATIVE_READ_PID" 2>/dev/null || :
+    kill -KILL "$NATIVE_READ_PID" 2>/dev/null || :
+    wait "$NATIVE_READ_PID" 2>/dev/null || :
+    NATIVE_READ_PID=''
 }
 
-native_read_command() {
-    rm -f "$LOCK_DIR/native-read-output" "$LOCK_DIR/native-read-done" "$LOCK_DIR/native-read-done.pending" "$LOCK_DIR/native-read-command" "$LOCK_DIR/native-read-command.pending" "$LOCK_DIR/native-read-go" "$LOCK_DIR/native-read-go.pending" || return 1
+run_bounded_command() {
+    rm -f "$LOCK_DIR/native-read-output" || return 1
     NATIVE_READ_SEQUENCE=$((NATIVE_READ_SEQUENCE + 1))
     setsid sh -c '
-        completed=$1
-        permission=$2
-        sequence=$3
-        token=$4
-        command_record=$5
-        shift 5
-        wrapper_pid=$$
-        # Keep a finite lifetime even if the supervisor itself is killed.
-        (
-            IFS= read -r watchdog_stat </proc/self/stat || exit 1
-            watchdog_pid=${watchdog_stat%% *}
-            watchdog_tail=${watchdog_stat##*) }
-            set -- $watchdog_tail
-            [ "$#" -ge 20 ] && [ "$3:$4" = "$wrapper_pid:$wrapper_pid" ] || exit 1
-            shift 19
-            watchdog_birth=$1
-            sleep 2
-            IFS= read -r watchdog_stat </proc/self/stat || exit 1
-            [ "${watchdog_stat%% *}" = "$watchdog_pid" ] || exit 1
-            watchdog_tail=${watchdog_stat##*) }
-            set -- $watchdog_tail
-            [ "$#" -ge 20 ] && [ "$3:$4" = "$wrapper_pid:$wrapper_pid" ] || exit 1
-            shift 19
-            [ "$1" = "$watchdog_birth" ] || exit 1
-            kill -KILL "-$wrapper_pid" 2>/dev/null || exit 1
-        ) &
-        while [ "$(cat "$permission" 2>/dev/null || :)" != "$wrapper_pid:$sequence:$token" ]; do
-            usleep 10000
-        done
-        # Capture one overflow byte beyond the record budget. The exact parser
-        # rejects that entire response, including a plausible valid prefix.
-        # Bound stdout without limiting unrelated files the getter may use.
-        collector_status=0
-        (
-            if "$@"; then child_status=0; else child_status=$?; fi
-            printf "%s:%s:%s\n" "$sequence" "$token" "$child_status" >"$command_record.pending"
-            mv -f "$command_record.pending" "$command_record"
-        ) | dd bs=1 count=129 2>/dev/null || collector_status=1
-        command_status=1
-        if [ "$collector_status" -eq 0 ] && [ "$(cat "$command_record" 2>/dev/null || :)" = "$sequence:$token:0" ]; then
-            command_status=0
-        fi
-        printf "%s:%s:%s\n" "$sequence" "$token" "$command_status" >"$completed.pending"
-        mv -f "$completed.pending" "$completed"
-        while :; do sleep 1; done
-    ' sh "$LOCK_DIR/native-read-done" "$LOCK_DIR/native-read-go" "$NATIVE_READ_SEQUENCE" "$LAUNCH_TOKEN" "$LOCK_DIR/native-read-command" "$@" >"$LOCK_DIR/native-read-output" 2>/dev/null 3>&- 4>&- 5>&- 6>&- &
+        group_pid=$$
+        ( sleep 2; kill -KILL "-$group_pid" 2>/dev/null || : ) </dev/null >/dev/null 2>&1 &
+        exec "$@"
+    ' sh "$@" >"$LOCK_DIR/native-read-output" 2>/dev/null 3>&- 4>&- 5>&- 6>&- &
     NATIVE_READ_PID=$!
-    NATIVE_READ_BIRTH=''
-    # Preserve the two-second sleep budget while observing completion sooner.
-    native_read_checks=400
-    native_read_status=1
-    native_read_released=0
-    while [ "$native_read_checks" -gt 0 ]; do
-        read_process "$NATIVE_READ_PID" 2>/dev/null || break
-        [ "$PROCESS_PARENT" = "$$" ] || break
-        if [ -z "$NATIVE_READ_BIRTH" ]; then NATIVE_READ_BIRTH=$PROCESS_BIRTH; fi
-        [ "$PROCESS_BIRTH" = "$NATIVE_READ_BIRTH" ] || break
-        case "$PROCESS_STATE" in
-            Z|X) break ;;
-        esac
-        if [ "$PROCESS_GROUP:$PROCESS_SESSION" = "$NATIVE_READ_PID:$NATIVE_READ_PID" ]; then
-            if [ "$native_read_released" -eq 0 ]; then
-                if ! { printf '%s:%s:%s\n' "$NATIVE_READ_PID" "$NATIVE_READ_SEQUENCE" "$LAUNCH_TOKEN" >"$LOCK_DIR/native-read-go.pending" &&
-                    mv -f "$LOCK_DIR/native-read-go.pending" "$LOCK_DIR/native-read-go"; }; then
-                    break
-                fi
-                native_read_released=1
-                launch_trace native_read_go
-            fi
-            if [ -r "$LOCK_DIR/native-read-done" ]; then
-                native_read_done=$(cat "$LOCK_DIR/native-read-done" 2>/dev/null || :)
-                if [ "$native_read_done" = "$NATIVE_READ_SEQUENCE:$LAUNCH_TOKEN:0" ]; then
-                    native_read_status=0
-                    launch_trace native_read_ready
-                fi
-                break
-            fi
-        fi
-        native_read_checks=$((native_read_checks - 1))
-        usleep 5000
-    done
-    stop_native_read
-    if [ "$NATIVE_READ_REAPED" -eq 1 ]; then
-        launch_trace native_read_reaped
-    else
-        native_read_status=1
-        launch_trace native_read_cleanup_pending
-    fi
-    return "$native_read_status"
-}
-
-native_read_hex() {
-    native_hex_words=$(od -An -v -tx1 "$LOCK_DIR/native-read-output") || return 1
-    for native_hex_word in $native_hex_words; do printf '%s' "$native_hex_word"; done
-}
-
-startup_snapshot_clock() {
-    IFS=' ' read -r startup_uptime startup_idle </proc/uptime || return 1
-    startup_now_seconds=${startup_uptime%%.*}
-    # Bound seconds before subtraction on 32-bit shells. Never evaluate the
-    # combined centisecond timestamp or a zero-prefixed fraction as a number.
-    case "$startup_now_seconds" in ''|*[!0-9]*|0?*) return 1 ;; esac
-    [ "$startup_now_seconds" -le 2147483647 ] 2>/dev/null || return 1
-    case "$startup_uptime" in
-        *.[0-9]) startup_now_fraction=${startup_uptime#*.}0 ;;
-        *.[0-9][0-9]) startup_now_fraction=${startup_uptime#*.} ;;
-        "$startup_now_seconds") startup_now_fraction=00 ;;
-        *) return 1 ;;
-    esac
-    case "$startup_now_fraction" in [0-9][0-9]) ;; *) return 1 ;; esac
-    startup_now_cs=$((1$startup_now_fraction - 100))
-}
-
-startup_snapshot_is_fresh() {
-    startup_snapshot_clock || return 1
-    startup_seconds_delta=$((startup_now_seconds - startup_begin_seconds))
-    case "$startup_seconds_delta" in 0|1|2|3) ;; *) return 1 ;; esac
-    startup_elapsed_cs=$((100 * startup_seconds_delta + startup_now_cs - startup_begin_fraction))
-    [ "$startup_elapsed_cs" -ge 0 ] && [ "$startup_elapsed_cs" -lt 300 ]
-}
-
-startup_snapshot_pause() {
-    startup_snapshot_is_fresh && [ "$startup_elapsed_cs" -lt 298 ] || return 1
-    startup_pause_us=${1:-2000}
-    # Close the handoff ends inside the child. Some shells temporarily apply
-    # foreground command redirections in M itself, hiding the live endpoints
-    # from O even while M retains them in its internal redirection stack.
-    (
-        exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
-        exec usleep "$startup_pause_us" </dev/null >/dev/null 2>&1
-    )
-}
-
-startup_snapshot_may_have_exited() {
-    if read_process "$startup_owner_pid" /proc/self/fd/9/stat 2>/dev/null; then
-        [ "$PROCESS_PARENT:$PROCESS_BIRTH" = "$$:$startup_owner_birth" ] || return 1
-        case "$PROCESS_STATE" in Z|X) return 0 ;; *) return 1 ;; esac
-    fi
-    # This only gates a bounded receive. The native helper authenticates exit,
-    # including ESRCH, before returning any terminal from the anonymous pipe.
-    [ ! -e /proc/self/fd/9/stat ] && ! kill -0 "$startup_owner_pid" 2>/dev/null
-}
-
-startup_snapshot_receive() {
-    exec 7>&-
-    [ "$startup_receipt_attempted" -eq 0 ] && startup_snapshot_is_fresh || return 1
-    startup_receipt_attempted=1
-    startup_terminal=$(
-        BILICOMICS_LIFECYCLE_DIR=$LOCK_DIR \
-        BILICOMICS_LAUNCH_GENERATION=$APP_GENERATION \
-        BILICOMICS_LAUNCH_TOKEN=$LAUNCH_TOKEN \
-        exec "$APP_DIR/kindle-launcher-helper" --native-startup-snapshot receive "$PROFILE" "$$" \
-            "$startup_master_birth" "$NATIVE_READ_SEQUENCE" "$startup_begin_cs" \
-            "$startup_owner_pid" "$startup_owner_birth" 0<&8 2>/dev/null 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-
-    ) || return 1
-    case "$startup_terminal" in
-        '0 '?*|'21 -'|'22 -') ;;
-        *) return 1 ;;
-    esac
-    # Only a validated terminal makes this wait safe. Its status must agree
-    # with the terminal, even when the native result is a clean rejection.
-    if wait "$startup_owner_pid" 2>/dev/null; then
-        startup_wait_status=0
-    else
-        startup_wait_status=$?
-    fi
-    [ "$startup_wait_status" = "${startup_terminal%% *}" ] && startup_snapshot_is_fresh || return 1
-    exec 8>&- 9>&-
-    STARTUP_SNAPSHOT_PENDING=0
-    if [ "$startup_wait_status" -eq 0 ] && [ "$1" = sample ]; then
+    launch_trace native_read_go
+    if wait "$NATIVE_READ_PID" 2>/dev/null; then
+        bounded_status=0
         launch_trace native_read_ready
-        launch_trace native_read_reaped
-        parse_native_capture_hex "${startup_terminal#0 }"
     else
-        launch_trace native_read_reaped
-        return 1
+        bounded_status=$?
     fi
+    kill -KILL "-$NATIVE_READ_PID" 2>/dev/null || :
+    NATIVE_READ_PID=''
+    launch_trace native_read_reaped
+    return "$bounded_status"
 }
 
-startup_snapshot_retire() {
-    # A catchable interruption and a normal refusal share this budget. Neither
-    # may re-open the gate or consume a terminal that was already attempted.
-    exec 7>&-
-    [ "$startup_attached" -eq 1 ] && [ "$startup_receipt_attempted" -eq 0 ] || return 0
-    startup_snapshot_is_fresh || return 0
-    if [ -z "$startup_retire_cs" ]; then startup_retire_cs=$startup_elapsed_cs; fi
-    while [ "$startup_retire_checks" -gt 0 ] && startup_snapshot_is_fresh; do
-        [ "$((startup_elapsed_cs - startup_retire_cs))" -lt 100 ] || break
-        startup_retire_checks=$((startup_retire_checks - 1))
-        if startup_snapshot_may_have_exited; then
-            startup_snapshot_receive retire || :
-            break
-        fi
-        [ "$((startup_elapsed_cs - startup_retire_cs))" -lt 98 ] && startup_snapshot_pause || break
-    done
-}
-
-native_startup_snapshot() {
-    read_process "$$" 2>/dev/null || return 1
-    startup_master_birth=$PROCESS_BIRTH
-    NATIVE_READ_SEQUENCE=$((NATIVE_READ_SEQUENCE + 1))
-    startup_owner_birth=''
-    startup_attached=0
-    startup_post_attach_polls=0
-    startup_receipt_attempted=0
-    startup_retire_checks=500
-    startup_retire_cs=''
-    startup_checks=1000
-    startup_snapshot_clock || return 1
-    startup_begin_seconds=$startup_now_seconds
-    startup_begin_fraction=$startup_now_cs
-    if [ "$startup_begin_seconds" = 0 ]; then
-        startup_begin_cs=$startup_begin_fraction
+read_bounded_line() {
+    BOUNDED_LINE=''
+    BOUNDED_HAS_LF=0
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    bounded_bytes=$(LC_ALL=C stat -c %s "$1" 2>/dev/null) || return 1
+    case "$bounded_bytes" in *[!0-9]*|'') return 1 ;; esac
+    [ "$bounded_bytes" -gt 0 ] && [ "$bounded_bytes" -le 128 ] || return 1
+    if IFS= read -r BOUNDED_LINE <"$1"; then
+        BOUNDED_HAS_LF=1
+        [ "$bounded_bytes" -eq "$((${#BOUNDED_LINE} + 1))" ] || return 1
     else
-        startup_begin_cs=$startup_begin_seconds$startup_now_fraction
+        [ "$bounded_bytes" -eq "${#BOUNDED_LINE}" ] || return 1
     fi
-    # Fail closed even if a signal lands before the shell can assign $!.
-    STARTUP_SNAPSHOT_PENDING=1
-    BILICOMICS_LIFECYCLE_DIR=$LOCK_DIR \
-    BILICOMICS_LAUNCH_GENERATION=$APP_GENERATION \
-    BILICOMICS_LAUNCH_TOKEN=$LAUNCH_TOKEN \
-        "$APP_DIR/kindle-launcher-helper" --native-startup-snapshot owner "$PROFILE" "$$" \
-        "$startup_master_birth" "$NATIVE_READ_SEQUENCE" "$startup_begin_cs" \
-        </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
-    startup_owner_pid=$!
-    while [ "$startup_checks" -gt 0 ] && startup_snapshot_is_fresh; do
-        if [ -z "$startup_owner_birth" ] && read_process "$startup_owner_pid" 2>/dev/null && [ "$PROCESS_PARENT" = "$$" ]; then
-            startup_discovered_birth=$PROCESS_BIRTH
-            { command exec 9<"/proc/$startup_owner_pid"; } 2>/dev/null || return 1
-            read_process "$startup_owner_pid" /proc/self/fd/9/stat 2>/dev/null &&
-                [ "$PROCESS_PARENT:$PROCESS_BIRTH" = "$$:$startup_discovered_birth" ] || return 1
-            startup_owner_birth=$PROCESS_BIRTH
-        fi
-        if [ -n "$startup_owner_birth" ]; then
-            if [ "$startup_attached" -eq 0 ] && [ -p /proc/self/fd/9/fd/64 ] && [ -p /proc/self/fd/9/fd/65 ]; then
-                # These are anonymous Linux pipes, not filesystem FIFOs. The
-                # proc-fd links reopen them without waiting for another peer.
-                # O sees the result reader only after our control writer opens.
-                { command exec 7>/proc/self/fd/9/fd/64 8</proc/self/fd/9/fd/65; } 2>/dev/null || return 1
-                startup_attached=1
-                startup_snapshot_is_fresh || break
-                # The owner may exit between attach and the single atomic gate
-                # write. Treat EPIPE as cancellation, not a launcher signal.
-                trap '' PIPE
-                startup_gate_status=0
-                printf 'startup-display-v1:%s:%s:%s:%s:%s:%s\n' "$APP_GENERATION" "$LAUNCH_TOKEN" \
-                    "$NATIVE_READ_SEQUENCE" "$$" "$startup_master_birth" "$startup_begin_cs" >&7 || startup_gate_status=$?
-                trap - PIPE
-                [ "$startup_gate_status" -eq 0 ] || break
-                launch_trace native_read_go
-            fi
-            if startup_snapshot_may_have_exited; then
-                [ "$startup_attached" -eq 1 ] || return 1
-                startup_snapshot_receive sample
-                return $?
-            fi
-        fi
-        startup_checks=$((startup_checks - 1))
-        if [ "$startup_attached" -eq 1 ]; then
-            startup_post_attach_polls=$((startup_post_attach_polls + 1))
-            startup_snapshot_pause 2000 || break
-        else
-            startup_snapshot_pause 2000 || break
-        fi
-    done
-    # The extra polls may prove closure, but cannot admit a snapshot after
-    # consuming the original observation budget.
-    startup_snapshot_retire
-    return 1
 }
 
 read_capability_process() {
@@ -948,46 +671,40 @@ cache_framebuffer_capability() {
     [ "$capability_size" -gt 0 ] && [ "$capability_size" -le 128 ] || return 0
     capability_expected=$APP_GENERATION:$LAUNCH_TOKEN:$NATIVE_CAPABILITY_APP:framebuffer8
     [ "$capability_size" -eq "$((${#capability_expected} + 1))" ] || return 0
-    if native_read_command sh -c '
-        [ -f "$1" ] && [ ! -L "$1" ] || exit 1
-        IFS= read -r line <"$1" || exit 1
-        [ "$line" = "$2" ] || exit 1
-        # The exact byte count requires one LF and rejects extra or binary data.
-        [ "$3" -eq "$((${#line} + 1))" ] || exit 1
-        printf "framebuffer8\n"
-    ' sh "$LOCK_DIR/native-output-capability" "$capability_expected" "$capability_size"; then
-        case "$(native_read_hex)" in
-            6672616d65627566666572380a)
-                NATIVE_CAPABILITY_VALID=1
-                if framebuffer_capability_is_current; then launch_trace native_capability_framebuffer; else NATIVE_CAPABILITY_VALID=0; fi
-                ;;
-        esac
+    if IFS= read -r capability_line <"$LOCK_DIR/native-output-capability" &&
+        [ "$capability_line" = "$capability_expected" ]; then
+        NATIVE_CAPABILITY_VALID=1
+        if framebuffer_capability_is_current; then launch_trace native_capability_framebuffer; else NATIVE_CAPABILITY_VALID=0; fi
     fi
     return 0
 }
 
-parse_native_capture_hex() {
+parse_native_capture_output() {
     capture_mode=''
     capture_orientation=''
     capture_rotation=''
     capture_status=unknown
-    case "$1" in
-        72656164793a59383a*) capture_mode=Y8; native_portrait_hex=${1#72656164793a59383a} ;;
-        72656164793a5938494e563a*) capture_mode=Y8INV; native_portrait_hex=${1#72656164793a5938494e563a} ;;
-        6e6f742d6163746976650a) capture_status=not-active; return 0 ;;
+    read_bounded_line "$LOCK_DIR/native-read-output" || return 1
+    [ "$BOUNDED_HAS_LF" -eq 1 ] || return 1
+    case "$BOUNDED_LINE" in
+        not-active)
+            capture_status=not-active
+            return 0
+            ;;
+        ready:Y8:*)
+            capture_mode=Y8
+            capture_rest=${BOUNDED_LINE#ready:Y8:}
+            ;;
+        ready:Y8INV:*)
+            capture_mode=Y8INV
+            capture_rest=${BOUNDED_LINE#ready:Y8INV:}
+            ;;
         *) return 1 ;;
     esac
-    case "$native_portrait_hex" in
-        553a3[0-3]0a) capture_orientation=U; native_rotation_hex=${native_portrait_hex#553a} ;;
-        443a3[0-3]0a) capture_orientation=D; native_rotation_hex=${native_portrait_hex#443a} ;;
-        46495845443a3[0-3]0a) capture_orientation=FIXED; native_rotation_hex=${native_portrait_hex#46495845443a} ;;
-        *) return 1 ;;
-    esac
-    case "$native_rotation_hex" in
-        300a) capture_rotation=0 ;;
-        310a) capture_rotation=1 ;;
-        320a) capture_rotation=2 ;;
-        330a) capture_rotation=3 ;;
+    case "$capture_rest" in
+        U:[0-3]) capture_orientation=U; capture_rotation=${capture_rest#U:} ;;
+        D:[0-3]) capture_orientation=D; capture_rotation=${capture_rest#D:} ;;
+        FIXED:[0-3]) capture_orientation=FIXED; capture_rotation=${capture_rest#FIXED:} ;;
         *) return 1 ;;
     esac
     capture_status=known
@@ -998,21 +715,10 @@ capture_native_epdc_mode() {
     NATIVE_PORTRAIT_ORIENTATION=''
     NATIVE_PORTRAIT_ROTATION=''
     NATIVE_CAPTURE_STATUS=unknown
-    case "${1:-wake}" in
-        startup) native_startup_snapshot || return 1 ;;
-        wake)
-            # Keep the existing owned group and two-second budget on wake.
-            if ! BILICOMICS_LIFECYCLE_DIR="$LOCK_DIR" \
-                BILICOMICS_LAUNCH_GENERATION="$APP_GENERATION" \
-                BILICOMICS_LAUNCH_TOKEN="$LAUNCH_TOKEN" \
-                native_read_command "$APP_DIR/kindle-launcher-helper" --capture-native-display --kindle --device "$PROFILE"; then
-                return 1
-            fi
-            native_capture_hex=$(native_read_hex) || return 1
-            parse_native_capture_hex "$native_capture_hex" || return 1
-            ;;
-        *) return 1 ;;
-    esac
+    if ! run_bounded_command "$APP_DIR/kindle-launcher-helper" --capture-native-display --kindle --device "$PROFILE"; then
+        return 1
+    fi
+    parse_native_capture_output || return 1
     NATIVE_EPDC_MODE=$capture_mode
     NATIVE_PORTRAIT_ORIENTATION=$capture_orientation
     NATIVE_PORTRAIT_ROTATION=$capture_rotation
@@ -1038,29 +744,17 @@ publish_native_portrait_orientation() {
         native-portrait-orientation)
             case "$NATIVE_PORTRAIT_ORIENTATION" in U|D|FIXED) ;; *) return 1 ;; esac
             case "$NATIVE_PORTRAIT_ROTATION" in 0|1|2|3) ;; *) return 1 ;; esac
-            native_portrait_payload=$NATIVE_PORTRAIT_ORIENTATION:$NATIVE_PORTRAIT_ROTATION
+            native_portrait_record=$APP_GENERATION:$LAUNCH_TOKEN:$NATIVE_PORTRAIT_ORIENTATION:$NATIVE_PORTRAIT_ROTATION
             ;;
         resume-native-portrait-orientation)
             # This is permission for a fresh read-only kernel observation bound
             # to this exact transition, never a cached startup direction.
-            native_portrait_payload=CALIBRATED:$LIFECYCLE_SEQUENCE
+            native_portrait_record=$APP_GENERATION:$LAUNCH_TOKEN:$LIFECYCLE_SEQUENCE:CALIBRATED
             ;;
         *) return 1 ;;
     esac
-    # The application publishes only these typed leaves through its pinned
-    # private directory descriptor. Exclusive no-follow creation and a
-    # no-replace rename must succeed; shell redirection never opens a marker.
-    # The same native-reader lease bounds the writer and proves its ancestry.
-    if ! native_read_command sh -c '
-        BILICOMICS_LIFECYCLE_DIR=$1
-        BILICOMICS_LAUNCH_GENERATION=$2
-        BILICOMICS_LAUNCH_TOKEN=$3
-        export BILICOMICS_LIFECYCLE_DIR BILICOMICS_LAUNCH_GENERATION BILICOMICS_LAUNCH_TOKEN
-        exec "$4" --publish-native-portrait-orientation "$5" --kindle --device "$6"
-    ' sh "$LOCK_DIR" "$APP_GENERATION" "$LAUNCH_TOKEN" "$APP_DIR/kindle-launcher-helper" "$native_portrait_payload" "$PROFILE"; then
-        return 1
-    fi
-    [ "$(native_read_hex)" = 5055424c49534845440a ]
+    printf '%s\n' "$native_portrait_record" >"$LOCK_DIR/$1.pending" &&
+        mv -f "$LOCK_DIR/$1.pending" "$LOCK_DIR/$1"
 }
 
 stop_native_notice() {
@@ -1139,33 +833,23 @@ cover_sleep_can_own_display() {
 }
 
 sleep_cover_records_match() {
-    # Keep mutable-leaf reads inside the existing owned, bounded helper. Exact
-    # byte counts reject trailing records; a FIFO replacement cannot hang Main.
     cover_expected=$APP_GENERATION:$LAUNCH_TOKEN:$SLEEP_COVER_SEQUENCE:suspend
-    if native_read_command sh -c '
-        for leaf in sleep-cover-request sleep-cover-ready; do
-            path=$1/$leaf
-            [ -f "$path" ] && [ ! -L "$path" ] || exit 1
-            size=$(LC_ALL=C stat -c %s "$path") || exit 1
-            [ "$size" = "$((${#2} + 1))" ] || exit 1
-            IFS= read -r record <"$path" || exit 1
-            [ "$record" = "$2" ] || exit 1
-        done
-        printf "cover-ready\n"
-    ' sh "$LOCK_DIR" "$cover_expected"; then
-        [ "$(native_read_hex)" = 636f7665722d72656164790a ]
-    else
-        return 1
-    fi
+    for cover_leaf in sleep-cover-request sleep-cover-ready; do
+        cover_path=$LOCK_DIR/$cover_leaf
+        [ -f "$cover_path" ] && [ ! -L "$cover_path" ] || return 1
+        cover_size=$(LC_ALL=C stat -c %s "$cover_path" 2>/dev/null) || return 1
+        [ "$cover_size" = "$((${#cover_expected} + 1))" ] || return 1
+        IFS= read -r cover_record <"$cover_path" || return 1
+        [ "$cover_record" = "$cover_expected" ] || return 1
+    done
 }
 
 cover_wake_power_is_active() {
     # The WM stays stopped in this branch. Only powerd is queried; the App will
     # obtain fresh kernel polarity and rotation before its first resumed frame.
-    native_read_command lipc-get-prop -s com.lab126.powerd state || return 1
-    case "$(native_read_hex)" in 616374697665|6163746976650a) ;; *) return 1 ;; esac
-    native_read_command lipc-get-prop -s com.lab126.powerd state || return 1
-    case "$(native_read_hex)" in 616374697665|6163746976650a) ;; *) return 1 ;; esac
+    run_bounded_command lipc-get-prop -s com.lab126.powerd state || return 1
+    read_bounded_line "$LOCK_DIR/native-read-output" || return 1
+    [ "$BOUNDED_LINE" = active ]
 }
 
 fallback_cover_sleep() {
@@ -1739,20 +1423,12 @@ cleanup() {
     trap '' HUP INT TERM
     trap - 0
     saved_status=$1
-    # Keep retiring independent owned records even when one path has an
-    # unexpected type (for example a directory at a failed portrait target).
-    # The saved exit status is authoritative; never recursively remove it.
     set +e
-    if [ "$STARTUP_SNAPSHOT_PENDING" -eq 1 ]; then
-        startup_snapshot_retire || :
-        exec 8>&- 9>&-
-        if [ "$STARTUP_SNAPSHOT_PENDING" -eq 1 ]; then launch_trace native_read_cleanup_pending; fi
-    fi
     ensure_log_sinks || :
     LOG_CLOSING=1
     printf '%s:%s\n' "$APP_GENERATION" "$LAUNCH_TOKEN" >"$LOCK_DIR/log-stopping" 2>/dev/null || :
     stop_native_notice
-    if [ "$STARTUP_SNAPSHOT_PENDING" -eq 0 ]; then stop_native_read; fi
+    stop_native_read
     stop_wake_probe
     stop_lifecycle_waiter
     stop_observer
@@ -1765,32 +1441,19 @@ cleanup() {
         exec 4>&-
     fi
     stop_logging
-    rm -f "$LOCK_DIR/power-events" "$LOCK_DIR/power-control" "$LOCK_DIR/application-exit" "$LOCK_DIR/application-exit.pending" "$LOCK_DIR/lifecycle-ready" "$LOCK_DIR/lifecycle-ready.pending" "$LOCK_DIR/lifecycle-request" "$LOCK_DIR/lifecycle-request.pending" "$LOCK_DIR/lifecycle-ack" "$LOCK_DIR/lifecycle-ack.pending" "$LOCK_DIR/sleep-cover-request" "$LOCK_DIR/sleep-cover-request.pending" "$LOCK_DIR/sleep-cover-ready" "$LOCK_DIR/sleep-cover-ready.pending" "$LOCK_DIR/native-epdc-mode" "$LOCK_DIR/native-epdc-mode.pending" "$LOCK_DIR/resume-native-epdc-mode" "$LOCK_DIR/resume-native-epdc-mode.pending" "$LOCK_DIR/native-portrait-orientation" "$LOCK_DIR/native-portrait-orientation.pending" "$LOCK_DIR/resume-native-portrait-orientation" "$LOCK_DIR/resume-native-portrait-orientation.pending" "$LOCK_DIR/native-output-capability" "$LOCK_DIR/native-output-capability.pending" "$LOCK_DIR/native-read-output"
-    if [ "$STARTUP_SNAPSHOT_PENDING" -eq 0 ]; then
-        rm -f "$LOCK_DIR/native-startup-grant" "$LOCK_DIR/pid" "$LOCK_DIR/nonce" "$LOCK_DIR/generation"
-        rmdir "$LOCK_DIR" 2>/dev/null || :
-    fi
+    rm -f "$LOCK_DIR/power-events" "$LOCK_DIR/power-control" "$LOCK_DIR/application-exit" "$LOCK_DIR/application-exit.pending" "$LOCK_DIR/lifecycle-ready" "$LOCK_DIR/lifecycle-ready.pending" "$LOCK_DIR/lifecycle-request" "$LOCK_DIR/lifecycle-request.pending" "$LOCK_DIR/lifecycle-ack" "$LOCK_DIR/lifecycle-ack.pending" "$LOCK_DIR/sleep-cover-request" "$LOCK_DIR/sleep-cover-request.pending" "$LOCK_DIR/sleep-cover-ready" "$LOCK_DIR/sleep-cover-ready.pending" "$LOCK_DIR/native-epdc-mode" "$LOCK_DIR/native-epdc-mode.pending" "$LOCK_DIR/resume-native-epdc-mode" "$LOCK_DIR/resume-native-epdc-mode.pending" "$LOCK_DIR/native-portrait-orientation" "$LOCK_DIR/native-portrait-orientation.pending" "$LOCK_DIR/resume-native-portrait-orientation" "$LOCK_DIR/resume-native-portrait-orientation.pending" "$LOCK_DIR/native-output-capability" "$LOCK_DIR/native-output-capability.pending" "$LOCK_DIR/native-read-output" "$LOCK_DIR/pid" "$LOCK_DIR/nonce" "$LOCK_DIR/generation"
+    rmdir "$LOCK_DIR" 2>/dev/null || :
     exit "$saved_status"
 }
 
-interrupt_launcher() {
-    if [ "$STARTUP_SNAPSHOT_PENDING" -eq 1 ]; then
-        # Close the gate before cleanup, even if interrupted at the redirected
-        # gate write. The startup slot only runs after logging is established.
-        exec 7>&- 1>&5 2>&5
-    fi
-    exit "$1"
-}
-
 trap 'cleanup "$?"' 0
-trap 'interrupt_launcher 129' HUP
-trap 'interrupt_launcher 130' INT
-trap 'interrupt_launcher 143' TERM
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 command -v lipc-get-prop >/dev/null 2>&1 || fail 'Native display mode observation is required.'
 command -v setsid >/dev/null 2>&1 || fail 'Private native display observation requires setsid.'
 command -v usleep >/dev/null 2>&1 || fail 'Bounded native display observation requires usleep.'
-command -v dd >/dev/null 2>&1 || fail 'Bounded native display output requires dd.'
 command -v head >/dev/null 2>&1 && command -v tail >/dev/null 2>&1 && command -v stat >/dev/null 2>&1 || fail 'Bounded production logging requires head, tail, and stat.'
 LAUNCH_TOKEN=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 [ "${#LAUNCH_TOKEN}" -eq 32 ] || fail 'The launcher context token could not be generated.'
@@ -1805,11 +1468,9 @@ EVENT_FD_OPEN=1
 exec 4<>"$LOCK_DIR/power-control"
 CONTROL_FD_OPEN=1
 launch_observer
-logging_prepared=0
-if prepare_logging; then logging_prepared=1; fi
 observer_started=0
 if await_observer_owned; then observer_started=1; fi
-[ "$logging_prepared" -eq 1 ] && finish_logging || fail 'Production log preparation or bounded output setup failed.'
+start_logging || fail 'Production log preparation or bounded output setup failed.'
 [ "$observer_started" -eq 1 ] || fail 'Power event observer ownership could not be established.'
 launch_trace startup_logging_ready
 # The pure-Rust D-Bus power observer completes AddMatch subscription and probes
@@ -1818,13 +1479,12 @@ launch_trace startup_logging_ready
 wait_for_observer_settle || fail 'Power event subscription did not complete.'
 export BILICOMICS_HOME
 launch_trace startup_sample_begin
-if ! capture_native_epdc_mode startup || [ "$NATIVE_CAPTURE_STATUS" != known ]; then
+if ! capture_native_epdc_mode || [ "$NATIVE_CAPTURE_STATUS" != known ]; then
     fail 'The native display mode could not be read before startup.'
 fi
 launch_trace startup_sample_ready
 publish_native_epdc_mode native-epdc-mode || fail 'The startup display snapshot is unavailable.'
-# The startup snapshot receiver already published and verified the portrait sidecar.
-[ -f "$LOCK_DIR/native-portrait-orientation" ] && [ ! -L "$LOCK_DIR/native-portrait-orientation" ] || fail 'The startup portrait calibration is unavailable.'
+publish_native_portrait_orientation native-portrait-orientation || fail 'The startup portrait calibration is unavailable.'
 printf '%s\n' "_bilicomics_start_ready $APP_GENERATION $LAUNCH_TOKEN" >&4
 
 while IFS= read -r power_event <&3; do

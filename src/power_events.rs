@@ -150,10 +150,8 @@ pub struct SleepCoverContext(LaunchContext);
 
 impl SleepCoverContext {
     pub fn requested(&self) -> Result<Option<SleepCoverRequest>> {
-        self.0.records.ensure_current()?;
         let Some(request) = self.0.request(PowerEvent::Suspend) else { return Ok(None); };
         let requested = self.0.cover_requested(&request)?;
-        self.0.records.ensure_current()?;
         Ok(requested.then_some(SleepCoverRequest(request)))
     }
 }
@@ -220,18 +218,16 @@ impl LaunchContext {
         if ack.checkpoint_saved && ack.sleep_cover_presented && self.cover_requested(request)? {
             atomic_marker(&self.directory, "sleep-cover-ready", &format!("{}\n", request.line()))?;
         }
-        ensure!(self.request(request.event).as_ref() == Some(request), "The lifecycle request changed before acknowledgement");
         atomic_marker(&self.directory, "lifecycle-ack", &format!("{}:{}\n", request.line(),
             if ack.checkpoint_saved { "ok" } else { "checkpoint-error" }))
     }
 
     fn cover_requested(&self, request: &Request) -> Result<bool> {
-        if request.event != PowerEvent::Suspend || self.request(PowerEvent::Suspend).as_ref() != Some(request) {
+        if request.event != PowerEvent::Suspend {
             return Ok(false);
         }
         let Some(raw) = self.records.read_optional("sleep-cover-request")? else { return Ok(false); };
-        let matches = Request::parse(&raw).as_ref() == Some(request);
-        Ok(matches && self.request(PowerEvent::Suspend).as_ref() == Some(request))
+        Ok(Request::parse(&raw).as_ref() == Some(request))
     }
 }
 

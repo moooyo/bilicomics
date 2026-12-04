@@ -38,14 +38,6 @@ ORDINARY_INVOCATION = (
     LIFECYCLE_ENV + b'"$APP_DIR/bilicomics" --kindle --device "$PROFILE" --data-dir "$DATA_DIR" '
     b'>&6 2>&1 3>&- 4>&- 5>&- 6>&- &'
 )
-STARTUP_SNAPSHOT_INVOCATIONS = {
-    LIFECYCLE_ENV + b'"$APP_DIR/kindle-launcher-helper" --native-startup-snapshot owner "$PROFILE" "$$" '
-    b'"$startup_master_birth" "$NATIVE_READ_SEQUENCE" "$startup_begin_cs" '
-    b'</dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &',
-    LIFECYCLE_ENV + b'exec "$APP_DIR/kindle-launcher-helper" --native-startup-snapshot receive "$PROFILE" "$$" '
-    b'"$startup_master_birth" "$NATIVE_READ_SEQUENCE" "$startup_begin_cs" '
-    b'"$startup_owner_pid" "$startup_owner_birth" 0<&8 2>/dev/null 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-',
-}
 
 # Independently bind the builder's staged files to the selected source checkout.
 SOURCE_FILES = {
@@ -150,19 +142,11 @@ def stock_payload(name, data):
     elif name == LIBRARY_COVER:
         require(library_cover_has_expected_format(data), "The stock Library cover is not a 600 x 800 grayscale PNG")
     elif name == LAUNCHER:
-        # Only the exact startup helpers may accompany the unchanged UI line.
-        # Unfold their word-boundary continuations without normalizing the UI.
-        invocations = []
-        lines = iter(data.splitlines())
-        for line in lines:
-            command = line.lstrip()
-            if not command.startswith(LIFECYCLE_PREFIXES):
-                continue
-            invocation = command
-            while invocation.endswith(b" \\"):
-                invocation = invocation[:-1] + next(lines, b"").lstrip(b" \t")
-            if invocation not in STARTUP_SNAPSHOT_INVOCATIONS:
-                invocations.append(command)
+        invocations = [
+            line.lstrip()
+            for line in data.splitlines()
+            if line.lstrip().startswith(LIFECYCLE_PREFIXES)
+        ]
         require(invocations == [ORDINARY_INVOCATION],
                 "The canonical launcher does not use the ordinary application invocation")
     elif name == ALLOWLIST:

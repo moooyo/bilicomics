@@ -93,10 +93,10 @@ struct Arguments {
     #[arg(long)]
     lifecycle_trace: Option<PathBuf>,
     /// Record bounded diagnostic stage timing in a new private JSONL file.
-    #[arg(long, hide = true, conflicts_with_all = ["relay_power_events", "capture_native_display", "probe_native_portrait_framebuffer", "publish_native_portrait_orientation"])]
+    #[arg(long, hide = true, conflicts_with_all = ["relay_power_events", "capture_native_display", "probe_native_portrait_framebuffer"])]
     performance_trace: Option<PathBuf>,
     /// Record the first qualifying native Shelf draw and framebuffer submission.
-    #[arg(long, hide = true, requires = "kindle", conflicts_with_all = ["actions", "performance_trace", "relay_power_events", "capture_native_display", "probe_native_portrait_framebuffer", "publish_native_portrait_orientation"])]
+    #[arg(long, hide = true, requires = "kindle", conflicts_with_all = ["actions", "performance_trace", "relay_power_events", "capture_native_display", "probe_native_portrait_framebuffer"])]
     shelf_render_trace: Option<PathBuf>,
     /// Save the software startup State producer and receive clocks after a successful Shelf run.
     #[arg(long, hide = true, requires_all = ["kindle", "shelf_render_trace"], conflicts_with = "lifecycle_trace")]
@@ -113,14 +113,11 @@ struct Arguments {
     #[arg(long, hide = true)]
     relay_power_events: bool,
     /// Capture one owned native-state transaction without starting application services.
-    #[arg(long, hide = true, conflicts_with_all = ["relay_power_events", "probe_native_portrait_framebuffer", "publish_native_portrait_orientation"])]
+    #[arg(long, hide = true, conflicts_with_all = ["relay_power_events", "probe_native_portrait_framebuffer"])]
     capture_native_display: bool,
     /// Observe read-only portrait metadata inside the owning launcher's bounded group.
     #[arg(long, hide = true, conflicts_with = "relay_power_events")]
     probe_native_portrait_framebuffer: bool,
-    /// Publish one typed sidecar from the owning launcher's bounded read group.
-    #[arg(long, hide = true, conflicts_with_all = ["relay_power_events", "probe_native_portrait_framebuffer"])]
-    publish_native_portrait_orientation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -350,12 +347,6 @@ impl StartupWorkers {
 }
 
 fn main() -> std::process::ExitCode {
-    #[cfg(all(feature = "kindle", target_os = "linux"))]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--native-startup-snapshot")) {
-        // The four internal roles parse their entire, fixed argument list and
-        // never initialize the UI, diagnostics, or application services.
-        return bilicomics::native_presentation::run_native_startup_snapshot();
-    }
     runtime_wakeup::initialize_trace_clock();
     let result = run(Arguments::parse());
     bilicomics::performance::finish();
@@ -379,15 +370,6 @@ fn run(arguments: Arguments) -> Result<()> {
         let record = platform::capture_native_display_record(arguments.device)
             .context("Capture the owning launcher's native display state")?;
         println!("{record}");
-        return Ok(());
-    }
-    if let Some(value) = arguments.publish_native_portrait_orientation.as_deref() {
-        if !arguments.kindle || arguments.demo {
-            bail!("Native portrait publication requires an approved native launcher");
-        }
-        platform::publish_native_portrait_orientation(arguments.device, value)
-            .context("Publish the owning launcher's private portrait sidecar")?;
-        println!("PUBLISHED");
         return Ok(());
     }
     if arguments.probe_native_portrait_framebuffer {

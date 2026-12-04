@@ -9,10 +9,6 @@ use bilicomics::platform::{self, DeviceProfile};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    #[cfg(all(feature = "kindle", target_os = "linux"))]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--native-startup-snapshot")) {
-        return bilicomics::native_presentation::run_native_startup_snapshot();
-    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -36,13 +32,6 @@ fn run() -> Result<()> {
             let record = platform::capture_native_display_record(profile)
                 .context("Capture the owning launcher's native display state")?;
             println!("{record}");
-            Ok(())
-        }
-        [flag, value, rest @ ..] if flag == "--publish-native-portrait-orientation" => {
-            let profile = parse_kindle_device(rest)?;
-            platform::publish_native_portrait_orientation(profile, value)
-                .context("Publish the owning launcher's private portrait sidecar")?;
-            println!("PUBLISHED");
             Ok(())
         }
         [flag, rest @ ..] if flag == "--probe-native-portrait-framebuffer" => {
