@@ -99,22 +99,18 @@ class SpatialDitherPackageTests(unittest.TestCase):
 
     def test_the_full_package_checker_wires_notice_provenance_before_elf_checks(self):
         application = self.root / "bilicomics"
-        worker = self.root / "kindle-jpeg-worker"
         helper = self.root / "kindle-launcher-helper"
         application.write_bytes(b"Selected application fixture, never executed.\n")
-        worker.write_bytes(b"Selected JPEG worker fixture, never executed.\n")
         helper.write_bytes(b"Selected launcher helper fixture, never executed.\n")
         members = {name: b"Fixture placeholder.\n" for name in ALLOWED_FILES}
         members.update(self.notices)
         members["bilicomics/app/bilicomics"] = application.read_bytes()
-        members["bilicomics/app/kindle-jpeg-worker"] = worker.read_bytes()
         members["bilicomics/app/kindle-launcher-helper"] = helper.read_bytes()
         members["notices/spatial-dither/README.md"] = b"Replaced provenance with a recomputed ZIP manifest.\n"
         self.write_archive(members, with_manifest=True)
-        arguments = SimpleNamespace(archive=self.archive, binary=application, worker=worker, helper=helper,
+        arguments = SimpleNamespace(archive=self.archive, binary=application, helper=helper,
                                     app_root=self.source, output=self.root / "verification.json",
                                     expected_binary_sha256=hashlib.sha256(application.read_bytes()).hexdigest(),
-                                    expected_worker_sha256=hashlib.sha256(worker.read_bytes()).hexdigest(),
                                     expected_helper_sha256=hashlib.sha256(helper.read_bytes()).hexdigest(),
                                     expected_archive_sha256=None)
         # A missing production call must fail this test at a later unrelated

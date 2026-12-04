@@ -587,7 +587,7 @@ fn complete_sequential_jpeg_blocks_decode_to_the_declared_pixels() {
 }
 
 #[test]
-fn native_header_validation_checks_deferred_component_semantics_without_idct() {
+fn grayscale_jpeg_rejects_adobe_color_transform_markers() {
     let original = sequential_grayscale_jpeg(16, 16, &[0], None);
     let scan_start = jpeg_entropy_offset(&original) - 10;
     for transform in [0, 1, 255] {
@@ -595,11 +595,6 @@ fn native_header_validation_checks_deferred_component_semantics_without_idct() {
         append_jpeg_segment(&mut bytes, 0xee,
             &[b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, transform]);
         bytes.extend_from_slice(&original[scan_start..]);
-        let before = decode_attempt_count();
-        let error = jpeg::validated_header_dimensions(&bytes)
-            .expect_err("A grayscale frame cannot acquire an Adobe color transform");
-        assert_eq!(error.kind, IntegrityFailureKind::Unsupported);
-        assert_eq!(decode_attempt_count(), before, "Header policy must not run CPU IDCT");
         let software = rejected(&bytes, None);
         assert_eq!(software.kind, IntegrityFailureKind::Unsupported);
         assert!(software.encoding_evidence().is_none());

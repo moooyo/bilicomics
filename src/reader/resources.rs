@@ -14,7 +14,7 @@ use std::{
 
 use image::GrayImage;
 
-use super::{CPU_RESIZE_VERSION, CpuResizeKey, PROCESSED_SOURCE_VERSION, ProcessedSourceKey};
+use super::{CPU_RESIZE_VERSION, CpuResizeKey};
 
 use crate::image_integrity::{
     MAX_ENCODED_BYTES, MAX_SOURCE_PIXELS, VALIDATION_VERSION, ValidatedImage,
@@ -160,21 +160,18 @@ fn valid_source(proof: &ValidatedImage, source: &GrayImage) -> bool {
 
 #[derive(Clone, Debug, PartialEq)]
 enum ProcessedCacheKey {
-    Native(ProcessedSourceKey),
     CpuTriangle(CpuResizeKey),
 }
 
 impl ProcessedCacheKey {
     fn proof(&self) -> &ValidatedImage {
         match self {
-            Self::Native(key) => &key.proof,
             Self::CpuTriangle(key) => &key.proof,
         }
     }
 
     fn valid_source(&self, source: &GrayImage) -> bool {
         match self {
-            Self::Native(key) => valid_processed_source(key, source),
             Self::CpuTriangle(key) => valid_cpu_resized_source(key, source),
         }
     }
@@ -251,19 +248,6 @@ impl ProcessedSourceCache {
     }
 }
 
-fn valid_processed_source(key: &ProcessedSourceKey, source: &GrayImage) -> bool {
-    let pixels = u64::from(key.geometry.width) * u64::from(key.geometry.height);
-    key.version == PROCESSED_SOURCE_VERSION
-        && key.proof.validation_version() == VALIDATION_VERSION
-        && key.proof.format == image::ImageFormat::Jpeg
-        && key.proof.byte_len() > 0 && key.proof.byte_len() <= MAX_ENCODED_BYTES
-        && key.preparation.geometry(key.proof.width(), key.proof.height()) == Some(key.geometry)
-        && crate::native_media::qualified_geometry((key.proof.width(), key.proof.height()),
-            (key.geometry.width, key.geometry.height))
-        && source.dimensions() == (key.geometry.width, key.geometry.height)
-        && u64::try_from(source.as_raw().len()).ok() == Some(pixels)
-}
-
 fn valid_cpu_resized_source(key: &CpuResizeKey, source: &GrayImage) -> bool {
     let proof = &key.proof;
     let preparation = key.preparation;
@@ -320,15 +304,6 @@ impl ReaderResources {
     pub(crate) fn remove_digest(&self, digest: &str) -> usize {
         let sources = self.lock_sources().remove_digest(digest);
         sources + self.lock_processed().remove_digest(digest)
-    }
-
-    pub(super) fn processed_source(&self, key: &ProcessedSourceKey) -> Option<Arc<GrayImage>> {
-        self.lock_processed().lookup(|entry| matches!(entry,
-            ProcessedCacheKey::Native(retained) if retained == key))
-    }
-
-    pub(super) fn insert_processed_source(&self, key: ProcessedSourceKey, source: Arc<GrayImage>) -> bool {
-        self.lock_processed().insert(ProcessedCacheKey::Native(key), source)
     }
 
     /// Retain only complete Triangle output before final-frame pixel processing.
@@ -401,63 +376,15 @@ mod tests {
 
     fn cpu_key(proof: &ValidatedImage, viewport: Viewport) -> CpuResizeKey {
         let preparation = SourcePreparation { mode: DisplayMode::Page, fit: FitMode::Page,
-            rotation: 0, zoom_ratio: 1.0, viewport,
-            media_acceleration: crate::native_media::Acceleration::Off };
+            rotation: 0, zoom_ratio: 1.0, viewport };
         CpuResizeKey { proof: proof.clone(), preparation,
             geometry: super::super::fit_geometry(SourceRect::whole(proof.width(), proof.height()),
                 viewport, FitMode::Page, 1.0, None), version: CPU_RESIZE_VERSION }
     }
 
-    fn native_and_cpu_keys() -> (ProcessedSourceKey, CpuResizeKey, Arc<GrayImage>) {
-        let source = GrayImage::from_pixel(1920, 2560, Luma([102]));
-        let mut encoded = Cursor::new(Vec::new());
-        DynamicImage::ImageLuma8(source).write_to(&mut encoded, ImageFormat::Jpeg)
-            .expect("Encode a complete qualified synthetic JPEG");
-        let (proof, source) = decoded_source(&encoded.into_inner());
-        let mut cpu = cpu_key(&proof, Viewport::new(1860, 2480));
-        cpu.preparation.media_acceleration = crate::native_media::Acceleration::DecodeAndResize;
-        let native = ProcessedSourceKey { proof, preparation: cpu.preparation,
-            geometry: cpu.geometry, version: PROCESSED_SOURCE_VERSION };
-        (native, cpu, source)
-    }
-
-    #[test]
-    fn processed_namespaces_share_budget_without_cross_hits_and_invalidate_together() {
-        let (native, cpu, original) = native_and_cpu_keys();
-        let native_pixels = Arc::new(GrayImage::from_pixel(1860, 2480, Luma([51])));
-        let cpu_pixels = Arc::new(GrayImage::from_pixel(1860, 2480, Luma([119])));
-        let budget = native_pixels.as_raw().capacity() + cpu_pixels.as_raw().capacity();
-        let resources = ReaderResources::new(budget);
-        assert!(resources.insert_processed_source(native.clone(), native_pixels.clone()));
-        assert!(resources.cpu_resized_source(&cpu).is_none());
-        assert!(resources.insert_cpu_resized_source(cpu.clone(), cpu_pixels.clone()));
-        assert!(Arc::ptr_eq(&resources.processed_source(&native).unwrap(), &native_pixels));
-        assert!(Arc::ptr_eq(&resources.cpu_resized_source(&cpu).unwrap(), &cpu_pixels));
-        assert_eq!(resources.processed_cache_usage(), SourceCacheUsage {
-            entries: 2, retained_bytes: budget, byte_budget: budget });
-        assert!(resources.cached_source(&native.proof).is_none());
-
-        let mut other_policy = cpu.clone();
-        other_policy.preparation.media_acceleration = crate::native_media::Acceleration::Off;
-        assert!(resources.insert_cpu_resized_source(other_policy.clone(), cpu_pixels));
-        assert!(resources.processed_source(&native).is_none());
-        assert!(resources.cpu_resized_source(&cpu).is_some());
-        assert!(resources.cpu_resized_source(&other_policy).is_some());
-        assert_eq!(resources.processed_cache_usage().retained_bytes, budget);
-        assert!(resources.insert_processed_source(native.clone(), native_pixels));
-        assert!(resources.cpu_resized_source(&cpu).is_none());
-        assert!(resources.cpu_resized_source(&other_policy).is_some());
-        assert!(resources.insert_source(&native.proof, original));
-        assert_eq!(resources.remove_digest(native.proof.sha256()), 3);
-        assert!(resources.processed_source(&native).is_none());
-        assert!(resources.cpu_resized_source(&other_policy).is_none());
-        assert!(resources.cached_source(&native.proof).is_none());
-        assert_eq!(resources.processed_cache_usage().retained_bytes, 0);
-    }
-
     #[test]
     fn cpu_resizes_require_complete_proofs_and_the_exact_preparation_identity() {
-        let (first, _) = source(8, 8, 17);
+        let (first, original) = source(8, 8, 17);
         let (second, _) = source(8, 8, 34);
         let key = cpu_key(&first, Viewport::new(4, 4));
         let pixels = Arc::new(GrayImage::from_pixel(4, 4, Luma([85])));
@@ -468,16 +395,15 @@ mod tests {
         other.proof = second;
         assert!(resources.cpu_resized_source(&other).is_none());
         other = key.clone();
-        other.preparation.media_acceleration = crate::native_media::Acceleration::DecodeAndResize;
-        assert!(resources.cpu_resized_source(&other).is_none());
-        other = key.clone();
         other.version += 1;
         assert!(resources.cpu_resized_source(&other).is_none());
-        assert!(!resources.insert_cpu_resized_source(other, pixels.clone()));
-        let native = ProcessedSourceKey { proof: first, preparation: key.preparation,
-            geometry: key.geometry, version: PROCESSED_SOURCE_VERSION };
-        assert!(!resources.insert_processed_source(native, pixels));
+        assert!(!resources.insert_cpu_resized_source(other, pixels));
         assert_eq!(resources.processed_cache_usage().entries, 1);
+        assert!(resources.insert_source(&first, original));
+        assert_eq!(resources.remove_digest(first.sha256()), 2);
+        assert!(resources.cpu_resized_source(&key).is_none());
+        assert!(resources.cached_source(&first).is_none());
+        assert_eq!(resources.processed_cache_usage().retained_bytes, 0);
     }
 
     #[test]

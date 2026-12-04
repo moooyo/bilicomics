@@ -38,7 +38,6 @@ from verify_package import (ALLOWED_FILES, EXECUTABLE_FILES, FIXED_TIMESTAMP,
 
 
 APPLICATION = "bilicomics/app/bilicomics"
-JPEG_WORKER = "bilicomics/app/kindle-jpeg-worker"
 LAUNCHER_HELPER = "bilicomics/app/kindle-launcher-helper"
 LAUNCHER = "bilicomics/launch.sh"
 LIBRARY_COMMAND = b"exec sh /mnt/us/bilicomics/launch.sh --library"
@@ -108,7 +107,6 @@ class LibraryPackageFixture(unittest.TestCase):
                         (self.source / LIBRARY_ENTRY_REFERENCE / name).read_bytes()
                         for name in LIBRARY_ENTRY_NOTICES}
         self.application_bytes = arm_header_fixture(b"Selected application fixture.\n")
-        self.worker_bytes = arm_header_fixture(b"Selected JPEG worker fixture.\n")
         self.helper_bytes = arm_header_fixture(b"Selected launcher helper fixture.\n")
 
     def write_source(self, relative, content):
@@ -346,23 +344,19 @@ class LibraryFullPackageGuardTests(LibraryPackageFixture):
                 self.copy_source(reference + "/" + name)
             members.update({prefix + name: (self.source / reference / name).read_bytes() for name in notices})
         members[APPLICATION] = self.application_bytes
-        members[JPEG_WORKER] = self.worker_bytes
         members[LAUNCHER_HELPER] = self.helper_bytes
         members["bilicomics/data/device-allowlist"] = b"# No approved runtime pair.\n"
         return members
 
     def assert_full_checker_rejects(self, members, reason):
         application = self.root / "selected-application"
-        worker = self.root / "selected-worker"
         helper = self.root / "selected-helper"
         application.write_bytes(self.application_bytes)
-        worker.write_bytes(self.worker_bytes)
         helper.write_bytes(self.helper_bytes)
         self.write_archive(members, with_manifest=True)
-        arguments = SimpleNamespace(archive=self.archive, binary=application, worker=worker, helper=helper,
+        arguments = SimpleNamespace(archive=self.archive, binary=application, helper=helper,
                                     app_root=self.source, output=self.root / "verification.json",
                                     expected_binary_sha256=digest(self.application_bytes),
-                                    expected_worker_sha256=digest(self.worker_bytes),
                                     expected_helper_sha256=digest(self.helper_bytes),
                                     expected_archive_sha256=None)
         with patch("verify_package.subprocess.run", side_effect=AssertionError("Unexpected ELF-tool invocation")):
@@ -461,7 +455,6 @@ class LibraryEntryRebundleTests(LibraryPackageFixture):
     def base_members(self, names=LEGACY_ALLOWED_FILES):
         members = {name: ("Retained fixture: " + name + "\n").encode("utf-8") for name in names}
         members[APPLICATION] = self.application_bytes
-        members[JPEG_WORKER] = self.worker_bytes
         members[LAUNCHER_HELPER] = self.helper_bytes
         members["bilicomics/data/device-profile"] = b"scribe\n"
         members["bilicomics/data/device-allowlist"] = b"# No accepted firmware in a development bundle.\n"
@@ -472,7 +465,7 @@ class LibraryEntryRebundleTests(LibraryPackageFixture):
         return SimpleNamespace(
             source_root=self.source, base_archive=self.base_archive,
             expected_base_archive_sha256=digest(self.base_archive.read_bytes()),
-            expected_binary_sha256=digest(self.application_bytes), expected_worker_sha256=digest(self.worker_bytes),
+            expected_binary_sha256=digest(self.application_bytes),
             binary_source_manifest=self.binary_manifest,
             expected_binary_source_manifest_sha256=digest(self.binary_manifest.read_bytes()),
             output=self.archive, provenance_output=self.root / "rebundle.json",
@@ -486,12 +479,11 @@ class LibraryEntryRebundleTests(LibraryPackageFixture):
         finally:
             os.umask(previous_umask)
 
-    def selected_base_entries(self, members, expected_worker=None, modes=None, sidecar=None):
+    def selected_base_entries(self, members, modes=None, sidecar=None):
         generated = self.write_archive(members, path=self.base_archive, modes=modes)
         with self.base_archive.open("rb") as stream:
             return base_entries(stream, generated if sidecar is None else sidecar,
-                                digest(self.application_bytes),
-                                digest(self.worker_bytes) if expected_worker is None else expected_worker)
+                                digest(self.application_bytes))
 
     def assert_refreshed_package(self, members, schema):
         arguments = self.arguments(members, modes={"README.md": 0o640})
@@ -525,7 +517,6 @@ class LibraryEntryRebundleTests(LibraryPackageFixture):
         self.assertEqual(report["retained_entries_byte_identical"],
                          sum(output[name] == value for name, value in members.items()))
         self.assertEqual(report["arm_binary_sha256"], digest(self.application_bytes))
-        self.assertEqual(report["jpeg_worker_sha256"], digest(self.worker_bytes))
         self.assertIs(report["existing_entry_modes_and_timestamps_preserved"], True)
         self.assertIs(report["build_performed"], False)
         self.assertIs(report["arm_binary_executed"], False)
@@ -560,22 +551,6 @@ class LibraryEntryRebundleTests(LibraryPackageFixture):
         sidecar = self.write_archive(self.base_members(), path=self.base_archive)
         with self.assertRaisesRegex(ValueError, "base archive has duplicate, missing, or unexpected entries"):
             self.selected_base_entries(self.base_members(ALLOWED_FILES), sidecar=sidecar)
-
-    def test_worker_digest_is_independent_of_the_selected_application(self):
-        members = self.base_members()
-        members[JPEG_WORKER] = arm_header_fixture(b"Replacement JPEG worker.\n")
-        with self.assertRaisesRegex(ValueError, "embedded JPEG worker differs from the selected ARM digest"):
-            self.selected_base_entries(members)
-
-    def test_selected_worker_digest_does_not_bypass_its_arm_header_guard(self):
-        members = self.base_members()
-        members[JPEG_WORKER] = arm_header_fixture(b"Non-ARM worker fixture.\n", machine=62)
-        with self.assertRaisesRegex(ValueError, "embedded JPEG worker is not ARM"):
-            self.selected_base_entries(members, expected_worker=digest(members[JPEG_WORKER]))
-
-    def test_worker_must_retain_executable_permission_in_the_base_package(self):
-        with self.assertRaisesRegex(ValueError, "base executable mode is not 0755"):
-            self.selected_base_entries(self.base_members(), modes={JPEG_WORKER: 0o644})
 
     def test_binary_build_manifest_requires_its_independently_selected_digest(self):
         arguments = self.arguments(self.base_members())

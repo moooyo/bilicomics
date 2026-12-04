@@ -28,7 +28,6 @@ LEGACY_ALLOWED_FILES = frozenset({
     "README.md",
     "THIRD_PARTY_NOTICES.md",
     "bilicomics/app/bilicomics",
-    "bilicomics/app/kindle-jpeg-worker",
     "bilicomics/app/kindle-launcher-helper",
     "bilicomics/launch.sh",
     "bilicomics/data/device-allowlist",
@@ -59,9 +58,6 @@ LEGACY_ALLOWED_FILES = frozenset({
     "notices/image-triangle/LICENSE-APACHE",
     "notices/image-triangle/README.md",
     "notices/image-triangle/SHA256SUMS",
-    "notices/aidoku-native-media/LICENSE-GPL-3.0-or-later",
-    "notices/aidoku-native-media/README.md",
-    "notices/aidoku-native-media/UPSTREAM_FILES.json",
     "notices/spatial-dither/LICENSE.AIDOKU",
     "notices/spatial-dither/README.md",
     "notices/spatial-dither/UPSTREAM_FILES.json",
@@ -101,7 +97,7 @@ LIBRARY_ENTRY_SOURCES = {
 ALLOWED_FILES = LEGACY_ALLOWED_FILES | {LIBRARY_DOCUMENT, LIBRARY_COVER} | {
     LIBRARY_ENTRY_PREFIX + name for name in LIBRARY_ENTRY_NOTICES
 }
-EXECUTABLE_FILES = {"bilicomics/app/bilicomics", "bilicomics/app/kindle-jpeg-worker",
+EXECUTABLE_FILES = {"bilicomics/app/bilicomics",
                     "bilicomics/app/kindle-launcher-helper",
                     "bilicomics/launch.sh", LIBRARY_DOCUMENT}
 FIXED_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
@@ -419,21 +415,17 @@ def check_library_launcher(archive, app_root, report):
 def check_package(args, report):
     archive_path = args.archive.resolve(strict=True)
     binary = args.binary.resolve(strict=True)
-    worker = (args.worker or binary.with_name("kindle-jpeg-worker")).resolve(strict=True)
     helper = (getattr(args, "helper", None) or binary.with_name("kindle-launcher-helper")).resolve(strict=True)
     app_root = args.app_root.resolve(strict=True)
     manifest_path = archive_path.with_suffix(".manifest.json")
     require(app_root.is_dir(), "The application source root is not a directory")
-    require(archive_path.is_file() and binary.is_file() and worker.is_file() and helper.is_file(),
-            "The archive, application, JPEG worker, and launcher helper must be regular files")
+    require(archive_path.is_file() and binary.is_file() and helper.is_file(),
+            "The archive, application, and launcher helper must be regular files")
     require(manifest_path.is_file() and not manifest_path.is_symlink(), "The archive manifest is unavailable or is a symlink")
     binary_digest = sha256(binary)
-    worker_digest = sha256(worker)
     helper_digest = sha256(helper)
     archive_digest = sha256(archive_path)
     require(binary_digest == args.expected_binary_sha256.lower(), "The ARM binary SHA-256 differs from the selected input")
-    if args.expected_worker_sha256:
-        require(worker_digest == args.expected_worker_sha256.lower(), "The JPEG worker SHA-256 differs from the selected input")
     expected_helper = getattr(args, "expected_helper_sha256", None)
     if expected_helper:
         require(helper_digest == expected_helper.lower(), "The launcher helper SHA-256 differs from the selected input")
@@ -448,16 +440,12 @@ def check_package(args, report):
         "binary": str(binary),
         "binary_bytes": binary.stat().st_size,
         "binary_sha256": binary_digest,
-        "worker": str(worker),
-        "worker_bytes": worker.stat().st_size,
-        "worker_sha256": worker_digest,
         "helper": str(helper),
         "helper_bytes": helper.stat().st_size,
         "helper_sha256": helper_digest,
         "app_root": str(app_root),
     }
     record(report, "selected_input_digests", archive_digest_explicitly_selected=bool(args.expected_archive_sha256),
-           worker_digest_explicitly_selected=bool(args.expected_worker_sha256),
            helper_digest_explicitly_selected=bool(expected_helper))
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -500,11 +488,6 @@ def check_package(args, report):
         require(len(embedded) == binary.stat().st_size and hashlib.sha256(embedded).hexdigest() == binary_digest,
                 "The packaged executable differs from the selected ARM binary")
         record(report, "packaged_binary_matches_selected_binary")
-        embedded_worker = archive.read("bilicomics/app/kindle-jpeg-worker")
-        require(len(embedded_worker) == worker.stat().st_size
-                and hashlib.sha256(embedded_worker).hexdigest() == worker_digest,
-                "The packaged JPEG worker differs from the selected ARM binary")
-        record(report, "packaged_jpeg_worker_matches_selected_binary")
         embedded_helper = archive.read("bilicomics/app/kindle-launcher-helper")
         require(len(embedded_helper) == helper.stat().st_size
                 and hashlib.sha256(embedded_helper).hexdigest() == helper_digest,
@@ -553,16 +536,8 @@ def check_package(args, report):
                     f"A retained Triangle resize notice differs from the selected source: {name}")
         record(report, "triangle_resize_notice_provenance", retained_files=list(triangle_notices))
 
-        media_notices = ("LICENSE-GPL-3.0-or-later", "README.md", "UPSTREAM_FILES.json")
-        for name in media_notices:
-            require(archive.read("notices/aidoku-native-media/" + name)
-                    == (app_root / "vendor/aidoku-native-media" / name).read_bytes(),
-                    f"A retained native-media notice differs from the selected source: {name}")
-        record(report, "native_media_notice_provenance", retained_files=list(media_notices))
-
     for role, executable, suffix in (
         ("", binary, ".readelf.txt"),
-        ("jpeg_worker_", worker, ".worker.readelf.txt"),
         ("launcher_helper_", helper, ".helper.readelf.txt"),
     ):
         with executable.open("rb") as stream:
@@ -600,16 +575,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--worker", type=Path, help="Default: kindle-jpeg-worker beside --binary")
     parser.add_argument("--helper", type=Path, help="Default: kindle-launcher-helper beside --binary")
     parser.add_argument("--app-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="A new JSON evidence file")
     parser.add_argument("--expected-binary-sha256", required=True)
-    parser.add_argument("--expected-worker-sha256")
     parser.add_argument("--expected-helper-sha256")
     parser.add_argument("--expected-archive-sha256")
     args = parser.parse_args()
-    for name in ("expected_binary_sha256", "expected_archive_sha256", "expected_worker_sha256", "expected_helper_sha256"):
+    for name in ("expected_binary_sha256", "expected_archive_sha256", "expected_helper_sha256"):
         value = getattr(args, name)
         if value is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", value):
             parser.error(f"--{name.replace('_', '-')} must be a SHA-256 hex digest")
@@ -617,7 +590,6 @@ def main():
     args.output = args.output.resolve()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if any(path.exists() for path in (args.output, args.output.with_suffix(".readelf.txt"),
-                                      args.output.with_suffix(".worker.readelf.txt"),
                                       args.output.with_suffix(".helper.readelf.txt"))):
         parser.error("The evidence paths already exist; select a new output file")
     report = {

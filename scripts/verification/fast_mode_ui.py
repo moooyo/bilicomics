@@ -23,7 +23,6 @@ import traceback
 
 from capture_uiux_baseline import SCALE, Session, write_json
 from harness_signals import install_interruption_handlers
-from native_media_settings import verify_source
 from pointer_v2 import INPUT_DELIVERY_PROTOCOL, Pointer
 from ui_refinement import PROFILES
 
@@ -55,6 +54,32 @@ def require(value, message):
 
 def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verify_source(arguments):
+    manifest = arguments.source_manifest.read_bytes()
+    require(hashlib.sha256(manifest).hexdigest() == arguments.source_fingerprint,
+            "The selected source manifest differs from its fingerprint")
+    identities = []
+    for line in manifest.decode("utf-8").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
+        require(match is not None, "The source manifest contains an invalid entry")
+        digest, relative = match.groups()
+        name = Path(relative)
+        require(not name.is_absolute() and ".." not in name.parts and "\\" not in relative,
+                "A source input escapes the selected source root")
+        path = arguments.source_root / name
+        require(not path.is_symlink() and path.resolve(strict=True).is_relative_to(arguments.source_root)
+                and path.is_file(), "A source input is not a contained regular file: " + relative)
+        require(hashlib.sha256(path.read_bytes()).hexdigest() == digest,
+                "A selected source input changed: " + relative)
+        identities.append(relative)
+    require(identities and len(set(identities)) == len(identities),
+            "The source manifest is empty or contains duplicate inputs")
+    return {"base_commit": arguments.source_commit,
+            "source_fingerprint": arguments.source_fingerprint,
+            "source_manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+            "source_input_count": len(identities), "worktree_clean_claimed": False}
 
 
 def rgb(path):
@@ -763,7 +788,7 @@ def main():
               "harness_sha256": sha256(Path(__file__)),
               "harness_dependencies": {name: sha256(Path(__file__).with_name(name)) for name in
                                        ("capture_uiux_baseline.py", "pointer_v2.py", "ui_refinement.py",
-                                        "harness_signals.py", "native_media_settings.py")},
+                                        "harness_signals.py")},
               "capture_host": "test-env", "scale_factor": SCALE, "input_protocol": INPUT_DELIVERY_PROTOCOL,
               "visual_review_status": "pending", "expected_capture_count": 10 * len(profiles),
               "scope": "Real XTest settings, persistence, complete quiet binary pages and desktop idle stability",

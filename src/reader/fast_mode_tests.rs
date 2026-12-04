@@ -206,22 +206,18 @@ fn normal_fast_normal_reuses_the_original_gray8_proof_pixels_and_cache_allocatio
 
 #[test]
 fn source_preparation_identity_is_shared_before_the_output_mode_is_applied() {
-    for media_acceleration in [crate::native_media::Acceleration::Off,
-        crate::native_media::Acceleration::DecodeAndResize]
-    {
-        for fit in [FitMode::Original, FitMode::Page, FitMode::Height, FitMode::Width] {
-            let normal = ReaderCore::new(index(80, 120), ReaderSettings {
-                fit, media_acceleration, landscape_spread: false, ..Default::default()
-            }).unwrap();
-            let mut fast = normal.clone();
-            let mut settings = fast.settings().clone();
-            settings.fast_mode = true;
-            fast.update_settings(settings).unwrap();
-            assert_ne!(normal.settings(), fast.settings());
-            for viewport in [Viewport::new(64, 80), Viewport::new(32, 48)] {
-                assert_eq!(normal.source_preparation(viewport), fast.source_preparation(viewport),
-                    "Gray8 preparation and processed-source keys must not depend on binary output");
-            }
+    for fit in [FitMode::Original, FitMode::Page, FitMode::Height, FitMode::Width] {
+        let normal = ReaderCore::new(index(80, 120), ReaderSettings {
+            fit, landscape_spread: false, ..Default::default()
+        }).unwrap();
+        let mut fast = normal.clone();
+        let mut settings = fast.settings().clone();
+        settings.fast_mode = true;
+        fast.update_settings(settings).unwrap();
+        assert_ne!(normal.settings(), fast.settings());
+        for viewport in [Viewport::new(64, 80), Viewport::new(32, 48)] {
+            assert_eq!(normal.source_preparation(viewport), fast.source_preparation(viewport),
+                "Gray8 preparation and processed-source keys must not depend on binary output");
         }
     }
 }

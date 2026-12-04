@@ -76,8 +76,6 @@ fn cold_and_warm_sealed_resize_preserve_exact_frame_and_anchor() {
         assert_eq!(reader.anchor(123), anchor);
         assert_eq!(profile.cpu_resize_cache_hits, u32::from(warm));
         assert_eq!(profile.cpu_resize_cache_inserts, u32::from(!warm));
-        assert_eq!(profile.processed_source_hits, 0);
-        assert_eq!(profile.native_sources, 0);
         assert_complete(&profile, "software_resize_cache_lookup");
         assert_complete(&profile, "canvas");
         assert_eq!(profile.stages.contains_key("resize"), !warm);
@@ -110,7 +108,6 @@ fn output_algorithms_share_only_the_undithered_resize() {
         assert_frame(&actual, &expected);
         assert_eq!(reader.anchor(0), reference.anchor(0));
         assert_eq!(profile.cpu_resize_cache_hits, u32::from(index != 0));
-        assert_eq!(profile.processed_source_hits, 0);
         assert_complete(&profile, "canvas");
         assert_eq!(resources.processed_cache_usage().entries, 1);
         assert!(!outputs.contains(&actual.rgba), "Final algorithms must not reuse one another's output");
@@ -121,7 +118,7 @@ fn output_algorithms_share_only_the_undithered_resize() {
 }
 
 #[test]
-fn current_content_proof_viewport_and_media_policy_separate_resize_entries() {
+fn current_content_proof_and_viewport_separate_resize_entries() {
     let input = fixture(113, 157);
     let resources = ReaderResources::new(1024 * 1024);
     let original = load_validated_source_with_resources(&input.path, &resources).unwrap();
@@ -134,12 +131,11 @@ fn current_content_proof_viewport_and_media_policy_separate_resize_entries() {
     // snapshot, and this renderer does not reopen paths or fabricate new proofs.
     let replacement = load_validated_source_with_resources(&input.path, &resources).unwrap();
     assert_ne!(original.proof(), replacement.proof());
-    for (source, viewport, policy) in [
-        (&replacement, viewport, crate::native_media::Acceleration::Off),
-        (&original, Viewport::new(85, 111), crate::native_media::Acceleration::Off),
-        (&original, viewport, crate::native_media::Acceleration::DecodeAndResize),
+    for (source, viewport) in [
+        (&replacement, viewport),
+        (&original, Viewport::new(85, 111)),
     ] {
-        let settings = ReaderSettings { media_acceleration: policy, ..settings() };
+        let settings = settings();
         let mut reference = core(source, settings.clone());
         let expected = render(&mut reference, source, viewport, &ReaderResources::new(0),
             &RenderCancellation::never(), &mut ReaderPreparationProfile::default()).unwrap();
@@ -150,7 +146,7 @@ fn current_content_proof_viewport_and_media_policy_separate_resize_entries() {
         assert_eq!(profile.cpu_resize_cache_hits, 0);
         assert_complete(&profile, "resize");
     }
-    assert_eq!(resources.processed_cache_usage().entries, 4);
+    assert_eq!(resources.processed_cache_usage().entries, 3);
 }
 
 #[test]

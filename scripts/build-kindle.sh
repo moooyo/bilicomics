@@ -41,13 +41,11 @@ mkdir -p "$STAGING/bilicomics/app" "$STAGING/bilicomics/assets/fonts" "$STAGING/
 mkdir -p "$STAGING/notices/backend" "$STAGING/notices/fonts" "$STAGING/notices/pinyin" "$STAGING/notices/protocol"
 mkdir -p "$STAGING/notices/jpeg"
 mkdir -p "$STAGING/notices/image-triangle"
-mkdir -p "$STAGING/notices/aidoku-native-media"
 mkdir -p "$STAGING/notices/spatial-dither"
 mkdir -p "$STAGING/notices/aidoku-startup"
 mkdir -p "$STAGING/notices/aidoku-startup-sequence"
 mkdir -p "$STAGING/notices/aidoku-native-library-entry"
 cp "$RELEASE/bilicomics" "$STAGING/bilicomics/app/bilicomics"
-cp "$RELEASE/kindle-jpeg-worker" "$STAGING/bilicomics/app/kindle-jpeg-worker"
 cp "$RELEASE/kindle-launcher-helper" "$STAGING/bilicomics/app/kindle-launcher-helper"
 cp packaging/kindle/launch.sh "$STAGING/bilicomics/launch.sh"
 install -m 644 packaging/kindle/bilicomics-library-cover.png "$STAGING/bilicomics/assets/bilicomics-library-cover.png"
@@ -75,8 +73,6 @@ cp vendor/zune-jpeg/LICENSE-APACHE vendor/zune-jpeg/LICENSE-MIT vendor/zune-jpeg
 cp vendor/zune-jpeg/patches/0001-strict-entropy-completeness.patch "$STAGING/notices/jpeg/"
 cp vendor/image-triangle-reference-0.25.10/LICENSE-MIT vendor/image-triangle-reference-0.25.10/LICENSE-APACHE \
     vendor/image-triangle-reference-0.25.10/README.md vendor/image-triangle-reference-0.25.10/SHA256SUMS "$STAGING/notices/image-triangle/"
-cp vendor/aidoku-native-media/LICENSE-GPL-3.0-or-later vendor/aidoku-native-media/README.md \
-    vendor/aidoku-native-media/UPSTREAM_FILES.json "$STAGING/notices/aidoku-native-media/"
 # Retain original source/license records without staging research images or code.
 cp docs/research/aidoku-spatial-dither-20261116/LICENSE.AIDOKU \
     docs/research/aidoku-spatial-dither-20261116/README.md \
@@ -90,7 +86,7 @@ cp docs/research/aidoku-startup-sequence-20261117/LICENSE.AIDOKU \
 cp docs/research/aidoku-native-library-entry-20261117/LICENSE.AIDOKU \
     docs/research/aidoku-native-library-entry-20261117/README.md \
     docs/research/aidoku-native-library-entry-20261117/UPSTREAM_FILES.json "$STAGING/notices/aidoku-native-library-entry/"
-chmod 755 "$STAGING/bilicomics/app/bilicomics" "$STAGING/bilicomics/app/kindle-jpeg-worker" "$STAGING/bilicomics/app/kindle-launcher-helper" "$STAGING/bilicomics/launch.sh" \
+chmod 755 "$STAGING/bilicomics/app/bilicomics" "$STAGING/bilicomics/app/kindle-launcher-helper" "$STAGING/bilicomics/launch.sh" \
     "$STAGING/documents/bilicomics.sh"
 PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGING" "$ARCHIVE" "$MODE" <<'PY'
 import json

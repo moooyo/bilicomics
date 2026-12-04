@@ -10,7 +10,6 @@ A development bundle should stage this layout beneath the Kindle USB storage roo
 documents/bilicomics.sh
 bilicomics/launch.sh
 bilicomics/app/bilicomics
-bilicomics/app/kindle-jpeg-worker
 bilicomics/app/kindle-launcher-helper
 bilicomics/assets/bilicomics-library-cover.png
 bilicomics/assets/fonts/
@@ -27,7 +26,7 @@ Install the cover before copying or updating the document so that the native Scr
 
 The 2026-11-17 read-only inventory found neither `/mnt/us/documents/bilicomics.sh` nor `/mnt/us/documents/BiliComics.sh`, no index row for either path, and no canonical BiliComics application, JPEG worker or launcher. The lowercase path is therefore the source-defined new-installation entry, not preservation of an existing device title or cover. A temporary physical qualification must use the same formal document and metadata for both admission variants and restore the original absent state afterward. Package creation does not authorize permanent device installation.
 
-The application and JPEG worker must be the selected Linux ARM Kindle builds, rather than Windows or desktop executables. The reference build target is `armv7-unknown-linux-musleabihf`; target buildability and device acceptance must be established separately for this application.
+The application and launcher helper must be the selected Linux ARM Kindle builds, rather than Windows or desktop executables. The reference build target is `armv7-unknown-linux-musleabihf`; target buildability and device acceptance must be established separately for this application.
 
 Executables belong under `bilicomics/app/`; the canonical launcher belongs under `bilicomics/`; retained source and resource notices belong under `notices/`. Catalog metadata, downloads, cached pages and covers, the account session, logs and device configuration remain under `/mnt/us/bilicomics/data/` for a normal installation. Updates preserve this directory; the archive's commented allowlist and default reference profile are for a new installation, not replacements for an operator's configuration. Never include credentials, downloaded comics, operator logs or device-specific acceptance configuration in a development archive.
 
@@ -99,7 +98,7 @@ The event FIFO remains responsive while acknowledgements and native unlock check
 
 `manifest.draft.json` uses a provisional independent package identity and the reference KPM manifest shape. Its `kindlehf` platform label is packaging metadata, not a device compatibility result. This directory does not create, publish, or verify a release package, update channel, or application license.
 
-An entry-only delivery may reuse an already qualified application and JPEG worker without rebuilding Rust. `scripts/verification/rebundle_launcher.py` requires the exact base archive, application, worker and original binary-source-manifest digests. It accepts either the complete frozen pre-Library file set or the complete current set, never a partial hybrid. Only the canonical launcher, this README, the top-level third-party notice, the one document, its cover, and its three entry-provenance notices come from the selected current source. Existing member permissions/timestamps and all other payload bytes are retained. The new archive and sidecar must then pass `verify_package.py` against those same selected binaries; rebuilding or successful repackaging alone does not establish device behavior.
+An entry-only delivery may reuse an already qualified application binary without rebuilding Rust. `scripts/verification/rebundle_launcher.py` requires the exact base archive, application and original binary-source-manifest digests. It accepts either the complete frozen pre-Library file set or the complete current set, never a partial hybrid. Only the canonical launcher, this README, the top-level third-party notice, the one document, its cover, and its three entry-provenance notices come from the selected current source. Existing member permissions/timestamps and all other payload bytes are retained. The new archive and sidecar must then pass `verify_package.py` against those same selected binaries; rebuilding or successful repackaging alone does not establish device behavior.
 
 The retained entry-lifetime source and original license are documented in [the Aidoku implementation reference](../../docs/research/aidoku-native-library-entry-20261117/README.md). Its package notice group contains only the original license, provenance manifest and reference README. Prototype handlers, research evidence and upstream timing numbers are not BiliComics package inputs or acceptance results.
 

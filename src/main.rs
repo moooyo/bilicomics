@@ -316,7 +316,7 @@ impl StartupWorkers {
                     self.delay_ms, self.cancelled.clone(), self.sender.clone(), self.wake.clone(),
                     self.trace_path.is_some(), covers.clone(), self.primary_fonts_only);
             } else {
-                start_startup_workers(&self.handle, self.options.clone(), self.native,
+                start_startup_workers(&self.handle, self.options.clone(),
                     self.delay_ms, self.cancelled.clone(), self.sender.clone(), self.wake.clone(),
                     self.trace_path.is_some());
             }
@@ -1383,7 +1383,6 @@ fn start_startup_font_worker(
 fn start_startup_workers(
     handle: &tokio::runtime::Handle,
     options: AppOptions,
-    native: bool,
     delay_ms: u64,
     cancelled: Arc<AtomicBool>,
     sender: mpsc::Sender<StartupEvent>,
@@ -1407,9 +1406,6 @@ fn start_startup_workers(
             publish_startup(&state_sender, &state_wake,
                 StartupEvent::Stage("state_prepare_begin", trace_moment()))?;
         }
-        let probe = startup_profile::span("jpeg_capability");
-        let availability = bilicomics::native_media::initialize(native);
-        startup_profile::finish(probe, availability.reason());
         if cancelled.load(Ordering::Acquire) { return Ok(()); }
         let prepared = App::prepare(options)?;
         if cancelled.load(Ordering::Acquire) { return Ok(()); }
@@ -1495,18 +1491,11 @@ fn start_overlapped_startup_workers(
             };
             if metadata.starts_on_shelf() {
                 // Shelf placeholders qualify for first-frame readiness; cached
-                // covers and native JPEG probing run asynchronously after render.
+                // covers decode asynchronously after render.
                 Some(metadata.into_prepared_without_covers())
             } else {
-                let jpeg_cancelled = cancelled.clone();
-                let jpeg_worker = completion_handle.spawn_blocking(move || {
-                    if jpeg_cancelled.load(Ordering::Acquire) { return; }
-                    let probe = startup_profile::span("jpeg_capability");
-                    let availability = bilicomics::native_media::initialize(native);
-                    startup_profile::finish(probe, availability.reason());
-                });
                 let metadata_ready = tokio::spawn(async move { Ok(Some(metadata)) });
-                let result = complete_after_cover_admission(&completion_handle, metadata_ready, covers,
+                complete_after_cover_admission(&completion_handle, metadata_ready, covers,
                     cancelled.clone(), |metadata| {
                         bilicomics::performance::startup("state_cover_worker_begin", &());
                         let measured = bilicomics::performance::enabled().then(bilicomics::performance::Span::start);
@@ -1517,19 +1506,10 @@ fn start_overlapped_startup_workers(
                             }));
                         }
                         result
-                    }).await?;
-                let _ = jpeg_worker.await;
-                result
+                    }).await?
             }
         } else {
-            let jpeg_cancelled = cancelled.clone();
-            let jpeg_worker = completion_handle.spawn_blocking(move || {
-                if jpeg_cancelled.load(Ordering::Acquire) { return; }
-                let probe = startup_profile::span("jpeg_capability");
-                let availability = bilicomics::native_media::initialize(native);
-                startup_profile::finish(probe, availability.reason());
-            });
-            let result = complete_after_cover_admission(&completion_handle, metadata_worker, covers,
+            complete_after_cover_admission(&completion_handle, metadata_worker, covers,
                 cancelled.clone(), |metadata| {
                     bilicomics::performance::startup("state_cover_worker_begin", &());
                     let measured = bilicomics::performance::enabled().then(bilicomics::performance::Span::start);
@@ -1540,9 +1520,7 @@ fn start_overlapped_startup_workers(
                         }));
                     }
                     result
-                }).await?;
-            let _ = jpeg_worker.await;
-            result
+                }).await?
         };
         let Some(prepared) = prepared else { return Ok(()); };
         if cancelled.load(Ordering::Acquire) { return Ok(()); }
@@ -1821,12 +1799,6 @@ fn ui_state(ui: &AppWindow) -> serde_json::Value {
             "dither": ui.global::<AccountModel>().get_dither(),
             "dither_method": ui.global::<AccountModel>().get_dither_method().as_str(),
             "dither_note": ui.global::<AccountModel>().get_dither_note().as_str(),
-            "media_acceleration": {
-                "requested": ui.global::<AccountModel>().get_jpeg_acceleration(),
-                "available": ui.global::<AccountModel>().get_jpeg_acceleration_available(),
-                "reason": bilicomics::native_media::availability().reason(),
-                "note": ui.global::<AccountModel>().get_jpeg_acceleration_note().as_str(),
-            },
     });
     let catalog_state = serde_json::json!({
             "shelf_view": catalog.get_shelf_view().as_str(), "shelf_menu": catalog.get_shelf_menu_open(),
@@ -1867,9 +1839,6 @@ fn ui_state(ui: &AppWindow) -> serde_json::Value {
             "dither": reader.get_dither(),
             "dither_method": reader.get_dither_method().as_str(),
             "dither_note": reader.get_dither_note().as_str(),
-            "jpeg_acceleration": reader.get_jpeg_acceleration(),
-            "jpeg_acceleration_available": reader.get_jpeg_acceleration_available(),
-            "jpeg_acceleration_note": reader.get_jpeg_acceleration_note().as_str(),
             "chapter_page": reader.get_chapter_page(), "chapter_pages": reader.get_chapter_pages(),
             "chapter_filter": reader.get_chapter_filter().as_str(),
             "chapter_descending": reader.get_chapter_descending(),
@@ -1890,7 +1859,6 @@ fn ui_state(ui: &AppWindow) -> serde_json::Value {
         "route": shell.get_route().as_str(), "toast": shell.get_toast().as_str(),
         "online": shell.get_online(), "download_badge": shell.get_pending(),
         "sleep_cover_visible": ui.global::<SleepScreenModel>().get_active(),
-        "native_media": bilicomics::native_media::statistics(),
         "account": account_state, "catalog": catalog_state, "downloads": download_state,
         "reader": reader_state, "auth": auth_state, "purchase": purchase_state,
     })

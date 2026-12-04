@@ -265,8 +265,6 @@ async fn disabled_legacy_preferences_stay_off_after_app_store_restart() -> Resul
 async fn three_choices_round_trip_both_preferences_and_off_restores_the_last_method() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut fixture = fixture(directory.path(), tokio::runtime::Handle::current(), false)?;
-    fixture.app.preferences.jpeg_acceleration = true;
-    fixture.app.reading.as_mut().unwrap().saved.jpeg_acceleration = true;
     for (command, enabled, remembered, effective) in [
         ("dither-method:floyd_steinberg", true, "floyd_steinberg", SpatialDither::FloydSteinberg),
         ("dither-method:off", false, "floyd_steinberg", SpatialDither::Off),
@@ -279,7 +277,6 @@ async fn three_choices_round_trip_both_preferences_and_off_restores_the_last_met
         assert_eq!((global.dither, saved.dither), (enabled, enabled));
         assert_eq!(global.dither_method, remembered);
         assert_eq!(saved.dither_method, remembered);
-        assert!(global.jpeg_acceleration && saved.jpeg_acceleration);
         assert_eq!((global.every.as_str(), saved.every.as_str()), ("6", "6"));
         let pixels = import_target(&mut fixture)?;
         assert_palette(&pixels);

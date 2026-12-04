@@ -26,8 +26,7 @@ import uuid
 PHASES = ("core", "defaults", "pointer", "reader", "guest", "startup", "lifecycle", "launcher", "package")
 SOURCE_TREES = ("assets", "src", "ui", "vendor", "tests",
                 "docs/research/aidoku-spatial-dither-20261116")
-ROOT_INPUTS = ("Cargo.toml", "Cargo.lock", "build.rs", ".cargo/config.toml",
-               "scripts/native-codec-probe.c", "scripts/native-codec-bench.h")
+ROOT_INPUTS = ("Cargo.toml", "Cargo.lock", "build.rs", ".cargo/config.toml")
 PIPELINE_TREES = ("scripts", "packaging")
 LIFECYCLE_KEYS = ("BILICOMICS_LIFECYCLE_DIR", "BILICOMICS_LAUNCH_TOKEN", "BILICOMICS_LAUNCH_GENERATION")
 

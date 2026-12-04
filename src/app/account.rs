@@ -350,10 +350,6 @@ impl App {
         } else { spatial_dither_note(algorithm) };
         account.set_dither_note(note.into());
         account.set_landscape(self.preferences.landscape.clone().into());
-        let media_availability = crate::native_media::availability();
-        account.set_jpeg_acceleration(self.preferences.jpeg_acceleration);
-        account.set_jpeg_acceleration_available(media_availability.available());
-        account.set_jpeg_acceleration_note(crate::native_media_ui::availability_note(media_availability).into());
         account.set_smart(if self.preferences.smart { "on" } else { "off" }.into());
         account.set_ahead(self.preferences.ahead as i32);
         account.set_concurrency(self.preferences.concurrency as i32);
@@ -426,12 +422,6 @@ impl App {
                 self.reader_dither_preferences_changed()?;
             }
             "landscape" if ["spread", "single"].contains(&value) => self.preferences.landscape = value.into(),
-            "jpeg-acceleration" if ["on", "off"].contains(&value) => {
-                if value == "off" || crate::native_media::availability().available() {
-                    self.preferences.jpeg_acceleration = value == "on";
-                    self.reader_jpeg_acceleration_changed()?;
-                }
-            }
             "smart" if ["on", "off"].contains(&value) => {
                 if self.demo.is_some() { self.preferences.smart = value == "on"; }
                 else { self.toast("acct_manual_download_only"); }

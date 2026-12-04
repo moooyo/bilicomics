@@ -76,7 +76,6 @@ pub(super) struct Preferences {
     pub dither: bool,
     #[serde(deserialize_with = "deserialize_dither_method")]
     pub dither_method: String,
-    pub jpeg_acceleration: bool,
     pub footer: bool,
     pub smart: bool,
     pub ahead: u32,
@@ -97,7 +96,7 @@ impl Default for Preferences {
         Self {
             mode: "page".into(), fit: "page".into(), direction: "ltr".into(),
             every: "smart".into(), refresh_mode: "normal".into(), landscape: "spread".into(), cover_alone: true,
-            dither: true, dither_method: "bayer8".into(), jpeg_acceleration: false,
+            dither: true, dither_method: "bayer8".into(),
             footer: true, smart: true, ahead: 2, concurrency: 2,
             preload: 3, wifi: "auto".into(), cache_limit: 512, launch: "resume".into(),
             sleep_cover: true, flashui: true, orientation: "auto".into(),

@@ -18,10 +18,6 @@
 # Preserve the exact pinned upstream reference bytes and checksum contract.
 /vendor/image-triangle-reference-0.25.10/** -text
 
-# Keep copied native-media source snapshots identical to their provenance hashes.
-/vendor/aidoku-native-media/upstream/** -text
-/vendor/aidoku-native-media/LICENSE-GPL-3.0-or-later -text
-
 # Preserve frozen screenshot and exported-viewer checksums on every platform.
 /docs/uiux/baselines/** -text
 

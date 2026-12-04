@@ -24,7 +24,6 @@ from verify_package import (ALLOWED_FILES, EXECUTABLE_FILES, FIXED_TIMESTAMP,
 
 LAUNCHER = "bilicomics/launch.sh"
 BINARY = "bilicomics/app/bilicomics"
-JPEG_WORKER = "bilicomics/app/kindle-jpeg-worker"
 LEGACY_SCHEMA = "pre-library-entry-v1"
 CURRENT_SCHEMA = "library-entry-cover-v2"
 PACKAGING_SOURCES = {
@@ -137,7 +136,7 @@ def base_schema(names):
     raise ValueError("The base sidecar is not an exact supported package schema")
 
 
-def base_entries(stream, sidecar, expected_binary, expected_worker):
+def base_entries(stream, sidecar, expected_binary):
     require(sidecar.get("development_candidate") is True and sidecar.get("device_verified") is False,
             "The base sidecar must identify an unverified development candidate")
     records = sidecar.get("files")
@@ -177,9 +176,6 @@ def base_entries(stream, sidecar, expected_binary, expected_worker):
     binary = selected[BINARY][1]
     require(digest(binary) == expected_binary, "The embedded binary differs from the selected ARM digest")
     check_arm_header(binary, "binary")
-    worker = selected[JPEG_WORKER][1]
-    require(digest(worker) == expected_worker, "The embedded JPEG worker differs from the selected ARM digest")
-    check_arm_header(worker, "JPEG worker")
     return selected, selected_schema
 
 
@@ -218,8 +214,7 @@ def rebundle(args):
     with regular_input(args.base_archive) as base:
         require(stream_digest(base) == args.expected_base_archive_sha256,
                 "The base archive differs from its selected digest")
-        entries, selected_schema = base_entries(base, base_sidecar, args.expected_binary_sha256,
-                                                args.expected_worker_sha256)
+        entries, selected_schema = base_entries(base, base_sidecar, args.expected_binary_sha256)
         require(stream_digest(base) == args.expected_base_archive_sha256,
                 "The pinned base archive changed during inspection")
     require(manifest_text(source, SOURCE_TREES) == initial_manifest and packaging_inputs(source) == selected_packaging,
@@ -278,7 +273,6 @@ def rebundle(args):
             "base_entry_count": len(original_entries),
             "output_entry_count": len(entries),
             "arm_binary_sha256": args.expected_binary_sha256,
-            "jpeg_worker_sha256": args.expected_worker_sha256,
             "binary_mapping": "Unchanged complete source inputs and identical application/helper ARM bytes from the selected base archive",
             "added_entries": added,
             "updated_entries": updated,
@@ -307,7 +301,6 @@ def main():
     parser.add_argument("--base-archive", type=absolute_path, required=True)
     parser.add_argument("--expected-base-archive-sha256", type=digest_argument, required=True)
     parser.add_argument("--expected-binary-sha256", type=digest_argument, required=True)
-    parser.add_argument("--expected-worker-sha256", type=digest_argument, required=True)
     parser.add_argument("--binary-source-manifest", type=absolute_path, required=True)
     parser.add_argument("--expected-binary-source-manifest-sha256", type=digest_argument, required=True)
     parser.add_argument("--output", type=absolute_path, required=True)
@@ -316,7 +309,6 @@ def main():
     report = rebundle(args)
     print(json.dumps({"passed": True, "archive_sha256": report["output_archive_sha256"],
                       "unchanged_arm_binary_sha256": args.expected_binary_sha256,
-                      "unchanged_jpeg_worker_sha256": args.expected_worker_sha256,
                       "provenance": str(args.provenance_output)}))
 
 

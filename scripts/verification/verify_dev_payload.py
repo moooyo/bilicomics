@@ -25,7 +25,7 @@ from verify_package import (
 LAUNCHER = "bilicomics/launch.sh"
 ALLOWLIST = "bilicomics/data/device-allowlist"
 PROFILE = "bilicomics/data/device-profile"
-BINARIES = {"bilicomics/app/bilicomics", "bilicomics/app/kindle-jpeg-worker", "bilicomics/app/kindle-launcher-helper"}
+BINARIES = {"bilicomics/app/bilicomics", "bilicomics/app/kindle-launcher-helper"}
 SCRIPTS = {LAUNCHER, LIBRARY_DOCUMENT}
 TEMPLATES = SCRIPTS | {ALLOWLIST, PROFILE, LIBRARY_COVER}
 CHUNK_SIZE = 1024 * 1024
@@ -69,7 +69,6 @@ NOTICE_DIRS = {
     "pinyin": "assets/pinyin",
     "jpeg": "vendor/zune-jpeg",
     "image-triangle": "vendor/image-triangle-reference-0.25.10",
-    "aidoku-native-media": "vendor/aidoku-native-media",
     "spatial-dither": SPATIAL_DITHER_REFERENCE,
     "aidoku-startup": STARTUP_REFERENCE,
     "aidoku-startup-sequence": STARTUP_SEQUENCE_REFERENCE,

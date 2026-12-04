@@ -47,7 +47,6 @@ struct SavedReaderPreferences {
     dither: bool,
     #[serde(deserialize_with = "deserialize_dither_method")]
     dither_method: String,
-    jpeg_acceleration: bool,
     footer: bool,
 }
 
@@ -60,7 +59,7 @@ impl From<&Preferences> for SavedReaderPreferences {
         Self { mode: value.mode.clone(), fit: value.fit.clone(), direction: value.direction.clone(),
             every: value.every.clone(), refresh_mode: value.refresh_mode.clone(), landscape: value.landscape.clone(), cover_alone: value.cover_alone,
             dither: value.dither, dither_method: normalized_dither_method(&value.dither_method).into(),
-            jpeg_acceleration: value.jpeg_acceleration, footer: value.footer }
+            footer: value.footer }
     }
 }
 
@@ -812,19 +811,16 @@ impl App {
         self.sync_presented_reader_dithering();
         if self.route != "reader" || self.sleep_screen.active { return Ok(()); }
         let available = self.platform.hardware_y4_available();
-        let media_available = crate::native_media::availability().available();
         let changed = if let Some(state) = self.reading.as_mut() {
             let hardware_dither = reader_hardware_dither(&state.saved, available);
             let spatial_dither = Some(selected_spatial_dither(state.saved.dither, &state.saved.dither_method));
-            let media_acceleration = reader_media_acceleration(&state.saved, media_available);
             if let Some(core) = state.core.as_mut().filter(|core|
                 core.settings().hardware_dither != hardware_dither || core.settings().spatial_dither != spatial_dither
-                    || core.settings().dither != state.saved.dither || core.settings().media_acceleration != media_acceleration) {
+                    || core.settings().dither != state.saved.dither) {
                 let mut settings = core.settings().clone();
                 settings.dither = state.saved.dither;
                 settings.spatial_dither = spatial_dither;
                 settings.hardware_dither = hardware_dither;
-                settings.media_acceleration = media_acceleration;
                 core.update_settings(settings)?;
                 state.next_frame.cancel();
                 state.version = state.version.wrapping_add(1);
@@ -1476,11 +1472,6 @@ impl App {
     fn change_reader_setting(&mut self, setting: &str) -> Result<()> {
         let Some((key, value)) = setting.split_once(':') else { return Ok(()); };
         let hardware_y4_available = self.platform.hardware_y4_available();
-        let media_available = crate::native_media::availability().available();
-        if key == "jpeg-acceleration" && value == "on" && !media_available {
-            self.toast("common_unavailable");
-            return Ok(());
-        }
         let Some(state) = self.reading.as_mut() else { return Ok(()); };
         if key == "refresh-policy" && normalized_refresh_mode(&state.saved.refresh_mode) == "fast" { return Ok(()); }
         if key == "refresh-mode" && ["normal", "fast"].contains(&value)
@@ -1519,10 +1510,6 @@ impl App {
                 state.saved.dither_method = method.into(); self.preferences.dither_method = method.into();
                 state.saved.dither = value != "off"; self.preferences.dither = value != "off";
             }
-            "jpeg-acceleration" if ["on", "off"].contains(&value) => {
-                state.saved.jpeg_acceleration = value == "on";
-                self.preferences.jpeg_acceleration = value == "on";
-            }
             "show-footer" if ["on", "off"].contains(&value) => { state.saved.footer = value == "on"; self.preferences.footer = value == "on"; }
             _ => return Ok(()),
         }
@@ -1535,14 +1522,13 @@ impl App {
                 settings.footer = saved.footer;
                 core.update_settings(settings)?;
             }
-        } else if matches!(key, "dither" | "dither-method" | "jpeg-acceleration" | "refresh-mode") {
+        } else if matches!(key, "dither" | "dither-method" | "refresh-mode") {
             if let Some(core) = state.core.as_mut() {
                 let mut settings = core.settings().clone();
                 settings.dither = saved.dither;
                 settings.spatial_dither = Some(selected_spatial_dither(saved.dither, &saved.dither_method));
                 settings.fast_mode = normalized_refresh_mode(&saved.refresh_mode) == "fast";
                 settings.hardware_dither = reader_hardware_dither(&saved, hardware_y4_available);
-                settings.media_acceleration = reader_media_acceleration(&saved, media_available);
                 core.update_settings(settings)?;
             }
             state.version = state.version.wrapping_add(1);
@@ -1694,27 +1680,6 @@ impl App {
     pub(super) fn reader_preload_changed(&mut self) {
         if self.preferences.preload == 0 { self.retire_next_frame(); }
         else { self.request_next_frame(); }
-    }
-
-    pub(super) fn reader_jpeg_acceleration_changed(&mut self) -> Result<()> {
-        let available = crate::native_media::availability().available();
-        let Some(state) = self.reading.as_mut() else { return Ok(()); };
-        state.saved.jpeg_acceleration = self.preferences.jpeg_acceleration;
-        let saved = state.saved.clone();
-        let comic = state.comic_id.clone();
-        if let Some(core) = state.core.as_mut() {
-            let mut settings = core.settings().clone();
-            settings.media_acceleration = reader_media_acceleration(&saved, available);
-            core.update_settings(settings)?;
-        }
-        state.next_frame.cancel();
-        state.version = state.version.wrapping_add(1);
-        state.error = None;
-        if self.store.set_preference(&self.account, &format!("reader_preferences_{comic}"), &saved).is_err() {
-            self.toast("common_storage_error");
-        }
-        self.view_dirty.mark(super::View::Reader);
-        self.request_reader_render()
     }
 
     pub(super) fn reader_refresh_mode_changed(&mut self) -> Result<()> {
@@ -2734,10 +2699,6 @@ impl App {
         view.set_show_footer(state.saved.footer);
         view.set_dither(state.saved.dither);
         view.set_dither_method(normalized_dither_method(&state.saved.dither_method).into());
-        let media_availability = crate::native_media::availability();
-        view.set_jpeg_acceleration(state.saved.jpeg_acceleration);
-        view.set_jpeg_acceleration_available(media_availability.available());
-        view.set_jpeg_acceleration_note(crate::native_media_ui::availability_note(media_availability).into());
         view.set_cover_alone(state.saved.cover_alone);
         view.set_zoom_available(false);
         view.set_dither_note(reader_dither_note(&state.saved, state.displayed_dither_settings(),
@@ -2909,9 +2870,7 @@ impl App {
             "processed_source_cache_bytes": processed.retained_bytes,
             "processed_source_cache_budget": processed.byte_budget,
             "processed_source_cache_entries": processed.entries,
-            "native_media": crate::native_media::statistics(),
-            "reader_refresh_scene": reader_refresh_scene_name(self.platform.reader_refresh_scene()),
-            "media_availability": crate::native_media::availability().reason()
+            "reader_refresh_scene": reader_refresh_scene_name(self.platform.reader_refresh_scene())
         });
         snapshot["prepared_frame_state"] = serde_json::json!(self.reading.as_ref()
             .map_or("empty", |state| state.next_frame.label()));
@@ -2967,12 +2926,6 @@ impl App {
             "presented_fast_mode": state.displayed_dither_settings().is_some_and(|settings| settings.fast_mode),
             "target_fast_mode": state.core.as_ref().is_some_and(|core| core.settings().fast_mode),
             "reader_refresh_scene": reader_refresh_scene_name(self.platform.reader_refresh_scene()),
-            "jpeg_acceleration": state.saved.jpeg_acceleration,
-            "media_acceleration": reader_media_acceleration(&state.saved, crate::native_media::availability().available()),
-            "presented_media_acceleration": core.settings().media_acceleration,
-            "target_media_acceleration": state.core.as_ref().map(|core| core.settings().media_acceleration),
-            "media_availability": crate::native_media::availability().reason(),
-            "native_media": crate::native_media::statistics(),
             "hardware_y4_available": self.platform.hardware_y4_available(),
             "hardware_dither": state.presented_core.as_ref().is_some_and(|core| core.settings().uses_hardware_dither()),
             "target_hardware_dither": state.core.as_ref().is_some_and(|core| core.settings().uses_hardware_dither()),
@@ -3102,18 +3055,12 @@ fn reader_dither_identity(settings: &ReaderSettings) -> &'static str {
     else if settings.dither { "legacy_bayer4_v1" } else { "off" }
 }
 
-fn reader_media_acceleration(saved: &SavedReaderPreferences, available: bool) -> crate::native_media::Acceleration {
-    if saved.jpeg_acceleration && available { crate::native_media::Acceleration::DecodeAndResize }
-    else { crate::native_media::Acceleration::Off }
-}
-
 fn reader_settings_for_display(saved: &SavedReaderPreferences, landscape: bool,
     logical: (u32, u32), hardware_y4_available: bool) -> ReaderSettings
 {
     let mut settings = reader_settings(saved, landscape, logical);
     settings.spatial_dither = Some(selected_spatial_dither(saved.dither, &saved.dither_method));
     settings.hardware_dither = reader_hardware_dither(saved, hardware_y4_available);
-    settings.media_acceleration = reader_media_acceleration(saved, crate::native_media::availability().available());
     settings
 }
 
@@ -3360,9 +3307,7 @@ fn reuse_next_frame_mode(core: &mut ReaderCore, next: NextFrame, files: &ReaderF
     if cancelled.load(Ordering::Acquire) { return Ok(PreparedOutcome::Cancelled); }
     let preparation = core.source_preparation(viewport);
     let same_preparation = next.preparation == preparation
-        && next.key.target.matches(core)
-        && (core.settings().media_acceleration == crate::native_media::Acceleration::Off
-            || crate::native_media::availability().available());
+        && next.key.target.matches(core);
     let previous = same_preparation.then_some(&next.proof);
     let source = files.prepared_source_profiled(core.index(), core.page_index(), previous,
         preparation, cancelled, profile.as_deref_mut());
@@ -3505,10 +3450,6 @@ mod prepared_reader_source_tests;
 #[cfg(test)]
 #[path = "hardware_dither_tests.rs"]
 mod hardware_dither_tests;
-
-#[cfg(test)]
-#[path = "media_acceleration_tests.rs"]
-mod media_acceleration_tests;
 
 #[cfg(test)]
 #[path = "fast_reader_tests.rs"]

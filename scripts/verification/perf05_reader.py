@@ -213,7 +213,7 @@ def seed(arguments):
                          "height": DIMENSIONS[1]} for value in values], "extra": {"fixture_only": True}}
     prefs = {"onboarded": True, "reader_guidance_seen": True, "launch": "resume", "preload": 1,
              "mode": "page", "fit": "page", "direction": "ltr", "refresh_mode": "fast",
-             "dither": True, "dither_method": "bayer8", "every": "6", "jpeg_acceleration": False,
+             "dither": True, "dither_method": "bayer8", "every": "6",
              "landscape": "spread", "cover_alone": False, "sleep_cover": True, "footer": False}
     anchor = {"episode_id": EPISODE, "revision": REVISION, "page_id": values[0]["page_id"], "page_index": 0,
               "source_x": 0.0, "source_y": 0.0, "zoom_ratio": 1.0, "rotation": 0, "mode": "page",
@@ -307,7 +307,7 @@ def configuration(arguments, manifest, scope):
             "source_dimensions": list(DIMENSIONS), "profile": "scribe", "physical_window": list(WINDOW),
             "scale_factor": 2, "orientation": "portrait", "mode": "page", "fit": "page", "direction": "ltr",
             "refresh_mode": arguments.refresh_mode, "saved_dither": True, "saved_dither_method": "bayer8",
-            "preload": 1, "jpeg_acceleration": False, "sleep_cover": arguments.cover,
+            "preload": 1, "sleep_cover": arguments.cover,
             "natural_cadence_ms": NATURAL_CADENCE_MS,
             "natural_cadence_scope": "Fixed host idle after each completed checkpoint; no prediction wait",
             "cache_scope": "Fresh process and cloned seed; OS page cache is not controlled",

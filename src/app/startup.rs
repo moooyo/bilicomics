@@ -493,19 +493,6 @@ impl App {
                                 }
                             },
                         );
-                        self.background_after(
-                            "startup:jpeg-capability",
-                            Duration::from_millis(750),
-                            || {
-                                let _ = crate::native_media::initialize(true);
-                                Ok(())
-                            },
-                            |app, _| {
-                                app.view_dirty.mark(super::View::Account);
-                                let _ = app.reconcile_reader_dithering();
-                                app.dirty = true;
-                            },
-                        );
                     }
                     if defer_kindle_io && self.route == "shelf" && self.cover_images.is_empty() {
                         // Start cached cover decoding right after the first Shelf

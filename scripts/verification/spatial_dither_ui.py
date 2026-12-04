@@ -10,6 +10,7 @@ driver, prove a hardware waveform, or establish physical-device acceptance.
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,9 +23,10 @@ import traceback
 import fast_mode_ui as fast
 from capture_uiux_baseline import SCALE, write_json
 from harness_signals import install_interruption_handlers
-from native_media_settings import verify_source
 from pointer_v2 import INPUT_DELIVERY_PROTOCOL, Pointer
 from ui_refinement import PROFILES
+
+verify_source = fast.verify_source
 
 
 METHODS = ("off", "bayer8", "floyd_steinberg")
@@ -468,7 +470,7 @@ def main():
               "harness_sha256": fast.sha256(Path(__file__)),
               "harness_dependencies": {name: fast.sha256(Path(__file__).with_name(name)) for name in
                                        ("fast_mode_ui.py", "capture_uiux_baseline.py", "pointer_v2.py",
-                                        "ui_refinement.py", "harness_signals.py", "native_media_settings.py")},
+                                        "ui_refinement.py", "harness_signals.py")},
               "capture_host": "test-env", "scale_factor": SCALE, "input_protocol": INPUT_DELIVERY_PROTOCOL,
               "visual_review_status": "pending", "expected_capture_count": 12 * len(profiles),
               "scope": "Actual Off/Bayer/Floyd UI, existing comic pages, persistence and saved Fast-mode choices",

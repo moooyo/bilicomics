@@ -8,11 +8,6 @@ publish = false
 default-run = "bilicomics"
 
 [[bin]]
-name = "kindle-jpeg-worker"
-path = "src/bin/kindle-jpeg-worker.rs"
-required-features = ["kindle"]
-
-[[bin]]
 name = "kindle-launcher-helper"
 path = "src/bin/kindle-launcher-helper.rs"
 required-features = ["kindle"]

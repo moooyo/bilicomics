@@ -52,9 +52,6 @@ export global AccountModel {
     in-out property <string> dither-method: "bayer8";
     in-out property <string> dither-note;
     in-out property <string> landscape: "spread";
-    in-out property <bool> jpeg-acceleration;
-    in-out property <bool> jpeg-acceleration-available;
-    in-out property <string> jpeg-acceleration-note;
     in-out property <string> smart: "on";
     in-out property <int> ahead: 2;
     in-out property <int> concurrency: 2;
@@ -497,12 +494,6 @@ component CategorySettings inherits Rectangle {
             if root.section == "display": SettingChoiceRow { choice: AccountSettingsData.refresh-mode; clicked => { root.pick(self.choice); } }
             if root.section == "display": SettingChoiceRow { choice: AccountSettingsData.every; paused: AccountSettingsData.fast; clicked => { root.pick(self.choice); } }
             if root.section == "display": SettingChoiceRow { choice: AccountSettingsData.dither; paused: AccountSettingsData.fast; clicked => { root.pick(self.choice); } }
-            if root.section == "display": SettingRow {
-                title: Strings.media-jpeg-acceleration;
-                value: AccountModel.jpeg-acceleration-available ? "" : Strings.acct-unavailable;
-                toggle: AccountModel.jpeg-acceleration-available; checked: AccountModel.jpeg-acceleration;
-                clicked => { AccountModel.action("jpeg-acceleration", self.checked ? "off" : "on"); }
-            }
             if root.section == "download": SettingRow {
                 title: Strings.acct-smart-download;
                 value: AccountModel.can-smart ? "" : Strings.acct-unavailable;

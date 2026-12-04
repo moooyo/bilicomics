@@ -189,8 +189,7 @@ fn exceptional_handoff_states() -> Result<()> {
         capture("account-recharges")?;
         for section in ["display", "home"] {
             app.borrow_mut().dispatch("account", "section", section)?;
-            account.set_jpeg_acceleration_available(true);
-            if section == "display" { capture("acct-display-jpeg")?; }
+            if section == "display" { capture("acct-display")?; }
         }
         account.set_recharge_options(model([("60", "6"), ("300", "30"), ("680", "68"), ("1,280", "128")]
             .into_iter().map(|(count, price)| AccountInfoItem { label: format!("{count} {}", i18n::text("buy_coin")).into(), value: format!("¥{price}").into() }).collect()));
@@ -232,9 +231,8 @@ fn exceptional_handoff_states() -> Result<()> {
         reader.set_loading(false);
         reader.set_page(Image::load_from_path(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/pages/page-18.png").as_path())?);
         reader.set_episode_title(normal_title);
-        reader.set_jpeg_acceleration_available(true);
         if !profile.is_scribe() { tap(&ui, 96.0, height as f32 - 300.0); }
-        capture(if profile.is_scribe() { "reader-settings-jpeg" } else { "reader-display-jpeg" })?;
+        capture(if profile.is_scribe() { "reader-settings" } else { "reader-display" })?;
         let sleep = ui.global::<SleepScreenModel>();
         sleep.set_active(true);
         sleep.set_has_cover(true);

@@ -74,9 +74,6 @@ export global ReaderModel {
     in-out property <bool> show-footer: true;
     in-out property <bool> dither: true;
     in-out property <string> dither-method: "bayer8";
-    in-out property <bool> jpeg-acceleration: false;
-    in-out property <bool> jpeg-acceleration-available: false;
-    in-out property <string> jpeg-acceleration-note;
     in-out property <bool> cover-alone: true;
     in-out property <bool> next-locked: true;
     in-out property <bool> next-available: true;
@@ -326,9 +323,6 @@ component ReaderSettings inherits ReaderBottomPanel {
         { key: "dither-method", label: Strings.read-dither, value: ReaderModel.dither ? ReaderModel.dither-method : "off", paused: root.fast, unavailable: false, options: [
             {value: "off", label: Strings.spatial-dither-off}, {value: "bayer8", label: Strings.read-dither-bayer},
             {value: "floyd_steinberg", label: Strings.read-dither-high-precision}
-        ] },
-        { key: "jpeg-acceleration", label: Strings.media-jpeg-acceleration, value: ReaderModel.jpeg-acceleration ? "on" : "off", paused: false, unavailable: !ReaderModel.jpeg-acceleration-available, options: [
-            {value: "on", label: Strings.read-on}, {value: "off", label: Strings.read-off}
         ] }
     ];
     height: Theme.scribe ? 610px : 376px;

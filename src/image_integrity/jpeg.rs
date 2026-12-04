@@ -270,37 +270,6 @@ fn strict_options(space: ColorSpace) -> DecoderOptions {
         .jpeg_set_out_colorspace(space)
 }
 
-/// Preserve the existing proof policy without running CPU IDCT. A separate
-/// entropy-only validator must still verify every qualified baseline block.
-pub(super) fn validated_header_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
-    if bytes.len() as u64 > MAX_ENCODED_BYTES { return Err(Fault::resource("image_size_limit")); }
-    let frame = container(bytes)?;
-    if frame.allocation_budget(bytes.len())? > MAX_DECODE_ALLOCATION {
-        return Err(Fault::resource("jpeg_decode_allocation_limit"));
-    }
-    let mut input = Cursor::new(bytes);
-    let mut decoder = JpegDecoder::new_with_options(&mut input, strict_options(ColorSpace::RGB));
-    decoder.decode_headers().map_err(decoder_fault)?;
-    if decoder.dimensions() != Some((frame.width as usize, frame.height as usize)) {
-        return Err(Fault::corrupt("jpeg_geometry_changed"));
-    }
-    let input_space = decoder.input_colorspace();
-    if input_space.is_none_or(|space| space.num_components() != frame.components.len()) {
-        return Err(Fault::unsupported("jpeg_header_components_unsupported"));
-    }
-    let direct_luma = matches!(input_space, Some(ColorSpace::Luma | ColorSpace::YCbCr));
-    if direct_luma {
-        decoder.set_options(strict_options(ColorSpace::Luma));
-    }
-    let channels = if direct_luma { 1u64 } else { 3u64 };
-    let length = decoder.output_buffer_size().ok_or_else(|| Fault::resource("jpeg_decode_allocation_limit"))?;
-    if length as u64 != u64::from(frame.width) * u64::from(frame.height) * channels
-        || length as u64 > MAX_DECODE_ALLOCATION {
-        return Err(Fault::resource("jpeg_decode_allocation_limit"));
-    }
-    Ok((frame.width, frame.height))
-}
-
 pub(super) fn decode_jpeg_cancellable(bytes: &[u8], is_cancelled: &dyn Fn() -> bool)
     -> Result<Option<DynamicImage>>
 {

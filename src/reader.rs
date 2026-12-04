@@ -41,8 +41,6 @@ mod hardware_dither_tests;
 #[cfg(test)]
 mod fit_tests;
 #[cfg(test)]
-mod media_acceleration_tests;
-#[cfg(test)]
 mod fast_mode_tests;
 #[cfg(test)]
 mod spatial_render_tests;
@@ -162,8 +160,6 @@ pub struct ReaderSettings {
     pub spatial_dither: Option<SpatialDither>,
     /// Keep a directly dithered binary page until a later frame replaces it.
     pub fast_mode: bool,
-    /// Decode and downscale qualified JPEGs before the unchanged canvas stage.
-    pub media_acceleration: crate::native_media::Acceleration,
     pub footer: bool,
     pub rotation: u16,
     pub zoom_ratio: f64,
@@ -181,7 +177,6 @@ impl Default for ReaderSettings {
             hardware_dither: false,
             spatial_dither: Some(SpatialDither::Bayer8),
             fast_mode: false,
-            media_acceleration: crate::native_media::Acceleration::Off,
             footer: true,
             rotation: 0,
             zoom_ratio: 1.0,
@@ -369,8 +364,6 @@ pub struct ReaderPreparationProfile {
     pub decoded_sources: u32,
     pub reused_sources: u32,
     pub unchanged_sources: u32,
-    pub native_sources: u32,
-    pub processed_source_hits: u32,
     /// Software Triangle intermediates reused before canvas and dithering.
     pub cpu_resize_cache_hits: u32,
     pub cpu_resize_cache_inserts: u32,
@@ -389,9 +382,8 @@ impl ReaderPreparationProfile {
         "Canonical path source_hash is inside aggregate_integrity; prepared path and receipt source_hash precede it. ",
         "aggregate_receipt_prepare includes all preparation and proof checks. ",
         "integrity_validation may contain several separate spans per source. ",
-        "Software JPEG decode includes strict entropy validation; native jpeg_admission avoids CPU IDCT. ",
-        "Native timing uses native_decode_resize, not legacy software scalar counters. ",
-        "cpu_resize_cache_hits are software Gray8 intermediates, not native processed_source_hits. ",
+        "Software JPEG decode includes strict entropy validation. ",
+        "cpu_resize_cache_hits are software Gray8 intermediates. ",
         "resized_pixels counts completed target rasters; an executed software resample requires a resize stage. ",
         "Missing stages were not attempted; partial counts retain unsuccessful work. ",
         "cpu_us is same-thread CPU time when available, otherwise null. ",
@@ -501,41 +493,11 @@ pub(crate) struct SourcePreparation {
     rotation: u16,
     zoom_ratio: f64,
     viewport: Viewport,
-    media_acceleration: crate::native_media::Acceleration,
-}
-
-impl SourcePreparation {
-    fn geometry(self, width: u32, height: u32) -> Option<FitGeometry> {
-        use crate::native_media::Acceleration;
-        if self.media_acceleration != Acceleration::DecodeAndResize
-            || self.mode != DisplayMode::Page || self.rotation != 0 || self.zoom_ratio != 1.0
-            || width == 0 || height == 0 || self.viewport.validate().is_err()
-        { return None; }
-        let whole = SourceRect::whole(width, height);
-        let geometry = fit_geometry(whole, self.viewport, self.fit, 1.0, None);
-        if geometry.crop != whole || geometry.sample.is_some()
-            || geometry.width > width || geometry.height > height
-            || (geometry.width, geometry.height) == (width, height)
-            || geometry.width < 16 || geometry.height < 16
-        { return None; }
-        Some(geometry)
-    }
-}
-
-// Separate the measured geometry tuples from the broader Gray-only candidate.
-const PROCESSED_SOURCE_VERSION: u32 = 3;
-
-#[derive(Clone, Debug, PartialEq)]
-struct ProcessedSourceKey {
-    proof: ValidatedImage,
-    preparation: SourcePreparation,
-    geometry: FitGeometry,
-    version: u32,
 }
 
 const CPU_RESIZE_VERSION: u32 = 1;
 
-/// A software-only, pre-dither intermediate. Native JPEG admission is separate.
+/// A software-only, pre-dither intermediate.
 #[derive(Clone, Debug, PartialEq)]
 struct CpuResizeKey {
     proof: ValidatedImage,
@@ -558,22 +520,14 @@ impl CpuResizeKey {
     }
 }
 
-/// These pixels have target dimensions; the sealed proof retains source geometry.
-#[derive(Clone)]
-pub(crate) struct ValidatedScaledSource {
-    key: ProcessedSourceKey,
-    pixels: Arc<GrayImage>,
-}
-
 #[derive(Clone)]
 pub(crate) enum PreparedGraySource {
     Original(ValidatedGraySource),
-    Scaled(ValidatedScaledSource),
 }
 
 impl PreparedGraySource {
     pub(crate) fn proof(&self) -> &ValidatedImage {
-        match self { Self::Original(source) => source.proof(), Self::Scaled(source) => &source.key.proof }
+        match self { Self::Original(source) => source.proof() }
     }
 }
 
@@ -684,8 +638,7 @@ impl ReaderCore {
     pub fn settings(&self) -> &ReaderSettings { &self.settings }
     pub(crate) fn source_preparation(&self, viewport: Viewport) -> SourcePreparation {
         SourcePreparation { mode: self.settings.mode, fit: self.settings.fit,
-            rotation: self.settings.rotation, zoom_ratio: self.settings.zoom_ratio, viewport,
-            media_acceleration: self.settings.media_acceleration }
+            rotation: self.settings.rotation, zoom_ratio: self.settings.zoom_ratio, viewport }
     }
     pub fn page_index(&self) -> usize { self.page_index }
     pub fn page_count(&self) -> usize { self.index.images.len() }
@@ -934,13 +887,6 @@ impl ReaderCore {
     /// Decode work belongs on an application worker, never on the UI thread.
     pub fn render(&mut self, path: &Path, viewport: Viewport) -> Result<RenderedPage> {
         viewport.validate()?;
-        if self.settings.media_acceleration != crate::native_media::Acceleration::Off {
-            let cancelled = AtomicBool::new(false);
-            let source = prepare_changed_source(path, None, self.source_preparation(viewport), &cancelled, None)?
-                .ok_or(ReaderError::InvalidDescriptor)?;
-            return self.render_prepared_source_cancellable(&source, viewport, &cancelled, None)?
-                .ok_or(ReaderError::InvalidDescriptor);
-        }
         let source = load_validated_source(path)?;
         self.render_validated_source(&source, viewport)
     }
@@ -953,14 +899,6 @@ impl ReaderCore {
     {
         viewport.validate()?;
         let mut profile = ReaderPreparationProfile::default();
-        if self.settings.media_acceleration != crate::native_media::Acceleration::Off {
-            let cancelled = AtomicBool::new(false);
-            let source = prepare_changed_source(path, None, self.source_preparation(viewport), &cancelled, Some(&mut profile))?
-                .ok_or(ReaderError::InvalidDescriptor)?;
-            let frame = self.render_prepared_source_cancellable(&source, viewport, &cancelled, Some(&mut profile))?
-                .ok_or(ReaderError::InvalidDescriptor)?;
-            return Ok((frame, profile));
-        }
         let source = load_validated_source_with_profile(path, ReaderResources::shared(), Some(&mut profile))?;
         let frame = self.render_validated_source_profiled(&source, viewport, &mut profile)?;
         Ok((frame, profile))
@@ -1005,24 +943,15 @@ impl ReaderCore {
             &RenderCancellation::for_flag(cancelled), profile, Self::complete_rendered_luma_frame)
     }
 
-    pub(crate) fn render_prepared_source_cancellable(&mut self, source: &PreparedGraySource,
-        viewport: Viewport, cancelled: &AtomicBool, profile: Option<&mut ReaderPreparationProfile>)
-        -> Result<Option<RenderedPage>>
-    {
-        self.render_prepared_source_with_completer(source, viewport, cancelled, profile, Self::complete_rendered_frame)
-    }
-
     pub(crate) fn render_prepared_source_luma_cancellable(&mut self, source: &PreparedGraySource,
         viewport: Viewport, cancelled: &AtomicBool, profile: Option<&mut ReaderPreparationProfile>)
         -> Result<Option<RenderedLumaPage>>
     {
-        if let PreparedGraySource::Original(original) = source {
-            return self.render_source_identity_luma(
-                &original.pixels, viewport, Some(original.proof.sha256()), Some(&original.proof),
-                ReaderResources::shared(), &RenderCancellation::for_flag(cancelled), profile,
-            );
-        }
-        self.render_prepared_source_with_completer(source, viewport, cancelled, profile, Self::complete_rendered_luma_frame)
+        let PreparedGraySource::Original(original) = source;
+        self.render_source_identity_luma(
+            &original.pixels, viewport, Some(original.proof.sha256()), Some(&original.proof),
+            ReaderResources::shared(), &RenderCancellation::for_flag(cancelled), profile,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1210,42 +1139,6 @@ impl ReaderCore {
         let started = profile_start(&profile);
         drop(grayscale);
         self.complete_rendered_luma_frame(&resized, viewport, layout, cancellation, profile, started)
-    }
-
-    fn render_prepared_source_with_completer<T>(&mut self, source: &PreparedGraySource,
-        viewport: Viewport, cancelled: &AtomicBool, mut profile: Option<&mut ReaderPreparationProfile>,
-        complete: fn(&mut Self, &GrayImage, Viewport, FrameLayout, &RenderCancellation<'_>,
-            Option<&mut ReaderPreparationProfile>, Option<Span>) -> Result<Option<T>>)
-        -> Result<Option<T>>
-    {
-        let PreparedGraySource::Scaled(source) = source else {
-            let PreparedGraySource::Original(source) = source else { unreachable!() };
-            return self.render_source_identity_with_completer(&source.pixels, viewport,
-                Some(source.proof.sha256()), Some(&source.proof), ReaderResources::shared(),
-                &RenderCancellation::for_flag(cancelled), profile, complete);
-        };
-        let cancellation = RenderCancellation::for_flag(cancelled);
-        if cancellation.is_cancelled(RenderWork::Boundary, 0) { return Ok(None); }
-        let request = self.source_preparation(viewport);
-        let proof = &source.key.proof;
-        if request != source.key.preparation || source.key.version != PROCESSED_SOURCE_VERSION
-            || request.geometry(proof.width(), proof.height()) != Some(source.key.geometry)
-            || !crate::native_media::qualified_geometry((proof.width(), proof.height()),
-                (source.key.geometry.width, source.key.geometry.height))
-            || source.pixels.dimensions() != (source.key.geometry.width, source.key.geometry.height)
-            || source.pixels.as_raw().len() as u64
-                != u64::from(source.key.geometry.width) * u64::from(source.key.geometry.height)
-        { return Err(ReaderError::InvalidSettings); }
-        let started = profile_start(&profile);
-        let layout = self.prepare_render_layout((proof.width(), proof.height()), None, viewport,
-            Some(proof.sha256()), profile.as_deref_mut());
-        let completed = layout.is_ok();
-        profile_elapsed(&mut profile, started, "layout", completed,
-            completed.then_some(|profile: &mut ReaderPreparationProfile| &mut profile.layout_us));
-        let layout = layout?;
-        if layout.geometry != source.key.geometry { return Err(ReaderError::InvalidSettings); }
-        let started = profile_start(&profile);
-        complete(self, &source.pixels, viewport, layout, &cancellation, profile, started)
     }
 
     fn render_source_identity(&mut self, source: &GrayImage, viewport: Viewport, identity: Option<&str>,
@@ -1678,7 +1571,7 @@ pub(crate) fn prepare_changed_source(path: &Path, previous: Option<&ValidatedIma
 }
 
 pub(crate) fn prepare_hashed_source(input: &HashedImage, previous: Option<&ValidatedImage>,
-    preparation: SourcePreparation, cancelled: &AtomicBool, mut profile: Option<&mut ReaderPreparationProfile>)
+    preparation: SourcePreparation, cancelled: &AtomicBool, profile: Option<&mut ReaderPreparationProfile>)
     -> std::result::Result<Option<(ValidatedImage, Option<PreparedGraySource>)>, IntegrityError>
 {
     if cancelled.load(Ordering::Acquire) { return Ok(None); }
@@ -1687,63 +1580,9 @@ pub(crate) fn prepare_hashed_source(input: &HashedImage, previous: Option<&Valid
     let unchanged = previous.filter(|proof| proof.sha256() == input.sha256()
         && proof.byte_len() == input.byte_len()
         && proof.validation_version() == crate::image_integrity::VALIDATION_VERSION);
-    if unchanged.is_none() {
-        let native = try_prepare_accelerated(input, preparation, ReaderResources::shared(), cancelled,
-            profile.as_deref_mut(), crate::native_media::availability().available(),
-            &crate::native_media::decode_and_resize_admitted);
-        if cancelled.load(Ordering::Acquire) { return Ok(None); }
-        if let Some(source) = native {
-            return Ok(Some((source.key.proof.clone(), Some(PreparedGraySource::Scaled(source)))));
-        }
-    }
+    let _ = preparation;
     load_hashed_source_with_profile(input, unchanged, cancelled, profile)
         .map(|result| result.map(|(proof, source)| (proof, source.map(PreparedGraySource::Original))))
-}
-
-fn try_prepare_accelerated(input: &HashedImage, preparation: SourcePreparation,
-    resources: &ReaderResources, cancelled: &AtomicBool, mut profile: Option<&mut ReaderPreparationProfile>,
-    available: bool, decode: &dyn Fn(&[u8], (u32, u32)) -> Option<GrayImage>)
-    -> Option<ValidatedScaledSource>
-{
-    if !available || preparation.media_acceleration != crate::native_media::Acceleration::DecodeAndResize
-        || preparation.mode != DisplayMode::Page || preparation.rotation != 0 || preparation.zoom_ratio != 1.0
-        || cancelled.load(Ordering::Acquire)
-    { return None; }
-    let started = profile_start(&profile);
-    let proof = crate::image_integrity::validate_native_jpeg(input);
-    profile_elapsed(&mut profile, started, "jpeg_admission", proof.is_some(), None);
-    let proof = proof?;
-    if u64::from(proof.width()) * u64::from(proof.height()) < 256 * 256 { return None; }
-    if cancelled.load(Ordering::Acquire) { return None; }
-    let geometry = preparation.geometry(proof.width(), proof.height())?;
-    if !crate::native_media::qualified_geometry((proof.width(), proof.height()), (geometry.width, geometry.height)) {
-        return None;
-    }
-    let key = ProcessedSourceKey { proof, preparation, geometry, version: PROCESSED_SOURCE_VERSION };
-    let started = profile_start(&profile);
-    let retained = resources.processed_source(&key);
-    profile_elapsed(&mut profile, started, "processed_source_cache_lookup", true, None);
-    if cancelled.load(Ordering::Acquire) { return None; }
-    if let Some(pixels) = retained {
-        if let Some(profile) = profile.as_deref_mut() {
-            profile.processed_source_hits = profile.processed_source_hits.saturating_add(1);
-        }
-        return Some(ValidatedScaledSource { key, pixels });
-    }
-    let started = profile_start(&profile);
-    let pixels = decode(input.encoded(), (geometry.width, geometry.height));
-    profile_elapsed(&mut profile, started, "native_decode_resize", pixels.is_some(), None);
-    if cancelled.load(Ordering::Acquire) { return None; }
-    let pixels = pixels?;
-    if pixels.dimensions() != (geometry.width, geometry.height)
-        || pixels.as_raw().len() as u64 != u64::from(geometry.width) * u64::from(geometry.height)
-    { return None; }
-    let pixels = Arc::new(pixels);
-    resources.insert_processed_source(key.clone(), pixels.clone());
-    if let Some(profile) = profile.as_deref_mut() {
-        profile.native_sources = profile.native_sources.saturating_add(1);
-    }
-    Some(ValidatedScaledSource { key, pixels })
 }
 
 fn reader_integrity_error(error: IntegrityError) -> ReaderError {
