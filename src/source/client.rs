@@ -476,19 +476,13 @@ impl BiliClient {
             let _temporary = Temporary(temporary.clone());
             let mut options = std::fs::OpenOptions::new(); options.write(true).create_new(true);
             #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-            let result = (|| {
-                let mut file = options.open(&temporary).map_err(|_| SourceError::storage("signing_asset_write_failed"))?;
-                file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|_| SourceError::storage("signing_asset_write_failed"))?;
-                drop(file);
-                if cancel.is_cancelled() { return Err(SourceError::new(ErrorKind::Cancelled, "source_work_cancelled")); }
-                std::fs::rename(&temporary, &destination).map_err(|_| SourceError::storage("signing_asset_publish_failed"))?;
-                if !crypto.signing_asset_ready_cancellable(&|| cancel.is_cancelled())? {
-                    return Err(SourceError::capability("signing_asset_missing"));
-                }
-                Ok(())
-            })();
-            if result.is_err() { let _ = std::fs::remove_file(&temporary); }
-            result
+            let mut file = options.open(&temporary).map_err(|_| SourceError::storage("signing_asset_write_failed"))?;
+            file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|_| SourceError::storage("signing_asset_write_failed"))?;
+            drop(file);
+            if cancel.is_cancelled() { return Err(SourceError::new(ErrorKind::Cancelled, "source_work_cancelled")); }
+            std::fs::rename(&temporary, &destination).map_err(|_| SourceError::storage("signing_asset_publish_failed"))?;
+            crypto.cache_verified_signing_asset(bytes)?;
+            Ok(())
         }).await.map_err(|error| super::work::source_error(error, "signing_asset_worker_failed"))??;
         Ok(())
     }

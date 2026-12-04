@@ -7,11 +7,10 @@
 
 use std::{
     collections::VecDeque,
-    ffi::CString,
     io::{ErrorKind, Read, Write},
     os::{
         fd::{AsRawFd, RawFd},
-        unix::{fs::MetadataExt, net::UnixStream},
+        unix::net::UnixStream,
     },
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -559,7 +558,7 @@ fn is_cover_sleep_supported(value: &str) -> bool {
     true
 }
 
-/// Publish the pinned observer readiness directory inside the launcher lock cwd.
+/// Publish the observer readiness directory inside the launcher lock cwd.
 pub(super) fn publish_readiness(
     generation: &str,
     token: &str,
@@ -572,27 +571,13 @@ pub(super) fn publish_readiness(
             && leader.bytes().all(|byte| byte.is_ascii_digit()),
         "Invalid power observer leader PID"
     );
-    let cwd = std::fs::symlink_metadata(".").context("Inspect power observer lock directory")?;
-    // SAFETY: geteuid has no preconditions.
-    let euid = unsafe { libc::geteuid() };
-    let mode = cwd.mode() & 0o7777;
-    ensure!(
-        cwd.is_dir() && cwd.uid() == euid && matches!(mode, 0o700 | 0o2700),
-        "Power observer lock directory has unsafe ownership or permissions"
-    );
     let suffix = match readiness {
         Readiness::Ok { cover_sleep: true } => "ok-cover",
         Readiness::Ok { cover_sleep: false } => "ok",
         Readiness::Failed => "failed",
     };
     let name = format!("observer-settled.{generation}.{token}.{leader}.{suffix}");
-    let c_name = CString::new(name).context("Invalid observer readiness name")?;
-    // SAFETY: c_name is a valid NUL-terminated relative directory leaf.
-    let status = unsafe { libc::mkdir(c_name.as_ptr(), 0o700) };
-    if status != 0 {
-        return Err(std::io::Error::last_os_error()).context("Publish power observer readiness");
-    }
-    Ok(())
+    std::fs::create_dir(&name).context("Publish power observer readiness")
 }
 
 pub(super) fn system_bus_socket_path() -> Result<PathBuf> {

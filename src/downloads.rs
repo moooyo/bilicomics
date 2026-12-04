@@ -2199,13 +2199,16 @@ fn write_object(root: &Path, filename: &str, bytes: &[u8]) -> Result<()> {
 fn write_object_with_check(root: &Path, filename: &str, bytes: &[u8], check: Option<&ValidationCheck<'_>>) -> Result<()> {
     check_validation(check)?;
     let destination = receipt_path(root, filename)?;
-    if destination.exists() {
-        let existing = fs::symlink_metadata(&destination)?;
-        ensure!(existing.is_file() && !existing.file_type().is_symlink(), "page destination is not a regular file");
-        if existing.len() == bytes.len() as u64 {
-            return Ok(());
+    match fs::metadata(&destination) {
+        Ok(existing) => {
+            ensure!(existing.is_file(), "page destination is not a regular file");
+            if existing.len() == bytes.len() as u64 {
+                return Ok(());
+            }
+            fs::remove_file(&destination).context("remove corrupt page object")?;
         }
-        fs::remove_file(&destination).context("remove corrupt page object")?;
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect page destination"),
     }
     let temporary = root.join(format!(".page-{}-{}-{}.tmp", std::process::id(),
         NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed), now()));
@@ -2229,7 +2232,6 @@ fn write_object_with_check(root: &Path, filename: &str, bytes: &[u8], check: Opt
             },
             Err(error) => return Err(error).context("publish page object"),
         }
-        #[cfg(unix)] { File::open(root)?.sync_all().context("sync page directory")?; }
         Ok(())
     })();
     if result.is_err() { let _ = fs::remove_file(&temporary); }
@@ -2247,7 +2249,6 @@ fn receipt_path(root: &Path, filename: &str) -> Result<PathBuf> {
 }
 
 fn cleanup_temporary_objects(root: &Path) -> Result<()> {
-    let mut removed = false;
     for entry in fs::read_dir(root).context("read account page directory")? {
         let entry = entry?;
         let name = entry.file_name();
@@ -2257,22 +2258,15 @@ fn cleanup_temporary_objects(root: &Path) -> Result<()> {
         if parts.len() != 3 || parts.iter().any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit())) {
             continue;
         }
-        let metadata = fs::symlink_metadata(entry.path())?;
-        if metadata.is_file() && !metadata.file_type().is_symlink() {
+        if entry.file_type()?.is_file() {
             fs::remove_file(entry.path()).context("remove interrupted temporary page object")?;
-            removed = true;
         }
     }
-    #[cfg(unix)]
-    if removed { File::open(root)?.sync_all().context("sync recovered page directory")?; }
-    #[cfg(not(unix))]
-    let _ = removed;
     Ok(())
 }
 
 fn cleanup_unreferenced_objects(root: &Path, store: &Store, account: &str) -> Result<u64> {
     let mut removed = 0u64;
-    let mut changed = false;
     for entry in fs::read_dir(root).context("read account page objects")? {
         let entry = entry?;
         let name = entry.file_name();
@@ -2283,13 +2277,8 @@ fn cleanup_unreferenced_objects(root: &Path, store: &Store, account: &str) -> Re
         if !store.page_object_referenced(account, name)? {
             fs::remove_file(entry.path()).context("remove unreferenced account page object")?;
             removed = removed.saturating_add(metadata.len());
-            changed = true;
         }
     }
-    #[cfg(unix)]
-    if changed { File::open(root)?.sync_all().context("sync account page cleanup")?; }
-    #[cfg(not(unix))]
-    let _ = changed;
     Ok(removed)
 }
 

@@ -9,14 +9,11 @@ use crate::image_integrity::{IntegrityError, ValidatedImage, profile};
 use crate::performance::{Span, StageMap};
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
-
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 
 impl LocalPageResolver {
     /// Resolve a receipt-backed local page:
@@ -182,13 +179,13 @@ fn lookup_receipt_file(
         return Ok(None);
     };
     let path = receipt_path(root, &receipt.file_name)?;
-    let metadata = match fs::symlink_metadata(&path) {
+    let metadata = match fs::metadata(&path) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).context("Inspect the local page object"),
     };
     if metadata.as_ref().is_none_or(|metadata| {
-        !metadata.is_file() || metadata.file_type().is_symlink()
+        !metadata.is_file()
             || metadata.len() != receipt.bytes || receipt.bytes == 0 || receipt.width == 0 || receipt.height == 0
     }) {
         store.invalidate_page(account, episode_id, revision, page_id)?;
@@ -212,11 +209,7 @@ fn read_page_bytes(
 ) -> Result<Option<Vec<u8>>> {
     profile::measure(&mut timing, "source_read", || -> Result<_> {
         check_cancelled(cancellation)?;
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        options.custom_flags(libc::O_NOFOLLOW);
-        let mut file = match options.open(path) {
+        let mut file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error).context("Open the local page object"),

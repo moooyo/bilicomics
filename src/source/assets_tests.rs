@@ -75,3 +75,16 @@ fn cancelled_asset_loading_does_not_read_or_hash_before_its_first_allocation() {
     cache.load_if_present(&path).unwrap().unwrap();
     assert_eq!(cache.statistics(), (1, 1, 0));
 }
+
+#[test]
+fn seeded_verified_asset_serves_warm_hits_without_rereading_or_rehashing() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.wasm");
+    let bytes = b"synthetic pinned module";
+    fs::write(&path, bytes).unwrap();
+    let cache = cache_for(bytes);
+    cache.seed_verified(&path, bytes.to_vec()).unwrap();
+    let loaded = cache.load_if_present(&path).unwrap().unwrap();
+    assert_eq!(loaded.bytes(), bytes);
+    assert_eq!(cache.statistics(), (0, 0, 1));
+}

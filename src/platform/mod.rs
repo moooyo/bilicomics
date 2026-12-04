@@ -552,8 +552,8 @@ pub fn capture_native_display_record(profile: DeviceProfile) -> Result<String, P
 pub fn native_portrait_framebuffer_record(profile: DeviceProfile) -> Result<String, PlatformError> {
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     {
-        let native = native::NativeControl::new(profile)?;
-        let observed = slint_backend_kindle::probe_native_framebuffer(native.native_viewport())?;
+        validate_native_launch_approval(profile)?;
+        let observed = slint_backend_kindle::probe_native_framebuffer(Some(profile.native_framebuffer_size()))?;
         let automatic = slint_backend_kindle::native_accelerometer_available()?;
         Ok(format!(
             "{}:{}",

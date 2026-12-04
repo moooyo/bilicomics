@@ -686,27 +686,13 @@ fn prepare_covers(data_dir: &Path, comics: &[Comic], demo: Option<&DemoData>) ->
 }
 
 fn read_cover_file_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("Inspect a cached startup cover"),
+        Err(error) => return Err(error).context("Open a cached startup cover"),
     };
-    anyhow::ensure!(metadata.is_file() && !metadata.file_type().is_symlink()
-        && metadata.len() <= MAX_STARTUP_COVER_BYTES, "Invalid cached startup cover");
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        anyhow::ensure!(metadata.file_attributes() & 0x400 == 0, "Cached cover reparse points are not allowed");
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
     let mut encoded = Vec::new();
-    options.open(path)?.take(MAX_STARTUP_COVER_BYTES + 1).read_to_end(&mut encoded)?;
+    file.take(MAX_STARTUP_COVER_BYTES + 1).read_to_end(&mut encoded)?;
     anyhow::ensure!(encoded.len() as u64 <= MAX_STARTUP_COVER_BYTES, "Cached startup cover exceeds its byte limit");
     Ok(Some(encoded))
 }
@@ -715,11 +701,20 @@ pub(super) fn decode_cover_rgb(path: &Path) -> Result<Option<slint::SharedPixelB
     read_cover_file_bytes(path)?.map(decode_cover_bytes_rgb).transpose()
 }
 
+#[cfg(test)]
 pub(super) fn decode_cover_bytes(encoded: Vec<u8>) -> Result<(Vec<u8>, u32, u32)> {
-    let decoded = decode_cover_image(encoded)?;
+    Ok(prepare_cover_rgba(decode_cover_image(encoded)?))
+}
+
+pub(super) fn prepare_cover_rgba(decoded: image::DynamicImage) -> (Vec<u8>, u32, u32) {
+    let decoded = if decoded.width() > 480 || decoded.height() > 640 {
+        decoded.thumbnail(480, 640)
+    } else {
+        decoded
+    };
     let rgba = decoded.into_rgba8();
     let (width, height) = rgba.dimensions();
-    Ok((rgba.into_raw(), width, height))
+    (rgba.into_raw(), width, height)
 }
 
 /// Composite translucent cover pixels onto `Theme.fill` (`#dddddd`) so Slint's
@@ -778,27 +773,6 @@ fn decode_cover_image(encoded: Vec<u8>) -> Result<image::DynamicImage> {
     } else {
         decoded
     })
-}
-
-#[cfg(not(windows))]
-pub(super) fn publish_cover(temporary: &Path, target: &Path) -> Result<()> {
-    std::fs::rename(temporary, target).context("Publish the cached cover")
-}
-
-#[cfg(windows)]
-pub(super) fn publish_cover(temporary: &Path, target: &Path) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
-    }
-    let temporary: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
-    let target: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-    // Both NUL-terminated paths remain alive for the synchronous replacement.
-    if unsafe { MoveFileExW(temporary.as_ptr(), target.as_ptr(), 0x1 | 0x8) } == 0 {
-        return Err(std::io::Error::last_os_error()).context("Publish the cached cover");
-    }
-    Ok(())
 }
 
 fn seed_demo_resume(store: &Store, account: &str, demo: &DemoData) -> Result<()> {

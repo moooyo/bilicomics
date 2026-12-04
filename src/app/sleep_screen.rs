@@ -145,8 +145,14 @@ fn decode_cover_cancellable(encoded: Vec<u8>, check: &dyn Fn() -> Result<()>,
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
     let measured = trace.map(|_| crate::performance::Span::start());
-    let mut image = reader.decode()?;
+    let image = reader.decode()?;
     if let (Some(trace), Some(measured)) = (trace, measured) { trace.record("decode", &measured.finish()); }
+    prepare_decoded_cover(image, check, trace)
+}
+
+fn prepare_decoded_cover(mut image: image::DynamicImage, check: &dyn Fn() -> Result<()>,
+    trace: Option<crate::performance::Operation>) -> Result<PreparedCover>
+{
     check()?;
     if image.width() > MAX_COVER_WIDTH || image.height() > MAX_COVER_HEIGHT {
         let measured = trace.map(|_| crate::performance::Span::start());
@@ -436,10 +442,10 @@ impl App {
             let measured = worker_token.trace.map(|_| crate::performance::Span::start());
             let candidate = worker_candidate.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take().context("The sleep-cover candidate was already consumed")?;
-            let verified = candidate.verify_cancellable(&|| worker_token.is_cancelled())?;
-            if let (Some(trace), Some(measured)) = (worker_token.trace, measured) { trace.record("verify", &measured.finish()); }
+            let decoded = candidate.decode_cancellable(&|| worker_token.is_cancelled())?;
+            if let (Some(trace), Some(measured)) = (worker_token.trace, measured) { trace.record("decode", &measured.finish()); }
             worker_token.check()?;
-            let prepared = decode_cover_cancellable(verified.bytes, &|| worker_token.check(), worker_token.trace)?;
+            let prepared = prepare_decoded_cover(decoded, &|| worker_token.check(), worker_token.trace)?;
             worker_token.check()?;
             let measured = worker_token.trace.map(|_| crate::performance::Span::start());
             covers::publish_sleep_cover(&data_dir, &file_name, &prepared.luma, prepared.width, prepared.height)?;

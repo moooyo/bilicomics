@@ -95,23 +95,13 @@ fn capture_with(
         "Y8INV" => "Y8INV",
         _ => return Err(failure("Native display mode is unknown")),
     };
-    let first = read_metadata(source)?;
-    let direction = if first.automatic {
+    let metadata = read_metadata(source)?;
+    let direction = if metadata.automatic {
         holding(profile, &read_query(source, Query::Holding)?)?
     } else {
         "FIXED"
     };
-    if read_metadata(source)? != first {
-        return Err(failure("Native framebuffer or accelerometer availability changed"));
-    }
-    if first.automatic && holding(profile, &read_query(source, Query::Holding)?)? != direction {
-        return Err(failure("Native portrait holding direction changed"));
-    }
-    let power = read_query(source, Query::Power)?;
-    if record_text(&power)? != "active" {
-        return Ok("not-active".into());
-    }
-    Ok(format!("ready:{mode}:{direction}:{}", first.rotation))
+    Ok(format!("ready:{mode}:{direction}:{}", metadata.rotation))
 }
 
 #[cfg(all(feature = "kindle", target_os = "linux"))]
@@ -122,7 +112,7 @@ pub(super) fn capture(profile: DeviceProfile) -> Result<String, PlatformError> {
 #[cfg(all(feature = "kindle", target_os = "linux"))]
 mod system {
     use super::*;
-    use crate::platform::{DeviceControl, native::NativeControl, validate_native_launch_approval};
+    use crate::platform::validate_native_launch_approval;
     use crate::power_events::dbus_observer::DbusLipcClient;
     use std::time::Instant;
 
@@ -165,8 +155,9 @@ mod system {
         }
 
         fn metadata(&mut self, _: Duration) -> Result<PortraitMetadata, PlatformError> {
-            let native = NativeControl::new(self.profile)?;
-            let observed = slint_backend_kindle::probe_native_framebuffer(native.native_viewport())?;
+            let observed = slint_backend_kindle::probe_native_framebuffer(
+                Some(self.profile.native_framebuffer_size()),
+            )?;
             let automatic = slint_backend_kindle::native_accelerometer_available()?;
             Ok(PortraitMetadata {
                 automatic,
@@ -240,12 +231,11 @@ mod tests {
         fn new(automatic: bool) -> Self {
             let mut queries = vec![(Query::Power, "active"), (Query::Mode, "Y8INV\n")];
             if automatic {
-                queries.extend([(Query::Holding, "U\n"), (Query::Holding, "U")]);
+                queries.push((Query::Holding, "U\n"));
             }
-            queries.push((Query::Power, "active\n"));
             Self {
                 queries: queries.into_iter().map(|(query, value)| (query, value.into())).collect(),
-                metadata: vec![PortraitMetadata { automatic, rotation: 3 }; 2].into(),
+                metadata: vec![PortraitMetadata { automatic, rotation: 3 }].into(),
                 reads: Vec::new(),
                 budgets: Vec::new(),
                 elapsed: Duration::ZERO,
@@ -284,52 +274,39 @@ mod tests {
     }
 
     #[test]
-    fn capture_preserves_the_original_sampling_order_and_one_deadline() {
+    fn capture_samples_each_property_once_under_one_deadline() {
         let mut fixture = Fixture::new(true);
         assert_eq!(capture_with(DeviceProfile::Scribe, &mut fixture).unwrap(), "ready:Y8INV:U:3");
         assert_eq!(fixture.reads, vec![
             Read::Query(Query::Power), Read::Query(Query::Mode), Read::Metadata,
-            Read::Query(Query::Holding), Read::Metadata, Read::Query(Query::Holding),
-            Read::Query(Query::Power),
+            Read::Query(Query::Holding),
         ]);
         assert!(fixture.budgets.windows(2).all(|pair| pair[0] > pair[1]));
     }
 
     #[test]
-    fn fixed_devices_skip_holding_but_repeat_metadata_and_active_checks() {
+    fn fixed_devices_skip_holding_query() {
         let mut fixture = Fixture::new(false);
         fixture.replace(Query::Mode, 0, "Y8");
         assert_eq!(capture_with(DeviceProfile::Paperwhite5, &mut fixture).unwrap(), "ready:Y8:FIXED:3");
         assert_eq!(fixture.reads, vec![
             Read::Query(Query::Power), Read::Query(Query::Mode), Read::Metadata,
-            Read::Metadata, Read::Query(Query::Power),
         ]);
     }
 
     #[test]
-    fn metadata_and_normalized_holding_must_remain_consistent() {
-        for second in [
-            PortraitMetadata { automatic: true, rotation: 1 },
-            PortraitMetadata { automatic: false, rotation: 3 },
-            PortraitMetadata { automatic: true, rotation: 4 },
-        ] {
-            let mut fixture = Fixture::new(true);
-            fixture.metadata[1] = second;
-            assert!(capture_with(DeviceProfile::Scribe, &mut fixture).is_err());
-            assert_eq!(fixture.reads.len(), 5);
-        }
+    fn invalid_rotation_metadata_is_rejected() {
         let mut fixture = Fixture::new(true);
-        fixture.replace(Query::Holding, 1, "R");
+        fixture.metadata[0] = PortraitMetadata { automatic: true, rotation: 4 };
         assert!(capture_with(DeviceProfile::Scribe, &mut fixture).is_err());
-        assert_eq!(fixture.reads.len(), 6);
+        assert_eq!(fixture.reads.len(), 3);
     }
 
     #[test]
     fn only_the_reviewed_scribe_profile_normalizes_lateral_values() {
-        for (first, second, expected) in [("L", "U", "U"), ("D", "R\n", "D")] {
+        for (raw, expected) in [("L", "U"), ("R\n", "D")] {
             let mut fixture = Fixture::new(true);
-            fixture.replace(Query::Holding, 0, first);
-            fixture.replace(Query::Holding, 1, second);
+            fixture.replace(Query::Holding, 0, raw);
             assert_eq!(capture_with(DeviceProfile::Scribe, &mut fixture).unwrap(),
                 format!("ready:Y8INV:{expected}:3"));
         }
@@ -345,12 +322,10 @@ mod tests {
     #[test]
     fn printable_non_active_power_is_distinct_from_malformed_power() {
         for value in ["screenSaver", "goingToScreenSaver\n", "pending dismissal", " "] {
-            for index in 0..=1 {
-                let mut fixture = Fixture::new(true);
-                fixture.replace(Query::Power, index, value);
-                assert_eq!(capture_with(DeviceProfile::Scribe, &mut fixture).unwrap(), "not-active");
-                assert_eq!(fixture.reads.len(), if index == 0 { 1 } else { 7 });
-            }
+            let mut fixture = Fixture::new(true);
+            fixture.replace(Query::Power, 0, value);
+            assert_eq!(capture_with(DeviceProfile::Scribe, &mut fixture).unwrap(), "not-active");
+            assert_eq!(fixture.reads.len(), 1);
         }
     }
 

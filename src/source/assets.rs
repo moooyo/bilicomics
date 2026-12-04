@@ -115,6 +115,21 @@ impl SigningAssetCache {
         Ok(Some(snapshot))
     }
 
+    /// Populate the cache directly after the caller has already verified the
+    /// pinned digest and published `path`, avoiding a redundant disk read and rehash.
+    pub(super) fn seed_verified(&self, path: &Path, bytes: Vec<u8>) -> Result<()> {
+        let mut cached = self.entry.lock().unwrap_or_else(|error| error.into_inner());
+        let metadata = fs::symlink_metadata(path)
+            .map_err(|_| SourceError::capability("signing_asset_missing"))?;
+        if !metadata.file_type().is_file() || metadata.len() != bytes.len() as u64 {
+            *cached = None;
+            return Err(SourceError::capability("signing_asset_integrity_failed"));
+        }
+        let snapshot = Arc::new(VerifiedSigningAsset { bytes: Arc::from(bytes.into_boxed_slice()) });
+        *cached = Some(Entry { path: path.to_owned(), stamp: FileStamp::new(&metadata), snapshot });
+        Ok(())
+    }
+
     #[cfg(test)]
     fn statistics(&self) -> (usize, usize, usize) {
         (self.reads.load(Ordering::Relaxed), self.hashes.load(Ordering::Relaxed), self.hits.load(Ordering::Relaxed))

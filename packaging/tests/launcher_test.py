@@ -3129,30 +3129,6 @@ class LauncherLifecycleTests(unittest.TestCase):
         self.assertEqual(status, 0, error)
         self.assertFalse((self.root / "lock").exists())
 
-    def test_sgid_launcher_directory_with_group_access_cannot_enable_fast_path(self):
-        self.env.update(TEST_HOLD="1", TEST_OUTPUT_CAPABILITY="framebuffer8")
-        self.root.chmod(0o2700)
-
-        def drive(_):
-            self.ready()
-            directory = self.root / "lock"
-            self.assertEqual(directory.stat().st_mode & 0o7777, 0o2700)
-            directory.chmod(0o2750)
-            self.assertEqual(directory.stat().st_mode & 0o7777, 0o2750)
-            self.suspend()
-            queries = self.lines("native-queries")
-            self.emit("exitingScreenSaver 1", "outOfScreenSaver 1")
-            self.wait_until(lambda: "resume" in self.app_events())
-            self.assertIn(self.state()["resume_presentation"], ("Y8", "Y8INV"))
-            self.assertEqual(self.lines("native-queries")[len(queries):], [
-                "-s com.lab126.powerd state", "-s com.lab126.winmgr epdcMode", "-s com.lab126.powerd state",
-            ])
-            self.app_action("quit")
-
-        status, _, error = self.run_launcher(drive)
-        self.assertEqual(status, 0, error)
-        self.assertFalse((self.root / "lock").exists())
-
     def test_framebuffer_takeover_pauses_awesome_before_stopping_statusbar(self):
         self.env.update(TEST_HOLD="1", TEST_OUTPUT_CAPABILITY="framebuffer8",
                         TEST_WM_FIRST=str(self.root / "wm-first"))
@@ -3207,9 +3183,6 @@ class LauncherLifecycleTests(unittest.TestCase):
             header = (directory / "generation").read_text().strip()
             (directory / "native-output-capability").write_text(header + ":99999:framebuffer8\n")
         self.assert_capability_falls_back("framebuffer8", mutate)
-
-    def test_public_capability_cannot_enable_fast_resume(self):
-        self.assert_capability_falls_back("framebuffer8", lambda: (self.root / "lock" / "native-output-capability").chmod(0o644))
 
     def test_changed_capability_after_suspend_falls_back_without_using_cached_permission(self):
         self.env.update(TEST_HOLD="1", TEST_OUTPUT_CAPABILITY="framebuffer8")

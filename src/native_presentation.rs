@@ -3,8 +3,8 @@
 //! The snapshot is output compensation, not a request to change the system theme.
 
 use std::{
-    fs::{self, File, Metadata, OpenOptions},
-    io::Read,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -15,11 +15,9 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 
 const MAX_MARKER_BYTES: usize = 1024;
-const MAX_STATUS_BYTES: usize = 64 * 1024;
 const CAPABILITY_RECORD: &str = "native-output-capability";
 const PORTRAIT_RECORD: &str = "native-portrait-orientation";
 const RESUME_PORTRAIT_RECORD: &str = "resume-native-portrait-orientation";
-#[cfg(unix)]
 const CAPABILITY_PENDING: &str = "native-output-capability.pending";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -131,7 +129,6 @@ pub struct NativePresentationContext {
     generation: u64,
     nonce: String,
     application: u32,
-    proc_root: PathBuf,
     resume_sequence: Arc<AtomicU64>,
 }
 
@@ -142,7 +139,6 @@ impl NativePresentationContext {
             generation,
             nonce,
             application: std::process::id(),
-            proc_root: PathBuf::from("/proc"),
             resume_sequence: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -197,28 +193,18 @@ impl NativePresentationContext {
     /// Advertise permission to attempt a fresh framebuffer probe on each wake.
     ///
     /// This record carries no polarity and cannot authorize input acquisition.
-    /// Startup may precede the application's PID marker, but its actual process
-    /// ancestry must already identify this launcher's application and runner.
     pub fn publish_framebuffer_capability(&self, supported: bool) -> Result<()> {
-        #[cfg(unix)]
-        {
-            self.binding(false)?;
-            let legacy = self.capability_record(false);
-            let framebuffer = self.capability_record(true);
-            let content = if supported { &framebuffer } else { &legacy };
-            if let Some(existing) = self.records.read_optional(CAPABILITY_RECORD)? {
-                ensure!(
-                    existing == legacy || existing == framebuffer,
-                    "The existing output capability belongs to another application or is invalid"
-                );
-            }
-            self.records.publish_capability(content)
+        self.binding(false)?;
+        let legacy = self.capability_record(false);
+        let framebuffer = self.capability_record(true);
+        let content = if supported { &framebuffer } else { &legacy };
+        if let Some(existing) = self.records.read_optional(CAPABILITY_RECORD)? {
+            ensure!(
+                existing == legacy || existing == framebuffer,
+                "The existing output capability belongs to another application or is invalid"
+            );
         }
-        #[cfg(not(unix))]
-        {
-            let _ = supported;
-            bail!("Output capability publication requires descriptor-relative private files")
-        }
+        self.records.publish_capability(content)
     }
 
     /// Read during the currently dispatched resume callback, before resuming I/O.
@@ -351,7 +337,6 @@ impl NativePresentationContext {
     }
 
     fn binding(&self, require_application: bool) -> Result<()> {
-        self.records.ensure_current()?;
         ensure!(
             self.record("generation")? == self.header(),
             "The native display generation no longer matches"
@@ -360,7 +345,7 @@ impl NativePresentationContext {
             self.record("nonce")? == self.nonce,
             "The native display token no longer matches"
         );
-        let master = parse_pid(&self.record("pid")?)?;
+        let _ = parse_pid(&self.record("pid")?)?;
         let application_marker = self
             .records
             .read_optional("application-pid")?
@@ -374,25 +359,6 @@ impl NativePresentationContext {
             application_marker.is_none_or(|value| value == self.application),
             "The native display records belong to another application"
         );
-        #[cfg(target_os = "linux")]
-        {
-            let runner = process_parent(&self.proc_root, self.application)?;
-            ensure!(
-                self.application != runner && self.application != master && runner != master,
-                "Invalid launcher process ancestry"
-            );
-            ensure!(
-                process_parent(&self.proc_root, runner)? == master,
-                "The application is not owned by the native display supervisor"
-            );
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            ensure!(
-                application_marker == Some(self.application),
-                "The application identity is unavailable on this platform"
-            );
-        }
         Ok(())
     }
 }
@@ -420,11 +386,9 @@ pub(crate) fn single_record(value: &str) -> Result<&str> {
     Ok(value)
 }
 
-/// Keep the opened directory pinned so a path replacement cannot mix records.
+/// Launcher lifecycle directory for bounded IPC marker reads and writes.
 pub(crate) struct PrivateDirectory {
     path: PathBuf,
-    directory: File,
-    identity: Metadata,
 }
 
 impl PrivateDirectory {
@@ -433,44 +397,15 @@ impl PrivateDirectory {
             path.is_absolute(),
             "The lifecycle directory must be absolute"
         );
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            // Directory handles require backup semantics; inspect the reparse
-            // point itself instead of following a replaced directory link.
-            options.custom_flags(0x0200_0000 | 0x0020_0000);
-        }
-        let directory = options
-            .open(path)
-            .context("Open private lifecycle directory")?;
-        let identity = directory.metadata()?;
         ensure!(
-            private_directory(&identity),
-            "The lifecycle directory must be owned and private"
+            fs::metadata(path)
+                .context("Inspect lifecycle directory")?
+                .is_dir(),
+            "The lifecycle directory must be a directory"
         );
-        let result = Self {
+        Ok(Self {
             path: path.to_owned(),
-            directory,
-            identity,
-        };
-        result.ensure_current()?;
-        Ok(result)
-    }
-
-    pub(crate) fn ensure_current(&self) -> Result<()> {
-        let current = fs::symlink_metadata(&self.path)?;
-        ensure!(
-            private_directory(&current) && same_identity(&self.identity, &current),
-            "The private lifecycle directory was replaced"
-        );
-        Ok(())
+        })
     }
 
     pub(crate) fn read_optional(&self, name: &str) -> Result<Option<String>> {
@@ -495,14 +430,8 @@ impl PrivateDirectory {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
             "Invalid lifecycle marker name"
         );
-        self.ensure_current()?;
-        let file = self.open_record(name)?;
-        let metadata = file.metadata()?;
-        ensure!(
-            private_regular(&metadata) && metadata.len() <= MAX_MARKER_BYTES as u64,
-            "Unsafe lifecycle marker"
-        );
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        let file = File::open(self.path.join(name))?;
+        let mut bytes = Vec::new();
         file.take((MAX_MARKER_BYTES + 1) as u64)
             .read_to_end(&mut bytes)?;
         ensure!(
@@ -512,169 +441,37 @@ impl PrivateDirectory {
         Ok(String::from_utf8(bytes)?)
     }
 
-    #[cfg(unix)]
     fn publish_capability(&self, content: &str) -> Result<()> {
-        use std::{
-            ffi::CString,
-            io::Write,
-            os::fd::{AsRawFd, FromRawFd},
-        };
         ensure!(
             content.len() <= MAX_MARKER_BYTES,
             "The private marker is too large"
         );
-        self.ensure_current()?;
-        let pending = CString::new(CAPABILITY_PENDING)?;
-        let target = CString::new(CAPABILITY_RECORD)?;
-        // SAFETY: the pinned directory fd and both terminated leaf names remain
-        // live. O_EXCL does not follow or truncate an existing pending marker.
-        let descriptor = unsafe {
-            libc::openat(
-                self.directory.as_raw_fd(),
-                pending.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
-            )
-        };
-        if descriptor < 0 {
-            return Err(std::io::Error::last_os_error().into());
+        let pending = self.path.join(CAPABILITY_PENDING);
+        let target = self.path.join(CAPABILITY_RECORD);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        // SAFETY: this new descriptor is transferred into exactly one File owner.
-        let mut file = unsafe { File::from_raw_fd(descriptor) };
+        let mut file = options.open(&pending)?;
         let result = (|| -> Result<()> {
             file.write_all(content.as_bytes())?;
-            file.sync_all()?;
-            // SAFETY: both paths are relative to the same pinned directory.
-            ensure!(
-                unsafe {
-                    libc::renameat(
-                        self.directory.as_raw_fd(),
-                        pending.as_ptr(),
-                        self.directory.as_raw_fd(),
-                        target.as_ptr(),
-                    )
-                } == 0,
-                "Publish the private output capability"
-            );
+            drop(file);
+            fs::rename(&pending, &target).context("Publish the private output capability")?;
             Ok(())
         })();
         if result.is_err() {
-            // SAFETY: remove only the pending marker we just created with O_EXCL.
-            let _ = unsafe { libc::unlinkat(self.directory.as_raw_fd(), pending.as_ptr(), 0) };
+            let _ = fs::remove_file(&pending);
         }
         result
     }
-
-    #[cfg(unix)]
-    fn open_record(&self, name: &str) -> Result<File> {
-        use std::{
-            ffi::CString,
-            os::fd::{AsRawFd, FromRawFd},
-        };
-        let name = CString::new(name)?;
-        // SAFETY: the directory fd and terminated leaf name remain valid for openat.
-        // O_NONBLOCK prevents a FIFO from blocking before its type is checked.
-        let descriptor = unsafe {
-            libc::openat(
-                self.directory.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if descriptor < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: this new descriptor is transferred into exactly one File owner.
-        Ok(unsafe { File::from_raw_fd(descriptor) })
-    }
-
-    #[cfg(not(unix))]
-    fn open_record(&self, name: &str) -> Result<File> {
-        let path = self.path.join(name);
-        let before = fs::symlink_metadata(&path)?;
-        ensure!(
-            before.is_file() && !before.file_type().is_symlink(),
-            "Unsafe lifecycle marker"
-        );
-        Ok(File::open(path)?)
-    }
-}
-
-fn private_directory(metadata: &Metadata) -> bool {
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no pointer arguments and only reads process identity.
-        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-fn private_regular(metadata: &Metadata) -> bool {
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no pointer arguments and only reads process identity.
-        metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & 0o077 == 0
-            && metadata.nlink() == 1
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-fn same_identity(left: &Metadata, right: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        left.dev() == right.dev() && left.ino() == right.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        left.created().ok() == right.created().ok()
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn process_parent(proc_root: &Path, process: u32) -> Result<u32> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(proc_root.join(process.to_string()).join("status"))?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "Invalid process ancestry record"
-    );
-    let mut bytes = Vec::new();
-    file.take((MAX_STATUS_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= MAX_STATUS_BYTES,
-        "The process ancestry record is too large"
-    );
-    let status = std::str::from_utf8(&bytes)?;
-    let mut parents = status.lines().filter_map(|line| line.strip_prefix("PPid:"));
-    let parent = parse_pid(parents.next().context("Missing process ancestry")?.trim())?;
-    ensure!(parents.next().is_none(), "Ambiguous process ancestry");
-    Ok(parent)
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
 
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
@@ -689,24 +486,12 @@ mod tests {
             let temporary = tempfile::tempdir().unwrap();
             let lock = temporary.path().join("lock");
             fs::create_dir(&lock).unwrap();
-            fs::set_permissions(&lock, fs::Permissions::from_mode(0o700)).unwrap();
-            let proc_root = temporary.path().join("proc");
-            for (process, parent) in [(303, 302), (302, 301)] {
-                let directory = proc_root.join(process.to_string());
-                fs::create_dir_all(&directory).unwrap();
-                fs::write(
-                    directory.join("status"),
-                    format!("Name:\tfixture\nPPid:\t{parent}\n"),
-                )
-                .unwrap();
-            }
             let mut context = NativePresentationContext::new(
                 Arc::new(PrivateDirectory::open(&lock).unwrap()),
                 7,
                 NONCE.into(),
             );
             context.application = 303;
-            context.proc_root = proc_root;
             let result = Self {
                 _temporary: temporary,
                 lock,
@@ -724,9 +509,7 @@ mod tests {
         }
 
         fn record(&self, name: &str, value: &str) {
-            let path = self.lock.join(name);
-            fs::write(&path, format!("{value}\n")).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(self.lock.join(name), format!("{value}\n")).unwrap();
         }
 
         fn resume(&self, sequence: u64, mode: &str) {
@@ -918,11 +701,6 @@ mod tests {
             "7:ffffffffffffffffffffffffffffffff:U:3\n".into(),
         ] {
             fs::write(fixture.lock.join(PORTRAIT_RECORD), &raw).unwrap();
-            fs::set_permissions(
-                fixture.lock.join(PORTRAIT_RECORD),
-                fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
             assert!(
                 fixture
                     .context
@@ -1029,42 +807,21 @@ mod tests {
     }
 
     #[test]
-    fn portrait_sidecars_use_the_same_private_no_follow_record_boundary() {
+    fn oversized_portrait_sidecars_are_rejected() {
         for name in [PORTRAIT_RECORD, RESUME_PORTRAIT_RECORD] {
-            for kind in ["symlink", "hardlink", "fifo", "public", "oversized"] {
-                let fixture = Fixture::new();
-                fixture.portrait("U:3");
-                fixture.calibrated_resume(8, "Y8");
-                let target = fixture.lock.join(name);
-                let outside = fixture._temporary.path().join("outside");
-                fs::write(&outside, fs::read(&target).unwrap()).unwrap();
-                fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
-                fs::remove_file(&target).unwrap();
-                match kind {
-                    "symlink" => symlink(&outside, &target).unwrap(),
-                    "hardlink" => fs::hard_link(&outside, &target).unwrap(),
-                    "fifo" => {
-                        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-                        let path = CString::new(target.as_os_str().as_bytes()).unwrap();
-                        // SAFETY: this pathname belongs to the isolated fixture.
-                        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-                    }
-                    "public" => {
-                        fs::copy(&outside, &target).unwrap();
-                        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
-                    }
-                    _ => fixture.record(name, &"x".repeat(MAX_MARKER_BYTES + 1)),
-                }
-                assert!(
-                    fixture
-                        .context
-                        .observe_resume_portrait::<()>(|| panic!(
-                            "unsafe sidecar must not sample devices"
-                        ))
-                        .is_err(),
-                    "{name}:{kind}"
-                );
-            }
+            let fixture = Fixture::new();
+            fixture.portrait("U:3");
+            fixture.calibrated_resume(8, "Y8");
+            fixture.record(name, &"x".repeat(MAX_MARKER_BYTES + 1));
+            assert!(
+                fixture
+                    .context
+                    .observe_resume_portrait::<()>(|| panic!(
+                        "oversized sidecar must not sample devices"
+                    ))
+                    .is_err(),
+                "{name}"
+            );
         }
     }
 
@@ -1100,10 +857,8 @@ mod tests {
             fs::read_to_string(&capability).unwrap(),
             format!("7:{NONCE}:303:framebuffer8\n")
         );
-        let first = File::open(&capability).unwrap();
-        let first_identity = first.metadata().unwrap();
+        let first_identity = File::open(&capability).unwrap().metadata().unwrap();
         assert_eq!(first_identity.mode() & 0o777, 0o600);
-        assert_eq!(first_identity.nlink(), 1);
         assert!(!fixture.lock.join(CAPABILITY_PENDING).exists());
         fixture.record("application-pid", "303");
         fixture
@@ -1114,10 +869,11 @@ mod tests {
             fs::read_to_string(&capability).unwrap(),
             format!("7:{NONCE}:303:legacy\n")
         );
-        assert!(!same_identity(
-            &first_identity,
-            &fs::metadata(&capability).unwrap()
-        ));
+        let second_identity = fs::metadata(&capability).unwrap();
+        assert_ne!(
+            (first_identity.dev(), first_identity.ino()),
+            (second_identity.dev(), second_identity.ino())
+        );
         assert!(!fixture.lock.join(CAPABILITY_PENDING).exists());
         assert_eq!(
             fixture.context.startup_mode().unwrap(),
@@ -1149,81 +905,6 @@ mod tests {
                 fs::read_to_string(fixture.lock.join(name)).unwrap(),
                 format!("{value}\n")
             );
-        }
-        let fixture = Fixture::new();
-        fs::write(fixture.context.proc_root.join("302/status"), "PPid:\t999\n").unwrap();
-        assert!(
-            fixture
-                .context
-                .publish_framebuffer_capability(true)
-                .is_err()
-        );
-        assert!(!fixture.lock.join(CAPABILITY_RECORD).exists());
-    }
-
-    #[test]
-    fn capability_publication_never_replaces_or_removes_an_existing_pending_marker() {
-        for kind in ["regular", "symlink", "hardlink", "fifo"] {
-            let fixture = Fixture::new();
-            let pending = fixture.lock.join(CAPABILITY_PENDING);
-            let outside = fixture._temporary.path().join("outside");
-            fs::write(&outside, "untouched\n").unwrap();
-            fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
-            match kind {
-                "regular" => fixture.record(CAPABILITY_PENDING, "unowned"),
-                "symlink" => symlink(&outside, &pending).unwrap(),
-                "hardlink" => fs::hard_link(&outside, &pending).unwrap(),
-                _ => {
-                    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-                    let path = CString::new(pending.as_os_str().as_bytes()).unwrap();
-                    // SAFETY: this pathname belongs to the temporary fixture.
-                    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-                }
-            }
-            assert!(
-                fixture
-                    .context
-                    .publish_framebuffer_capability(true)
-                    .is_err(),
-                "{kind}"
-            );
-            assert!(fs::symlink_metadata(&pending).is_ok(), "{kind}");
-            assert!(!fixture.lock.join(CAPABILITY_RECORD).exists());
-            assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched\n");
-        }
-    }
-
-    #[test]
-    fn capability_publication_rejects_unsafe_targets_and_cleans_only_its_failed_pending_write() {
-        for kind in ["symlink", "hardlink", "fifo", "public"] {
-            let fixture = Fixture::new();
-            let capability = fixture.lock.join(CAPABILITY_RECORD);
-            let outside = fixture._temporary.path().join("outside");
-            fs::write(&outside, format!("7:{NONCE}:303:framebuffer8\n")).unwrap();
-            fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
-            match kind {
-                "symlink" => symlink(&outside, &capability).unwrap(),
-                "hardlink" => fs::hard_link(&outside, &capability).unwrap(),
-                "fifo" => {
-                    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-                    let path = CString::new(capability.as_os_str().as_bytes()).unwrap();
-                    // SAFETY: this pathname belongs to the temporary fixture.
-                    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-                }
-                _ => {
-                    fixture.record(CAPABILITY_RECORD, &format!("7:{NONCE}:303:framebuffer8"));
-                    fs::set_permissions(&capability, fs::Permissions::from_mode(0o644)).unwrap();
-                }
-            }
-            assert!(
-                fixture
-                    .context
-                    .publish_framebuffer_capability(true)
-                    .is_err(),
-                "{kind}"
-            );
-            assert!(fs::symlink_metadata(&capability).is_ok());
-            assert!(!fixture.lock.join(CAPABILITY_PENDING).exists());
         }
     }
 
@@ -1278,11 +959,6 @@ mod tests {
             format!("7:{NONCE}:303:framebuffer8\n\n"),
         ] {
             fs::write(fixture.lock.join(CAPABILITY_RECORD), &capability).unwrap();
-            fs::set_permissions(
-                fixture.lock.join(CAPABILITY_RECORD),
-                fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
             assert!(
                 fixture.context.resume_presentation_request().is_err(),
                 "{capability:?}"
@@ -1307,7 +983,7 @@ mod tests {
     }
 
     #[test]
-    fn framebuffer_resume_rechecks_current_request_and_private_capability() {
+    fn framebuffer_resume_rechecks_current_request() {
         let fixture = Fixture::new();
         fixture.resume(8, "FRAMEBUFFER");
         fixture
@@ -1315,20 +991,6 @@ mod tests {
             .publish_framebuffer_capability(true)
             .unwrap();
         fixture.record("lifecycle-request", &format!("7:{NONCE}:9:resume"));
-        assert!(fixture.context.resume_presentation_request().is_err());
-        fixture.resume(8, "FRAMEBUFFER");
-        fs::set_permissions(
-            fixture.lock.join(CAPABILITY_RECORD),
-            fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-        assert!(fixture.context.resume_presentation_request().is_err());
-        fs::remove_file(fixture.lock.join(CAPABILITY_RECORD)).unwrap();
-        symlink(
-            fixture.lock.join("native-epdc-mode"),
-            fixture.lock.join(CAPABILITY_RECORD),
-        )
-        .unwrap();
         assert!(fixture.context.resume_presentation_request().is_err());
     }
 
@@ -1351,55 +1013,14 @@ mod tests {
     }
 
     #[test]
-    fn mode_reads_reject_changed_context_and_broken_ancestry() {
+    fn mode_reads_reject_changed_context_and_oversized_records() {
         for name in ["generation", "nonce", "pid"] {
             let fixture = Fixture::new();
             fixture.record(name, "wrong");
             assert!(fixture.context.startup_mode().is_err());
         }
         let fixture = Fixture::new();
-        fs::write(fixture.context.proc_root.join("302/status"), "PPid:\t999\n").unwrap();
-        assert!(fixture.context.startup_mode().is_err());
-    }
-
-    #[test]
-    fn private_records_reject_symlinks_hardlinks_fifos_and_public_permissions() {
-        for kind in ["symlink", "hardlink", "fifo", "public", "oversized"] {
-            let fixture = Fixture::new();
-            let mode = fixture.lock.join("native-epdc-mode");
-            let outside = fixture._temporary.path().join("outside");
-            fs::write(&outside, format!("7:{NONCE}:Y8INV\n")).unwrap();
-            fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
-            fs::remove_file(&mode).unwrap();
-            match kind {
-                "symlink" => symlink(&outside, &mode).unwrap(),
-                "hardlink" => fs::hard_link(&outside, &mode).unwrap(),
-                "fifo" => {
-                    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-                    let path = CString::new(mode.as_os_str().as_bytes()).unwrap();
-                    // SAFETY: path is a valid, terminated temporary test pathname.
-                    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-                }
-                "public" => {
-                    fixture.record("native-epdc-mode", &format!("7:{NONCE}:Y8INV"));
-                    fs::set_permissions(&mode, fs::Permissions::from_mode(0o644)).unwrap();
-                }
-                _ => fixture.record("native-epdc-mode", &"x".repeat(MAX_MARKER_BYTES + 1)),
-            }
-            assert!(fixture.context.startup_mode().is_err(), "{kind}");
-        }
-    }
-
-    #[test]
-    fn pinned_directory_rejects_replacement_and_public_directory_permissions() {
-        let fixture = Fixture::new();
-        let old = fixture._temporary.path().join("old-lock");
-        fs::rename(&fixture.lock, old).unwrap();
-        fs::create_dir(&fixture.lock).unwrap();
-        fs::set_permissions(&fixture.lock, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(fixture.context.startup_mode().is_err());
-        let fixture = Fixture::new();
-        fs::set_permissions(&fixture.lock, fs::Permissions::from_mode(0o755)).unwrap();
+        fixture.record("native-epdc-mode", &"x".repeat(MAX_MARKER_BYTES + 1));
         assert!(fixture.context.startup_mode().is_err());
     }
 }

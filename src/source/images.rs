@@ -26,6 +26,18 @@ impl UntrustedCoverCandidate {
     pub(crate) fn verify_cancellable(self, is_cancelled: &dyn Fn() -> bool) -> Result<VerifiedImage> {
         inspect_image_cancellable(self.bytes, Some(4_000_000), is_cancelled)
     }
+
+    /// Decode and validate a cover candidate in a single pass without SHA-256 hashing.
+    pub(crate) fn decode_cancellable(self, is_cancelled: &dyn Fn() -> bool) -> Result<image::DynamicImage> {
+        let (_, _, decoded) = crate::image_integrity::decode_local_image_cancellable_profiled(
+            &self.bytes, Some(4_000_000), is_cancelled, None,
+        ).map_err(|error| match error.kind {
+            crate::image_integrity::IntegrityFailureKind::Corrupt => SourceError::protocol(error.code),
+            crate::image_integrity::IntegrityFailureKind::ResourceLimit
+            | crate::image_integrity::IntegrityFailureKind::Unsupported => SourceError::new(ErrorKind::Capability, error.code),
+        })?.ok_or_else(|| SourceError::new(ErrorKind::Cancelled, "source_work_cancelled"))?;
+        Ok(decoded)
+    }
 }
 
 impl BiliClient {
@@ -277,7 +289,11 @@ mod tests {
         let mut damaged = bytes.clone();
         damaged[16] ^= 1;
         assert!(UntrustedCoverCandidate { bytes: damaged }.verify_cancellable(&|| false).is_err());
-        let cancelled = UntrustedCoverCandidate { bytes }.verify_cancellable(&|| true).unwrap_err();
+        let cancelled = UntrustedCoverCandidate { bytes: bytes.clone() }.verify_cancellable(&|| true).unwrap_err();
         assert_eq!(cancelled.kind, ErrorKind::Cancelled);
+        let hashes_before = crate::image_integrity::identity_computation_count();
+        let decoded = UntrustedCoverCandidate { bytes }.decode_cancellable(&|| false).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2, 3));
+        assert_eq!(crate::image_integrity::identity_computation_count(), hashes_before);
     }
 }

@@ -4,9 +4,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, Metadata, OpenOptions},
-    io::{Read, Write},
-    path::{Component, Path, PathBuf},
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -21,8 +21,6 @@ use crate::image_integrity::{format_sha256_hex, sha256_hex};
 
 include!(concat!(env!("OUT_DIR"), "/demo_assets.rs"));
 
-const MAX_ASSET_BYTES: usize = 32 * 1024 * 1024;
-const MAX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -353,93 +351,21 @@ fn embedded(name: &str) -> Result<&'static [u8]> {
         .with_context(|| format!("Missing embedded demo asset: {name}"))
 }
 
-fn safe_relative(name: &str) -> Result<PathBuf> {
-    ensure!(!name.is_empty() && name.len() <= 512 && !name.contains('\\'), "Invalid demo asset path");
-    let path = Path::new(name);
-    ensure!(path.components().all(|part| matches!(part, Component::Normal(_)))
-        && name.split('/').all(|part| !part.is_empty() && part != "." && part != ".."
-            && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))),
-        "Demo asset paths must be relative names without traversal");
-    Ok(path.to_owned())
-}
-
-fn reject_link(metadata: &Metadata) -> Result<()> {
-    ensure!(!metadata.file_type().is_symlink(), "Demo fixture links are not allowed");
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        ensure!(metadata.file_attributes() & 0x400 == 0, "Demo fixture reparse points are not allowed");
-    }
-    Ok(())
-}
-
-fn prepare_directory(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => { reject_link(&metadata)?; ensure!(metadata.is_dir(), "A demo fixture directory is occupied"); }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(path).context("Create a demo fixture directory")?;
-            let metadata = fs::symlink_metadata(path)?;
-            reject_link(&metadata)?;
-            ensure!(metadata.is_dir(), "The demo fixture directory was replaced");
-        }
-        Err(error) => return Err(error).context("Inspect a demo fixture directory"),
-    }
-    Ok(())
-}
-
 fn materialize(data_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
-    match fs::symlink_metadata(data_dir) {
-        Ok(metadata) => reject_link(&metadata)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("Inspect the isolated demo data directory"),
-    }
-    fs::create_dir_all(data_dir).context("Create the isolated demo data directory")?;
-    let root = data_dir.canonicalize().context("Resolve the isolated demo data directory")?;
-    let fixtures = root.join("fixtures");
-    prepare_directory(&fixtures)?;
+    let fixtures = data_dir.join("fixtures");
+    fs::create_dir_all(&fixtures).context("Create the isolated demo fixture directory")?;
     let mut assets = BTreeMap::new();
-    let mut total_bytes = 0_usize;
-    for (name, bytes) in DEMO_ASSETS {
-        ensure!(bytes.len() <= MAX_ASSET_BYTES, "A bundled demo asset exceeds its size limit");
-        total_bytes = total_bytes.checked_add(bytes.len()).context("Demo asset byte count overflow")?;
-        ensure!(total_bytes <= MAX_TOTAL_BYTES, "Bundled demo assets exceed the total limit");
-        let relative = safe_relative(name)?;
-        let mut parent = fixtures.clone();
-        for part in relative.parent().into_iter().flat_map(Path::components) {
-            parent.push(part.as_os_str());
-            prepare_directory(&parent)?;
+    for &(name, bytes) in DEMO_ASSETS {
+        let destination = fixtures.join(name);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).context("Create a demo fixture directory")?;
         }
-        ensure!(parent.canonicalize()?.starts_with(&fixtures), "A demo asset escaped its fixture directory");
-        let destination = fixtures.join(relative);
-        if !matches_asset(&destination, bytes)? {
+        if fs::read(&destination).ok().as_deref() != Some(bytes) {
             publish(&destination, bytes)?;
         }
-        ensure!(assets.insert((*name).to_owned(), destination).is_none(), "Duplicate embedded demo asset path");
+        ensure!(assets.insert(name.to_owned(), destination).is_none(), "Duplicate embedded demo asset path");
     }
     Ok(assets)
-}
-
-fn matches_asset(path: &Path, bytes: &[u8]) -> Result<bool> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).context("Inspect an existing demo asset"),
-    };
-    reject_link(&metadata)?;
-    ensure!(metadata.is_file(), "A demo fixture file is occupied");
-    if metadata.len() != bytes.len() as u64 { return Ok(false); }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(path).context("Open an existing demo asset")?;
-    let mut existing = Vec::with_capacity(bytes.len());
-    file.take(bytes.len() as u64 + 1).read_to_end(&mut existing)
-        .context("Read an existing demo asset within its byte limit")?;
-    Ok(existing == bytes)
 }
 
 fn publish(destination: &Path, bytes: &[u8]) -> Result<()> {
@@ -447,43 +373,15 @@ fn publish(destination: &Path, bytes: &[u8]) -> Result<()> {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos());
     let temporary = parent.join(format!(".demo-{}-{stamp}-{}.pending", std::process::id(),
         NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary).context("Create a private demo asset temporary file")?;
     let result = (|| {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)
+            .context("Create a demo asset temporary file")?;
         file.write_all(bytes).context("Write a bundled demo asset")?;
-        file.sync_all().context("Sync a bundled demo asset")?;
         drop(file);
-        atomic_replace(&temporary, destination)
+        fs::rename(&temporary, destination).context("Publish a bundled demo asset")
     })();
     if result.is_err() { let _ = fs::remove_file(&temporary); }
     result
-}
-
-#[cfg(not(windows))]
-fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
-    fs::rename(source, destination).context("Publish a bundled demo asset")
-}
-
-#[cfg(windows)]
-fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
-    }
-    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let destination: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
-    // Both NUL-terminated paths remain alive for this synchronous replacement.
-    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0x1 | 0x8) } == 0 {
-        return Err(std::io::Error::last_os_error()).context("Publish a bundled demo asset");
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -507,7 +405,7 @@ mod tests {
         assert!(index.paths.iter().all(|path| path.starts_with("fixtures/") && !path.contains("://")));
         assert!(!demo.indices.iter().any(|index| index.episode_id == "2860113"));
         assert_eq!(demo.account_name, demo.fixture["account"]["name"].as_str().unwrap());
-        let fixture_root = directory.path().canonicalize()?.join("fixtures");
+        let fixture_root = directory.path().join("fixtures");
         assert!(demo.covers.values().all(|path| path.starts_with(&fixture_root)));
         assert!(!directory.path().join("private").exists());
         assert!(!directory.path().join("session.json").exists());
@@ -555,27 +453,6 @@ mod tests {
         assert_eq!(store_book.episodes.len(), 27);
         assert_eq!(store_book.episodes.iter().filter(|episode| episode.readable_at(0)).count(), 3);
         assert!(store_book.comic.last_episode_id.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn fixture_paths_reject_absolute_names_and_traversal() {
-        for name in ["", "/outside.png", "../outside.png", "pages/../outside.png",
-            "C:/outside.png", "pages\\outside.png", "pages//outside.png"] {
-            assert!(safe_relative(name).is_err());
-        }
-        assert!(safe_relative("pages/page-18.png").is_ok());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_fixture_directory_link_cannot_write_into_another_directory() -> Result<()> {
-        use std::os::unix::fs::symlink;
-        let directory = tempfile::tempdir()?;
-        let outside = tempfile::tempdir()?;
-        symlink(outside.path(), directory.path().join("fixtures"))?;
-        assert!(load(directory.path()).is_err());
-        assert_eq!(fs::read_dir(outside.path())?.count(), 0);
         Ok(())
     }
 }

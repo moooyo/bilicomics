@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::Read,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -62,56 +62,26 @@ fn temporary_owner(name: &str) -> Option<u32> {
 }
 
 fn covers_dir(data_dir: &Path, create: bool) -> Result<Option<PathBuf>> {
-    ensure!(
-        data_dir
-            .components()
-            .all(|part| !matches!(part, Component::ParentDir)),
-        "Cover data directory traversal is not allowed"
-    );
     let path = data_dir.join("covers");
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) => {
-            ensure!(
-                metadata.is_dir() && !metadata.file_type().is_symlink(),
-                "Cover cache directory must be a real directory"
-            );
-            Ok(Some(path))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if !create {
-                return Ok(None);
-            }
-            fs::create_dir_all(&path).context("Create the cover cache directory")?;
-            let metadata = fs::symlink_metadata(&path)?;
-            ensure!(
-                metadata.is_dir() && !metadata.file_type().is_symlink(),
-                "Cover cache directory must be a real directory"
-            );
-            Ok(Some(path))
-        }
-        Err(error) => Err(error).context("Inspect the cover cache directory"),
+    if path.is_dir() {
+        return Ok(Some(path));
     }
+    if !create {
+        return Ok(None);
+    }
+    fs::create_dir_all(&path).context("Create the cover cache directory")?;
+    Ok(Some(path))
 }
 
 fn open_regular(path: &Path, writable: bool) -> Result<Option<File>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("Inspect a cached cover object"),
-    };
-    ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
-        "A cached cover must be a regular file"
-    );
-    let mut options = OpenOptions::new();
-    options.read(true).write(writable);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    match options.open(path) {
-        Ok(file) => Ok(Some(file)),
+    match OpenOptions::new().read(true).write(writable).open(path) {
+        Ok(file) => {
+            ensure!(
+                file.metadata()?.is_file(),
+                "A cached cover must be a regular file"
+            );
+            Ok(Some(file))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).context("Open a cached cover object"),
     }
@@ -142,10 +112,6 @@ pub(super) fn read_cover_bytes(data_dir: &Path, name: &str) -> Result<Option<Vec
     let Some(file) = open_regular(&directory.join(name), false)? else {
         return Ok(None);
     };
-    ensure!(
-        file.metadata()?.len() <= MAX_COVER_BYTES,
-        "Cached cover exceeds its byte limit"
-    );
     let mut encoded = Vec::new();
     file.take(MAX_COVER_BYTES + 1)
         .read_to_end(&mut encoded)
@@ -209,12 +175,6 @@ fn publish_png(
 ) -> Result<PathBuf> {
     let directory = covers_dir(data_dir, true)?.context("Create the cached cover directory")?;
     let target = directory.join(name);
-    if let Ok(metadata) = fs::symlink_metadata(&target) {
-        ensure!(
-            metadata.is_file() && !metadata.file_type().is_symlink(),
-            "A cached cover target must be a regular file"
-        );
-    }
     let mut temporary = TemporaryFile::create(&directory)?;
     image::codecs::png::PngEncoder::new(temporary.file_mut())
         .write_image(pixels, width, height, color)
@@ -349,16 +309,6 @@ fn maintain_with_limits(
             break;
         }
         let path = directory.join(&candidate.name);
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !metadata.is_file()
-            || metadata.file_type().is_symlink()
-            || metadata.len() != candidate.bytes
-            || metadata.modified().unwrap_or(UNIX_EPOCH) != candidate.modified
-        {
-            continue;
-        }
         match fs::remove_file(&path) {
             Ok(()) => {
                 total_bytes = total_bytes.saturating_sub(candidate.bytes);
@@ -421,9 +371,6 @@ impl TemporaryFile {
     }
 
     fn publish(mut self, target: &Path) -> Result<()> {
-        self.file_mut()
-            .sync_all()
-            .context("Sync a prepared cover")?;
         drop(self.file.take());
         fs::rename(&self.path, target).context("Publish a cached cover")?;
         self.published = true;

@@ -540,9 +540,9 @@ impl App {
                     let id_for_work = id.clone();
                     app.cover_background(&format!("cover-prepare:{id}"), move || {
                         anyhow::ensure!(!cancelled.load(Ordering::Acquire), "Cover preparation cancelled");
-                        let image = candidate.verify_cancellable(&|| cancelled.load(Ordering::Acquire))?;
+                        let decoded = candidate.decode_cancellable(&|| cancelled.load(Ordering::Acquire))?;
                         anyhow::ensure!(!cancelled.load(Ordering::Acquire), "Cover preparation cancelled");
-                        let (rgba, width, height) = startup::decode_cover_bytes(image.bytes)?;
+                        let (rgba, width, height) = startup::prepare_cover_rgba(decoded);
                         anyhow::ensure!(!cancelled.load(Ordering::Acquire), "Cover preparation cancelled");
                         let path = disk::publish_cover(&data_dir, &file_name, &rgba, width, height)?;
                         Ok((id_for_work, path, rgba, width, height))

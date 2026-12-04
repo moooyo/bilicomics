@@ -136,18 +136,16 @@ impl Store {
         let parent = parent.canonicalize().context("Resolve the metadata directory")?;
         let file_name = requested.file_name().context("The metadata database needs a file name")?;
         let path = parent.join(file_name);
-        if let Ok(metadata) = fs::symlink_metadata(&path) {
-            ensure!(!metadata.file_type().is_symlink(), "The metadata database cannot be a symlink");
-        }
         let connection = Connection::open(&path).context("Open the metadata database")?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let store = Self { path, connection };
-        store.migrate()?;
-        set_private_permissions(&parent, true)?;
-        set_private_permissions(&store.path, false)?;
+        if store.migrate()? {
+            set_private_permissions(&parent, true)?;
+            set_private_permissions(&store.path, false)?;
+        }
         Ok(store)
     }
 
@@ -155,22 +153,22 @@ impl Store {
 
     pub fn reopen(&self) -> Result<Self> { Self::open(&self.path) }
 
-    fn migrate(&self) -> Result<()> {
+    fn migrate(&self) -> Result<bool> {
         let version: i64 = self.connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(version <= SCHEMA_VERSION, "The metadata schema is newer than this application");
-        if version == SCHEMA_VERSION { return Ok(()); }
+        if version == SCHEMA_VERSION { return Ok(false); }
         let transaction = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
         let version: i64 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(version <= SCHEMA_VERSION, "The metadata schema is newer than this application");
         if version == SCHEMA_VERSION {
             transaction.commit()?;
-            return Ok(());
+            return Ok(false);
         }
         if version > 0 {
             migrate_resource_schema(&transaction)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
-            return Ok(());
+            return Ok(true);
         }
         transaction.execute_batch(
             "CREATE TABLE IF NOT EXISTS comics (
@@ -213,7 +211,7 @@ impl Store {
         migrate_resource_schema(&transaction)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn save_comics(&mut self, account: &str, comics: &[Comic]) -> Result<()> {
@@ -1490,28 +1488,13 @@ fn set_private_permissions(path: &Path, directory: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     match fs::set_permissions(path, fs::Permissions::from_mode(if directory { 0o700 } else { 0o600 })) {
         Ok(()) => Ok(()),
-        Err(error) if permission_mode_unavailable(path, &error) => Ok(()),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP)) => Ok(()),
         Err(error) => Err(error).context("Protect metadata permissions"),
     }
 }
 
 #[cfg(not(unix))]
 fn set_private_permissions(_: &Path, _: bool) -> Result<()> { Ok(()) }
-
-#[cfg(target_os = "linux")]
-fn permission_mode_unavailable(path: &Path, error: &std::io::Error) -> bool {
-    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
-    if !matches!(error.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP)) { return false; }
-    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else { return false; };
-    let mut information = MaybeUninit::<libc::statfs>::uninit();
-    // The path is NUL-terminated and the kernel initializes this statfs structure on success.
-    if unsafe { libc::statfs(path.as_ptr(), information.as_mut_ptr()) } != 0 { return false; }
-    let kind = unsafe { information.assume_init() }.f_type as u64;
-    kind == 0x4d44 || kind == 0x2011_bab0
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn permission_mode_unavailable(_: &Path, _: &std::io::Error) -> bool { false }
 
 #[cfg(test)]
 mod tests {

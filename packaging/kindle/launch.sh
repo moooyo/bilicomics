@@ -261,10 +261,6 @@ NATIVE_CAPTURE_STATUS=unknown
 NATIVE_RESUME_PRESENTATION=''
 NATIVE_CAPABILITY_VALID=0
 NATIVE_CAPABILITY_APP=''
-NATIVE_CAPABILITY_APP_BIRTH=''
-NATIVE_CAPABILITY_RUNNER_BIRTH=''
-NATIVE_CAPABILITY_DIRECTORY=''
-NATIVE_CAPABILITY_FILE=''
 NATIVE_NOTICE_PID=''
 NATIVE_NOTICE_BIRTH=''
 LAUNCHER_LOG_PID=''
@@ -591,90 +587,25 @@ read_bounded_line() {
     fi
 }
 
-read_capability_process() {
-    case "$1" in *[!0-9]*|'') return 1 ;; esac
-    IFS= read -r capability_process_stat <"/proc/$1/stat" || return 1
-    [ "${capability_process_stat%% *}" = "$1" ] || return 1
-    capability_process_tail=${capability_process_stat##*) }
-    [ "$capability_process_tail" != "$capability_process_stat" ] || return 1
-    set -- $capability_process_tail
-    [ "$#" -ge 20 ] || return 1
-    CAPABILITY_PROCESS_STATE=$1
-    CAPABILITY_PROCESS_PARENT=$2
-    shift 19
-    CAPABILITY_PROCESS_BIRTH=$1
-    case "$CAPABILITY_PROCESS_STATE:$CAPABILITY_PROCESS_BIRTH" in Z:*|X:*|*:*[!0-9]*|*:) return 1 ;; esac
-}
-
-capability_context_matches() {
-    # These private binding markers are written only by this owning launcher.
-    # The App is the final no-follow/strict-record authority before GETVAR or I/O.
-    [ -f "$LOCK_DIR/nonce" ] && [ ! -L "$LOCK_DIR/nonce" ] || return 1
-    [ -f "$LOCK_DIR/generation" ] && [ ! -L "$LOCK_DIR/generation" ] || return 1
-    [ -f "$LOCK_DIR/application-pid" ] && [ ! -L "$LOCK_DIR/application-pid" ] || return 1
-    IFS= read -r capability_nonce <"$LOCK_DIR/nonce" || return 1
-    IFS= read -r capability_generation <"$LOCK_DIR/generation" || return 1
-    IFS= read -r capability_application <"$LOCK_DIR/application-pid" || return 1
-    [ "$capability_nonce" = "$LAUNCH_TOKEN" ] && [ "$capability_generation" = "$APP_GENERATION:$LAUNCH_TOKEN" ] || return 1
-    [ "$capability_application" = "$NATIVE_CAPABILITY_APP" ] || return 1
-    [ "$capability_application" != "$APP_RUNNER_PID" ] && [ "$capability_application" != "$$" ] || return 1
-    read_capability_process "$capability_application" || return 1
-    [ "$CAPABILITY_PROCESS_PARENT" = "$APP_RUNNER_PID" ] && [ "$CAPABILITY_PROCESS_BIRTH" = "$NATIVE_CAPABILITY_APP_BIRTH" ] || return 1
-    read_capability_process "$APP_RUNNER_PID" || return 1
-    [ "$CAPABILITY_PROCESS_PARENT" = "$$" ] && [ "$CAPABILITY_PROCESS_BIRTH" = "$NATIVE_CAPABILITY_RUNNER_BIRTH" ]
-}
-
 framebuffer_capability_is_current() {
     [ "$NATIVE_CAPABILITY_VALID" -eq 1 ] || return 1
-    capability_context_matches || return 1
-    [ ! -L "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR/native-output-capability" ] && [ -f "$LOCK_DIR/native-output-capability" ] || return 1
-    capability_directory=$(LC_ALL=C stat -c '%d:%i:%u:%f' "$LOCK_DIR" 2>/dev/null) || return 1
-    capability_file=$(LC_ALL=C stat -c '%d:%i:%u:%f:%h:%s:%Y:%Z' "$LOCK_DIR/native-output-capability" 2>/dev/null) || return 1
-    [ -n "$capability_directory" ] && [ "$capability_directory" = "$NATIVE_CAPABILITY_DIRECTORY" ] &&
-        [ -n "$capability_file" ] && [ "$capability_file" = "$NATIVE_CAPABILITY_FILE" ] || return 1
-    capability_context_matches
+    [ -f "$LOCK_DIR/native-output-capability" ] && [ -f "$LOCK_DIR/application-pid" ] || return 1
+    IFS= read -r capability_application <"$LOCK_DIR/application-pid" || return 1
+    [ -n "$capability_application" ] && [ "$capability_application" = "$NATIVE_CAPABILITY_APP" ] || return 1
+    IFS= read -r capability_line <"$LOCK_DIR/native-output-capability" || return 1
+    [ "$capability_line" = "$APP_GENERATION:$LAUNCH_TOKEN:$NATIVE_CAPABILITY_APP:framebuffer8" ]
 }
 
 cache_framebuffer_capability() {
-    # This is a conservative feature candidate, never a cached output mode.
-    # Read it off the wake critical path after the App has suspended. A private,
-    # bounded helper contains a capability path-replacement/FIFO read race. The App
-    # independently repeats no-follow capability validation before fresh GETVAR.
     NATIVE_CAPABILITY_VALID=0
-    command -v stat >/dev/null 2>&1 || return 0
-    [ ! -L "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR/native-output-capability" ] && [ -f "$LOCK_DIR/native-output-capability" ] || return 0
+    NATIVE_CAPABILITY_APP=''
+    [ -f "$LOCK_DIR/native-output-capability" ] && [ -f "$LOCK_DIR/application-pid" ] || return 0
     IFS= read -r NATIVE_CAPABILITY_APP <"$LOCK_DIR/application-pid" || return 0
-    read_capability_process "$NATIVE_CAPABILITY_APP" || return 0
-    [ "$CAPABILITY_PROCESS_PARENT" = "$APP_RUNNER_PID" ] || return 0
-    NATIVE_CAPABILITY_APP_BIRTH=$CAPABILITY_PROCESS_BIRTH
-    read_capability_process "$APP_RUNNER_PID" || return 0
-    [ "$CAPABILITY_PROCESS_PARENT" = "$$" ] || return 0
-    NATIVE_CAPABILITY_RUNNER_BIRTH=$CAPABILITY_PROCESS_BIRTH
-    capability_context_matches || return 0
-    NATIVE_CAPABILITY_DIRECTORY=$(LC_ALL=C stat -c '%d:%i:%u:%f' "$LOCK_DIR" 2>/dev/null) || return 0
-    NATIVE_CAPABILITY_FILE=$(LC_ALL=C stat -c '%d:%i:%u:%f:%h:%s:%Y:%Z' "$LOCK_DIR/native-output-capability" 2>/dev/null) || return 0
-    capability_directory_tail=${NATIVE_CAPABILITY_DIRECTORY#*:*:}
-    capability_owner=${capability_directory_tail%%:*}
-    capability_effective_owner=$(id -u 2>/dev/null) || return 0
-    [ -n "$capability_effective_owner" ] && [ "$capability_owner" = "$capability_effective_owner" ] || return 0
-    # SGID may be inherited from /tmp without granting group access.
-    case "${capability_directory_tail#*:}" in 41c0|45c0) ;; *) return 0 ;; esac
-    capability_file_tail=${NATIVE_CAPABILITY_FILE#*:*:}
-    [ "${capability_file_tail%%:*}" = "$capability_owner" ] || return 0
-    capability_file_tail=${capability_file_tail#*:}
-    case "${capability_file_tail%%:*}" in 8180|8100) ;; *) return 0 ;; esac
-    capability_file_tail=${capability_file_tail#*:}
-    [ "${capability_file_tail%%:*}" = 1 ] || return 0
-    capability_file_tail=${capability_file_tail#*:}
-    capability_size=${capability_file_tail%%:*}
-    case "$capability_size" in *[!0-9]*|'') return 0 ;; esac
-    [ "$capability_size" -gt 0 ] && [ "$capability_size" -le 128 ] || return 0
-    capability_expected=$APP_GENERATION:$LAUNCH_TOKEN:$NATIVE_CAPABILITY_APP:framebuffer8
-    [ "$capability_size" -eq "$((${#capability_expected} + 1))" ] || return 0
+    case "$NATIVE_CAPABILITY_APP" in *[!0-9]*|'') NATIVE_CAPABILITY_APP=''; return 0 ;; esac
     if IFS= read -r capability_line <"$LOCK_DIR/native-output-capability" &&
-        [ "$capability_line" = "$capability_expected" ]; then
+        [ "$capability_line" = "$APP_GENERATION:$LAUNCH_TOKEN:$NATIVE_CAPABILITY_APP:framebuffer8" ]; then
         NATIVE_CAPABILITY_VALID=1
-        if framebuffer_capability_is_current; then launch_trace native_capability_framebuffer; else NATIVE_CAPABILITY_VALID=0; fi
+        launch_trace native_capability_framebuffer
     fi
     return 0
 }

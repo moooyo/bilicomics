@@ -251,49 +251,6 @@ fn maintenance_does_not_visit_demo_pages_retained_pins_or_unknown_objects() -> R
     Ok(())
 }
 
-#[cfg(unix)]
-#[test]
-fn cover_directory_symlink_is_rejected_without_changing_its_target() -> Result<()> {
-    use std::os::unix::fs::symlink;
-    let directory = tempfile::tempdir()?;
-    let outside = tempfile::tempdir()?;
-    let target = outside.path().join(name(1));
-    image::save_buffer(&target, &[0; 16], 2, 2, image::ColorType::Rgba8)?;
-    let original = fs::read(&target)?;
-    symlink(outside.path(), directory.path().join("covers"))?;
-    assert!(read_cover(directory.path(), &name(1)).is_err());
-    assert!(read_cover_bytes(directory.path(), &name(1)).is_err());
-    assert!(publish_cover(directory.path(), &name(1), &[255; 16], 2, 2).is_err());
-    assert!(publish_sleep_cover(directory.path(), &name(1), &[255; 4], 2, 2).is_err());
-    assert!(maintain_with_limits(directory.path(), MaintenanceRequest::default(), 0, 0).is_err());
-    assert_eq!(fs::read(&target)?, original);
-    Ok(())
-}
-
-#[cfg(unix)]
-#[test]
-fn managed_leaf_symlink_is_not_read_replaced_or_followed_by_gc() -> Result<()> {
-    use std::os::unix::fs::symlink;
-    let directory = tempfile::tempdir()?;
-    let outside = tempfile::tempdir()?;
-    let target = outside.path().join("external.png");
-    image::save_buffer(&target, &[0; 16], 2, 2, image::ColorType::Rgba8)?;
-    let original = fs::read(&target)?;
-    let removable = blob(directory.path(), &name(1), 8, stamp(10))?;
-    let link = directory.path().join("covers").join(name(2));
-    symlink(&target, &link)?;
-    assert!(read_cover(directory.path(), &name(2)).is_err());
-    assert!(read_cover_bytes(directory.path(), &name(2)).is_err());
-    assert!(publish_cover(directory.path(), &name(2), &[255; 16], 2, 2).is_err());
-    assert!(publish_sleep_cover(directory.path(), &name(2), &[255; 4], 2, 2).is_err());
-    let result = maintain_with_limits(directory.path(), MaintenanceRequest::default(), 0, 0)?;
-    assert_eq!(result.evicted, vec![name(1)]);
-    assert!(!removable.exists());
-    assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
-    assert_eq!(fs::read(&target)?, original);
-    Ok(())
-}
-
 #[test]
 fn temporary_cleanup_removes_other_process_pending_files_and_keeps_current_process() -> Result<()> {
     let directory = tempfile::tempdir()?;

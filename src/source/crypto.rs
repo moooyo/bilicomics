@@ -59,6 +59,7 @@ pub trait ProtocolCrypto: Send + Sync {
         check_cancelled(is_cancelled)?;
         self.signing_asset_ready()
     }
+    fn cache_verified_signing_asset(&self, _bytes: Vec<u8>) -> Result<()> { Ok(()) }
     fn sign_cancellable(&self, context: &RequestContext, is_cancelled: &dyn Fn() -> bool) -> Result<Signature> {
         check_cancelled(is_cancelled)?;
         self.sign(context)
@@ -100,6 +101,10 @@ impl ProtocolCrypto for NativeCrypto {
 
     fn signing_asset_ready_cancellable(&self, is_cancelled: &dyn Fn() -> bool) -> Result<bool> {
         Ok(self.signing_asset.load_if_present_cancellable(&self.asset_root.join(SIGNING_ASSET), is_cancelled)?.is_some())
+    }
+
+    fn cache_verified_signing_asset(&self, bytes: Vec<u8>) -> Result<()> {
+        self.signing_asset.seed_verified(&self.asset_root.join(SIGNING_ASSET), bytes)
     }
 
     fn sign_cancellable(&self, context: &RequestContext, is_cancelled: &dyn Fn() -> bool) -> Result<Signature> {

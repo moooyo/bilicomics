@@ -260,7 +260,7 @@ pub(crate) fn decode_local_image_cancellable_profiled(
             }
             ImageFormat::WebP => {
                 if is_cancelled() { return Ok(None); }
-                let (width, height) = profile::measure(&mut timing, "integrity_validation", || {
+                let decoder = profile::measure(&mut timing, "integrity_validation", || {
                     validate_webp(encoded)?;
                     let mut reader = ImageReader::with_format(Cursor::new(encoded), ImageFormat::WebP);
                     reader.limits(decode_limits());
@@ -270,15 +270,11 @@ pub(crate) fn decode_local_image_cancellable_profiled(
                     if decoder.total_bytes() > MAX_DECODE_ALLOCATION {
                         return Err(Fault::resource("image_decode_allocation_limit"));
                     }
-                    Ok((width, height))
+                    Ok(decoder)
                 }, Result::is_ok)?;
                 if is_cancelled() { return Ok(None); }
-                let decoded = profile::measure(&mut timing, "decode",
-                    || decode_pixels(encoded, ImageFormat::WebP), Result::is_ok)?;
-                if decoded.width() != width || decoded.height() != height {
-                    return Err(Fault::corrupt("image_geometry_changed"));
-                }
-                decoded
+                profile::measure(&mut timing, "decode",
+                    || DynamicImage::from_decoder(decoder).map_err(decoder_fault), Result::is_ok)?
             }
             _ => unreachable!(),
         };
