@@ -177,6 +177,13 @@ static bool is_regular_no_symlink(const char *path) {
     return lstat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
+/* Match POSIX `[ -x ]` stat-bit check so Kindle's `fuse.fsp` (`/mnt/us`) does
+ * not falsely fail preflight when `access(..., X_OK)` returns EACCES. */
+static bool is_executable_file(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111) != 0;
+}
+
 static bool is_dir_no_symlink(const char *path) {
     struct stat st;
     return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
@@ -507,10 +514,10 @@ static void run_preflight(struct launcher *st) {
     strcpy(st->lock_dir, lock_env);
 
     char exe_path[PATH_MAX], helper_path[PATH_MAX], profile_path[PATH_MAX], allow_path[PATH_MAX];
-    if (!join_path(exe_path, st->app_dir, "bilicomics") || access(exe_path, X_OK) != 0) {
+    if (!join_path(exe_path, st->app_dir, "bilicomics") || !is_executable_file(exe_path)) {
         fail_msg("The application executable is missing.");
     }
-    if (!join_path(helper_path, st->app_dir, "kindle-launcher-helper") || access(helper_path, X_OK) != 0) {
+    if (!join_path(helper_path, st->app_dir, "kindle-launcher-helper") || !is_executable_file(helper_path)) {
         fail_msg("The launcher helper executable is missing.");
     }
     if (!join_path(profile_path, st->data_dir, "device-profile") ||
@@ -521,7 +528,7 @@ static void run_preflight(struct launcher *st) {
         strcmp(st->profile, "scribe") != 0 && strcmp(st->profile, "scribe2025") != 0) {
         fail_msg("Unknown configured device profile.");
     }
-    if (!join_path(allow_path, st->data_dir, "device-allowlist") || access(allow_path, R_OK) != 0) {
+    if (!join_path(allow_path, st->data_dir, "device-allowlist") || !is_regular_no_symlink(allow_path)) {
         fail_msg("Configure data/device-allowlist before launching.");
     }
     if (!parse_firmware_version(st->firmware)) {
