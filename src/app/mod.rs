@@ -1027,13 +1027,8 @@ fn demo_clock(route: &str) -> &'static str {
 fn available_bytes(path: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
-        let mut status = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        // The initialized structure is read only after the platform call succeeds.
-        if unsafe { libc::statvfs(path.as_ptr(), status.as_mut_ptr()) } != 0 { return None; }
-        let status = unsafe { status.assume_init() };
-        Some((status.f_bavail as u64).saturating_mul(status.f_frsize as u64))
+        let bytes = kindle_hw::system::filesystem_free_bytes(path);
+        (bytes > 0).then_some(bytes)
     }
     #[cfg(not(unix))]
     { let _ = path; None }

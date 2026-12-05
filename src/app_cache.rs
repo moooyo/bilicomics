@@ -87,16 +87,9 @@ fn copy_file_preserving_stamp(src: &Path, dst: &Path, stamp: FileStamp, mode: u3
 
 #[cfg(unix)]
 fn available_space_bytes(path: &Path) -> Option<u64> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
     let probe = if path.exists() { path } else { path.parent()? };
-    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c_path` is NUL-terminated and `stat` is a valid out-pointer.
-    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
-        return None;
-    }
-    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    let bytes = kindle_hw::system::filesystem_free_bytes(probe);
+    (bytes > 0).then_some(bytes)
 }
 
 #[cfg(target_os = "linux")]

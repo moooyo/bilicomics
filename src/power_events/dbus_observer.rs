@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::validate_native_power_record;
 
-const DEFAULT_SYSTEM_BUS_SOCKET: &str = "/var/run/dbus/system_bus_socket";
+use kindle_hw::dbus_powerd::DEFAULT_SYSTEM_BUS_SOCKET;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_SASL_LINE_BYTES: usize = 256;
 const MAX_DBUS_MESSAGE_BYTES: usize = 64 * 1024;

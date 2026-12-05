@@ -401,88 +401,22 @@ impl Platform {
     }
 }
 
+pub use kindle_hw::wake_guard::WakeGuard;
+
 fn spawn_wake_guard(
     control: Arc<dyn DeviceControl>,
     reset_on_start: bool,
     join_on_drop: bool,
 ) -> Result<WakeGuard, PlatformError> {
-    let (stop, receiver) = std::sync::mpsc::channel();
-    let error = Arc::new(Mutex::new(None));
-    let worker_error = error.clone();
-    let worker = std::thread::Builder::new()
-        .name("bilicomics-wake-guard".into())
-        .spawn(move || {
-            run_wake_worker(control, receiver, worker_error, reset_on_start);
-        })?;
-    Ok(WakeGuard {
-        stop: Some(stop),
-        worker: Some(worker),
-        error,
+    let config = kindle_hw::wake_guard::WakeGuardConfig {
+        thread_name: "bilicomics-wake-guard".into(),
+        interval: Duration::from_secs(60),
+        reset_on_start,
         join_on_drop,
-    })
-}
-
-fn run_wake_worker(
-    control: Arc<dyn DeviceControl>,
-    receiver: std::sync::mpsc::Receiver<()>,
-    error: Arc<Mutex<Option<String>>>,
-    reset_on_start: bool,
-) {
-    let reset = || {
-        if let Err(failure) = control.reset_idle_timer() {
-            if let Ok(mut slot) = error.lock() {
-                *slot = Some(failure.to_string());
-            }
-            false
-        } else {
-            true
-        }
     };
-    if reset_on_start {
-        match receiver.try_recv() {
-            Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-        if !reset() {
-            return;
-        }
-    }
-    loop {
-        match receiver.recv_timeout(Duration::from_secs(60)) {
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if !reset() {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-pub struct WakeGuard {
-    stop: Option<std::sync::mpsc::Sender<()>>,
-    worker: Option<std::thread::JoinHandle<()>>,
-    error: Arc<Mutex<Option<String>>>,
-    join_on_drop: bool,
-}
-
-impl WakeGuard {
-    pub fn failure(&self) -> Option<String> {
-        self.error.lock().ok()?.clone()
-    }
-}
-
-impl Drop for WakeGuard {
-    fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(worker) = self.worker.take() {
-            if self.join_on_drop {
-                let _ = worker.join();
-            }
-        }
-    }
+    Ok(WakeGuard::spawn(config, move || {
+        control.reset_idle_timer().map_err(|err| err.to_string())
+    })?)
 }
 
 /// Call after creating the window, before starting its event loop.
@@ -863,33 +797,23 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_before_worker_start_skips_the_initial_device_command() {
-        for explicit_stop in [true, false] {
-            let control = Arc::new(FakeControl::default());
-            let (stop, receiver) = std::sync::mpsc::channel();
-            if explicit_stop {
-                stop.send(()).unwrap();
-            }
-            drop(stop);
-            let error = Arc::new(Mutex::new(None));
-            run_wake_worker(control.clone(), receiver, error.clone(), true);
-            assert_eq!(control.resets.load(Ordering::SeqCst), 0);
-            assert!(error.lock().unwrap().is_none());
-        }
-    }
-
-    #[test]
     fn an_initial_deferred_failure_is_retained_for_the_application() {
         let control = Arc::new(FakeControl {
             fail_reset: true,
             ..Default::default()
         });
         let platform = Platform::with_control(DeviceProfile::Paperwhite6, true, control.clone());
-        let mut guard = platform.hold_awake_deferred().unwrap();
-        guard.worker.take().unwrap().join().unwrap();
-        assert!(guard.failure().unwrap().contains("fixture reset failed"));
+        let guard = platform.hold_awake_deferred().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let failure = loop {
+            if let Some(failure) = guard.failure() {
+                break failure;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for deferred failure");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(failure.contains("fixture reset failed"));
         assert_eq!(control.resets.load(Ordering::SeqCst), 1);
-        assert!(!guard.join_on_drop);
     }
 
     #[test]
