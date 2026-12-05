@@ -18,10 +18,10 @@ const HOT_MAGIC: &[u8; 8] = b"BHOT0001";
 const HOT_HEADER_BYTES: usize = 8 + 8 + 8 + 8 + 4;
 const HOT_RUN_BYTES: usize = 8 + 4;
 const MAX_HOT_RUNS: usize = 4096;
-const MAX_HOT_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_HOT_BYTES: u64 = 6 * 1024 * 1024;
 const FALLBACK_WARM_BYTES: u64 = 4 * 1024 * 1024;
 const SQLITE_WARM_BYTES: u64 = 4 * 1024 * 1024;
-const PREAD_CHUNK_BYTES: usize = 512 * 1024;
+const PREAD_CHUNK_BYTES: usize = 256 * 1024;
 const MERGE_GAP_BYTES: u64 = 32 * 1024;
 const MIN_CACHE_FREE_BYTES: u64 = 64 * 1024 * 1024;
 const HOT_PAGES_FILE: &str = "hot-pages.v1";
@@ -114,13 +114,15 @@ fn available_space_bytes(path: &Path) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn set_rt_ioprio_best_effort() {
-    // IOPRIO_WHO_PROCESS = 1, IOPRIO_CLASS_RT = 1, priority = 0.
-    // Contiguous 512 KiB RT/0 reads avoid CFQ 4 KiB slice-switching jitter.
+    // IOPRIO_WHO_PROCESS = 1, IOPRIO_CLASS_BE = 2, priority = 4.
+    // Because cold-page readahead runs asynchronously after `app-cache-exe` is
+    // published, keep it in Best-Effort class so Linux 4.9 CFQ never lets it
+    // starve the foreground nice -5 `bilicomics` process's own demand faults.
     const IOPRIO_WHO_PROCESS: libc::c_long = 1;
-    const IOPRIO_PRIO_RT0: libc::c_long = 1 << 13;
+    const IOPRIO_PRIO_BE4: libc::c_long = (2 << 13) | 4;
     // SAFETY: read-only scheduling hint for current thread; errors are ignored.
     unsafe {
-        let _ = libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0 as libc::c_long, IOPRIO_PRIO_RT0);
+        let _ = libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0 as libc::c_long, IOPRIO_PRIO_BE4);
     }
 }
 
