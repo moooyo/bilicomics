@@ -180,10 +180,10 @@ mod system {
         deadline: Instant,
         dbus: &mut Q,
     ) -> Result<String, PlatformError> {
-        let observed = slint_backend_kindle::probe_native_framebuffer(
+        let observed = kindle_hw::probe_native_framebuffer_checked(
             Some(profile.native_framebuffer_size()),
         )?;
-        let automatic = slint_backend_kindle::native_accelerometer_available()?;
+        let automatic = crate::platform::native_accelerometer_available()?;
         let metadata = PortraitMetadata {
             automatic,
             rotation: observed.rotation,

@@ -18,7 +18,6 @@
 //! ```
 
 mod clipboard;
-mod command;
 mod direct_reader;
 mod dithering;
 mod first_frame_signal;
@@ -38,7 +37,6 @@ mod sleep_presentation;
 mod touch;
 mod wakeup;
 
-pub use command::run_bounded_command;
 pub use direct_reader::{DirectGrayFrame, DirectReaderFrameHandle};
 pub use dithering::DitheringHandle;
 pub use first_frame_signal::{FirstFrameNotice, FirstFrameSignalError, FirstFrameSignalHandle};

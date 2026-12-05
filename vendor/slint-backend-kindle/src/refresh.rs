@@ -1,75 +1,14 @@
 //! Project-owned queued refresh extension; see PATCHES.md for provenance.
 
-use std::fmt;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub use kindle_hw::refresh::{
+    PhysicalRect, RefreshArea, RefreshError, RefreshRequest, RefreshWaveform,
+};
+
 const MAX_PENDING: usize = 32;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum RefreshWaveform {
-    #[default]
-    Auto,
-    Gc16,
-    Du,
-    A2,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PhysicalRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RefreshArea {
-    /// The dirty pixels from this frame. No dirty pixels means no update.
-    Dirty,
-    Full,
-    /// Window physical coordinates, before the backend's render rotation.
-    Rect(PhysicalRect),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RefreshRequest {
-    pub waveform: RefreshWaveform,
-    pub flashing: bool,
-    pub area: RefreshArea,
-}
-
-impl RefreshRequest {
-    pub const fn full() -> Self {
-        Self {
-            waveform: RefreshWaveform::Gc16,
-            flashing: true,
-            area: RefreshArea::Full,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RefreshError {
-    EmptyRegion,
-    EventLoopTerminated,
-    QueuePoisoned,
-    DisplaySuspended,
-}
-
-impl fmt::Display for RefreshError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::EmptyRegion => "refresh rectangle has no area",
-            Self::EventLoopTerminated => "the Kindle event loop has terminated",
-            Self::QueuePoisoned => "the refresh queue lock was poisoned",
-            Self::DisplaySuspended => "the Kindle display is suspended",
-        })
-    }
-}
-
-impl std::error::Error for RefreshError {}
 
 #[derive(Default)]
 pub(crate) struct PendingRefresh {
@@ -254,7 +193,9 @@ fn priority(waveform: RefreshWaveform) -> u8 {
         RefreshWaveform::A2 => 0,
         RefreshWaveform::Du => 1,
         RefreshWaveform::Auto => 2,
-        RefreshWaveform::Gc16 => 3,
+        RefreshWaveform::Gl16 => 3,
+        RefreshWaveform::Reagl => 4,
+        RefreshWaveform::Gc16 => 5,
     }
 }
 
@@ -347,12 +288,17 @@ mod tests {
         pending
     }
 
-    fn du_dirty_request() -> RefreshRequest {
+    fn req(waveform: RefreshWaveform, flashing: bool, area: RefreshArea) -> RefreshRequest {
         RefreshRequest {
-            waveform: RefreshWaveform::Du,
-            flashing: false,
-            area: RefreshArea::Dirty,
+            waveform,
+            flashing,
+            animation: None,
+            area,
         }
+    }
+
+    fn du_dirty_request() -> RefreshRequest {
+        req(RefreshWaveform::Du, false, RefreshArea::Dirty)
     }
 
     fn du_flood() -> PendingRefresh {
@@ -407,7 +353,7 @@ mod tests {
         for area in [RefreshArea::Dirty, RefreshArea::Rect(rect(0, 0, 1860, 2480))] {
             for waveform in [RefreshWaveform::Auto, RefreshWaveform::Gc16, RefreshWaveform::Du, RefreshWaveform::A2] {
                 for flashing in [false, true] {
-                    pending.push(RefreshRequest { waveform, flashing, area });
+                    pending.push(req(waveform, flashing, area));
                     assert!(!pending.requires_complete_frame());
                 }
             }
@@ -417,15 +363,12 @@ mod tests {
     #[test]
     fn an_explicit_full_update_replaces_the_scene_at_any_queue_position() {
         let partial = [
-            RefreshRequest { waveform: RefreshWaveform::Du, flashing: false, area: RefreshArea::Dirty },
-            RefreshRequest { waveform: RefreshWaveform::Gc16, flashing: true,
-                area: RefreshArea::Rect(rect(8, 12, 100, 48)) },
+            req(RefreshWaveform::Du, false, RefreshArea::Dirty),
+            req(RefreshWaveform::Gc16, true, RefreshArea::Rect(rect(8, 12, 100, 48))),
         ];
         for position in 0..=partial.len() {
             let mut requests = partial.to_vec();
-            requests.insert(position, RefreshRequest {
-                waveform: RefreshWaveform::A2, flashing: false, area: RefreshArea::Full,
-            });
+            requests.insert(position, req(RefreshWaveform::A2, false, RefreshArea::Full));
             let mut pending = PendingRefresh::default();
             for request in requests { pending.push(request); }
             assert!(pending.requires_complete_frame());
@@ -440,18 +383,14 @@ mod tests {
         assert!(pending.is_empty());
         assert!(!pending.requires_complete_frame());
         assert!(!pending.overflowed);
-        pending.push(RefreshRequest {
-            waveform: RefreshWaveform::Gc16, flashing: true, area: RefreshArea::Dirty,
-        });
+        pending.push(req(RefreshWaveform::Gc16, true, RefreshArea::Dirty));
         assert!(!pending.requires_complete_frame());
         assert!(taken.requires_complete_frame());
     }
 
     #[test]
     fn gray_queue_overflow_conservatively_requires_a_complete_frame() {
-        let partial = RefreshRequest {
-            waveform: RefreshWaveform::Auto, flashing: false, area: RefreshArea::Dirty,
-        };
+        let partial = req(RefreshWaveform::Auto, false, RefreshArea::Dirty);
         let mut pending = PendingRefresh::default();
         for _ in 0..MAX_PENDING { pending.push(partial); }
         assert!(!pending.requires_complete_frame());
@@ -490,11 +429,7 @@ mod tests {
     #[test]
     fn a_collapsed_du_queue_keeps_later_gray_overlay_requests() {
         for waveform in [RefreshWaveform::Auto, RefreshWaveform::Gc16] {
-            let overlay = RefreshRequest {
-                waveform,
-                flashing: false,
-                area: RefreshArea::Rect(rect(20, 40, 200, 300)),
-            };
+            let overlay = req(waveform, false, RefreshArea::Rect(rect(20, 40, 200, 300)));
             let mut pending = du_flood();
             pending.push(overlay);
             pending.push(du_dirty_request());
@@ -511,11 +446,7 @@ mod tests {
     #[test]
     fn a_collapsed_du_queue_keeps_later_auto_dirty_requests() {
         let mut pending = du_flood();
-        pending.push(RefreshRequest {
-            waveform: RefreshWaveform::Auto,
-            flashing: false,
-            area: RefreshArea::Dirty,
-        });
+        pending.push(req(RefreshWaveform::Auto, false, RefreshArea::Dirty));
         assert!(!pending.overflowed);
         assert!(!pending.requires_complete_frame());
         let result = resolve(pending, Some(rect(8, 12, 100, 48)), 1860, 2480, 0).unwrap();
@@ -597,11 +528,7 @@ mod tests {
 
     #[test]
     fn an_invalid_request_does_not_refresh_an_unchanged_frame() {
-        let request = RefreshRequest {
-            waveform: RefreshWaveform::Du,
-            flashing: false,
-            area: RefreshArea::Rect(rect(2000, 0, 20, 20)),
-        };
+        let request = req(RefreshWaveform::Du, false, RefreshArea::Rect(rect(2000, 0, 20, 20)));
         assert!(resolve(pending(request), None, 1264, 1680, 0).is_none());
     }
 
@@ -622,11 +549,7 @@ mod tests {
 
     #[test]
     fn an_overlay_update_also_includes_pixels_changed_outside_its_bounds() {
-        let request = RefreshRequest {
-            waveform: RefreshWaveform::Gc16,
-            flashing: true,
-            area: RefreshArea::Rect(rect(20, 40, 200, 300)),
-        };
+        let request = req(RefreshWaveform::Gc16, true, RefreshArea::Rect(rect(20, 40, 200, 300)));
         let result = resolve(pending(request), Some(rect(0, 0, 48, 48)), 1264, 1680, 0).unwrap();
         assert_eq!(result.region, rect(0, 0, 220, 340));
     }
@@ -650,16 +573,8 @@ mod tests {
     #[test]
     fn mixed_requests_preserve_the_strongest_waveform_and_combined_area() {
         let mut pending = PendingRefresh::default();
-        pending.push(RefreshRequest {
-            waveform: RefreshWaveform::Du,
-            flashing: false,
-            area: RefreshArea::Rect(rect(0, 0, 48, 48)),
-        });
-        pending.push(RefreshRequest {
-            waveform: RefreshWaveform::Gc16,
-            flashing: false,
-            area: RefreshArea::Rect(rect(40, 40, 200, 300)),
-        });
+        pending.push(req(RefreshWaveform::Du, false, RefreshArea::Rect(rect(0, 0, 48, 48))));
+        pending.push(req(RefreshWaveform::Gc16, false, RefreshArea::Rect(rect(40, 40, 200, 300))));
         let result = resolve(pending, None, 1264, 1680, 0).unwrap();
         assert_eq!(result.region, rect(0, 0, 240, 340));
         assert_eq!(result.waveform, RefreshWaveform::Gc16);
@@ -682,11 +597,7 @@ mod tests {
                 std::thread::spawn(move || {
                     for _ in 0..10 {
                         handle
-                            .request(RefreshRequest {
-                                waveform: RefreshWaveform::Auto,
-                                flashing: false,
-                                area: RefreshArea::Dirty,
-                            })
+                            .request(req(RefreshWaveform::Auto, false, RefreshArea::Dirty))
                             .unwrap();
                     }
                 })

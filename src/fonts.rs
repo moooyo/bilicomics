@@ -1,12 +1,12 @@
 //! Incremental registration of externally staged, read-only mapped bundled fonts.
 
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::{Arc, atomic::{AtomicBool, Ordering}},
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use kindle_fonts::{FontBytes, MappedFont, ranges_cover_text, startup_hot_bytes};
 use slint::{ComponentHandle, fontique_010::fontique};
 
 use crate::ui::{AppWindow, Theme};
@@ -25,127 +25,14 @@ struct BundledFont {
 include!(concat!(env!("OUT_DIR"), "/bundled_fonts_meta.rs"));
 include!(concat!(env!("OUT_DIR"), "/startup_font_coverage.rs"));
 
-macro_rules! startup_hot_bytes {
-    ($path:expr) => {{
-        #[cfg_attr(target_os = "linux", unsafe(link_section = ".rodata.startup_hot"))]
-        static DATA: [u8; include_bytes!($path).len()] = *include_bytes!($path);
-        DATA.as_slice()
-    }};
-}
-
 static STARTUP_SANS_REGULAR_BYTES: &[u8] =
     startup_hot_bytes!(concat!(env!("OUT_DIR"), "/fonts/StartupSansSC-Regular.otf"));
 static STARTUP_SANS_BOLD_BYTES: &[u8] =
     startup_hot_bytes!(concat!(env!("OUT_DIR"), "/fonts/StartupSansSC-Bold.otf"));
 
-fn ranges_cover_char(ranges: &[(u32, u32)], ch: char) -> bool {
-    if ch.is_control() || ch.is_whitespace() {
-        return true;
-    }
-    let cp = ch as u32;
-    ranges
-        .binary_search_by(|&(start, end)| {
-            if cp < start {
-                std::cmp::Ordering::Greater
-            } else if cp > end {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-        .is_ok()
-}
-
-#[cfg(unix)]
-struct MappedFont {
-    ptr: *mut libc::c_void,
-    len: usize,
-}
-
-#[cfg(unix)]
-// SAFETY: the mapping is PROT_READ + MAP_PRIVATE and immutable for its lifetime.
-unsafe impl Send for MappedFont {}
-#[cfg(unix)]
-unsafe impl Sync for MappedFont {}
-
-#[cfg(unix)]
-impl AsRef<[u8]> for MappedFont {
-    fn as_ref(&self) -> &[u8] {
-        // SAFETY: ptr is a valid read-only mmap of `len` bytes until Drop.
-        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for MappedFont {
-    fn drop(&mut self) {
-        // SAFETY: ptr and len came from a successful libc::mmap call.
-        unsafe {
-            let _ = libc::munmap(self.ptr, self.len);
-        }
-    }
-}
-
-#[cfg(unix)]
-impl MappedFont {
-    fn open(path: &Path, expected_len: usize) -> Result<Self> {
-        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-
-        ensure!(expected_len > 0, "Bundled font has zero expected length");
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-            .with_context(|| format!("Open external font {}", path.display()))?;
-        let meta = file.metadata().context("Inspect external font metadata")?;
-        ensure!(meta.is_file(), "External font must be a regular file");
-        ensure!(
-            meta.len() == expected_len as u64,
-            "External font size mismatch for {} (expected {}, found {})",
-            path.display(),
-            expected_len,
-            meta.len()
-        );
-        // SAFETY: fd is a live regular file of exact length `expected_len`.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                expected_len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("Map external font {}", path.display()));
-        }
-        Ok(Self { ptr, len: expected_len })
-    }
-}
-
-#[cfg(not(unix))]
-struct MappedFont(Vec<u8>);
-
-#[cfg(not(unix))]
-impl AsRef<[u8]> for MappedFont {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-#[cfg(not(unix))]
-impl MappedFont {
-    fn open(path: &Path, expected_len: usize) -> Result<Self> {
-        let meta = fs::symlink_metadata(path)
-            .with_context(|| format!("Inspect external font {}", path.display()))?;
-        ensure!(meta.is_file() && !meta.file_type().is_symlink(), "External font must be a regular file");
-        ensure!(meta.len() == expected_len as u64, "External font size mismatch for {}", path.display());
-        let bytes = fs::read(path).with_context(|| format!("Read external font {}", path.display()))?;
-        ensure!(bytes.len() == expected_len, "External font length changed during read");
-        Ok(Self(bytes))
-    }
+fn open_bundled_font(path: &Path, expected_len: usize) -> Result<MappedFont> {
+    MappedFont::open(path, Some(expected_len))
+        .with_context(|| format!("Map external font {}", path.display()))
 }
 
 fn resolve_font_path(file_name: &str) -> Result<PathBuf> {
@@ -176,8 +63,6 @@ fn resolve_font_path(file_name: &str) -> Result<PathBuf> {
     }
     bail!("Bundled external font is missing: {file_name}")
 }
-
-type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 pub struct PreparedFont {
     index: usize,
@@ -241,12 +126,10 @@ impl Fonts {
     ) -> bool {
         regular_texts
             .into_iter()
-            .all(|text| text.chars().all(|ch| ranges_cover_char(STARTUP_SANS_REGULAR_RANGES, ch)))
+            .all(|text| ranges_cover_text(STARTUP_SANS_REGULAR_RANGES, text))
             && bold_texts.into_iter().all(|text| {
-                text.chars().all(|ch| {
-                    ranges_cover_char(STARTUP_SANS_BOLD_RANGES, ch)
-                        && ranges_cover_char(STARTUP_SANS_REGULAR_RANGES, ch)
-                })
+                ranges_cover_text(STARTUP_SANS_BOLD_RANGES, text)
+                    && ranges_cover_text(STARTUP_SANS_REGULAR_RANGES, text)
             })
     }
 
@@ -269,7 +152,7 @@ impl Fonts {
         let mut all = Vec::with_capacity(BUNDLED_FONTS.len());
         for (index, font) in BUNDLED_FONTS.iter().enumerate() {
             let path = resolve_font_path(font.file_name)?;
-            let mapped = MappedFont::open(&path, font.decoded_bytes)?;
+            let mapped = open_bundled_font(&path, font.decoded_bytes)?;
             all.push(PreparedFont { index, bytes: Arc::new(mapped) });
         }
         Ok(all)
@@ -310,7 +193,7 @@ impl Fonts {
             if cancelled.load(Ordering::Acquire) { return Ok(()); }
             let span = crate::performance::enabled().then(crate::performance::Span::start);
             let path = resolve_font_path(font.file_name)?;
-            let mapped = MappedFont::open(&path, font.decoded_bytes)?;
+            let mapped = open_bundled_font(&path, font.decoded_bytes)?;
             let bytes: FontBytes = Arc::new(mapped);
             if let Some(span) = span {
                 let sample = span.finish();
@@ -342,7 +225,7 @@ impl Fonts {
             if cancelled.load(Ordering::Acquire) { return Ok(()); }
             let span = crate::performance::enabled().then(crate::performance::Span::start);
             let path = resolve_font_path(font.file_name)?;
-            let mapped = MappedFont::open(&path, font.decoded_bytes)?;
+            let mapped = open_bundled_font(&path, font.decoded_bytes)?;
             let bytes: FontBytes = Arc::new(mapped);
             if let Some(span) = span {
                 let sample = span.finish();
@@ -367,7 +250,7 @@ impl Fonts {
         let mut secondary = Vec::new();
         for (index, font) in BUNDLED_FONTS.iter().enumerate().filter(|(_, f)| !f.prewarm_on_shelf) {
             let path = resolve_font_path(font.file_name)?;
-            let mapped = MappedFont::open(&path, font.decoded_bytes)?;
+            let mapped = open_bundled_font(&path, font.decoded_bytes)?;
             secondary.push(PreparedFont { index, bytes: Arc::new(mapped) });
         }
         Ok(secondary)
@@ -544,7 +427,7 @@ mod tests {
             assert_eq!(font.encoded_bytes, compressed.len());
             assert_eq!(font.decoded_bytes, original.len());
             let path = resolve_font_path(font.file_name).unwrap();
-            let mapped = MappedFont::open(&path, font.decoded_bytes).unwrap();
+            let mapped = open_bundled_font(&path, font.decoded_bytes).unwrap();
             assert!(mapped.as_ref() == original.as_slice(), "Expanded font bytes changed at index {index}");
         }
     }

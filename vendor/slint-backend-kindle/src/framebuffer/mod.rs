@@ -28,6 +28,7 @@ use ffi::{
     MXCFB_SEND_UPDATE_ZELDA, MXCFB_WAIT_FOR_UPDATE_COMPLETE, TEMP_USE_AMBIENT, UPDATE_MODE_FULL,
     UPDATE_MODE_PARTIAL, UpdateMarkerData, UpdateRect, UpdateRequest, UpdateRequestMtk,
     UpdateRequestRex, UpdateRequestZelda, WAVEFORM_MODE_A2_LEGACY, WAVEFORM_MODE_A2_MODERN,
+    WAVEFORM_MODE_GL16, WAVEFORM_MODE_GLR16,
     WAVEFORM_MODE_AUTO, WAVEFORM_MODE_DU, WAVEFORM_MODE_GC16,
 };
 
@@ -1066,6 +1067,8 @@ fn waveform_for_driver(waveform: RefreshWaveform, variant: Option<UpdateVariant>
     match waveform {
         RefreshWaveform::Auto => WAVEFORM_MODE_AUTO,
         RefreshWaveform::Gc16 => WAVEFORM_MODE_GC16,
+        RefreshWaveform::Gl16 => WAVEFORM_MODE_GL16,
+        RefreshWaveform::Reagl => WAVEFORM_MODE_GLR16,
         RefreshWaveform::Du => WAVEFORM_MODE_DU,
         RefreshWaveform::A2 => match variant {
             Some(UpdateVariant::Legacy) => WAVEFORM_MODE_A2_LEGACY,

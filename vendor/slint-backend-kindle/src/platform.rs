@@ -1078,7 +1078,7 @@ mod binary_du_tests {
 
     fn pending(area: RefreshArea) -> PendingRefresh {
         let mut pending = PendingRefresh::default();
-        pending.test_push(RefreshRequest { waveform: RefreshWaveform::Du, flashing: false, area });
+        pending.test_push(RefreshRequest { waveform: RefreshWaveform::Du, flashing: false, animation: None, area });
         pending
     }
 
@@ -1144,7 +1144,7 @@ mod binary_du_tests {
         assert!(!allowed(&pending, &pixels()));
         let mut pending = self::pending(RefreshArea::Full);
         pending.test_push(RefreshRequest { waveform: RefreshWaveform::Auto, flashing: false,
-                                           area: RefreshArea::Dirty });
+                                           animation: None, area: RefreshArea::Dirty });
         assert!(!allowed(&pending, &pixels()));
     }
 }
@@ -1464,7 +1464,15 @@ impl Drop for KindlePlatform {
 /// framebuffer does not, so rendering has to compensate by whatever the
 /// framework thinks is up when the app starts.
 fn launch_render_offset() -> u32 {
-    launch_render_offset_with(has_accelerometer(), crate::command::run_bounded_command)
+    launch_render_offset_with(has_accelerometer(), |program, arguments, _timeout, limit| {
+        let output = std::process::Command::new(program).args(arguments).output()?;
+        if !output.status.success() {
+            return Err(std::io::Error::other("orientation query command failed"));
+        }
+        let mut bytes = output.stdout;
+        bytes.truncate(limit);
+        String::from_utf8(bytes).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid utf-8"))
+    })
 }
 
 fn resolved_render_offset(staged: Option<u32>, legacy_query: impl FnOnce() -> u32) -> u32 {

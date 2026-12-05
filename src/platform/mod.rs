@@ -5,6 +5,8 @@ mod dithering_tests;
 #[cfg(test)]
 mod refresh_scene_tests;
 
+#[cfg(any(test, all(feature = "kindle", target_os = "linux")))]
+mod command;
 #[cfg(all(feature = "kindle", target_os = "linux"))]
 mod native;
 #[cfg(any(test, all(feature = "kindle", target_os = "linux")))]
@@ -557,6 +559,38 @@ pub(crate) fn capture_native_display_with_observer(
 /// Produce one bounded-launcher record without starting UI, workers, or input.
 ///
 /// The owning launcher runs this internal helper before pausing the native WM.
+/// Fast zero-Slint accelerometer availability check for `kindle-launcher-helper`
+/// and native display capture: queries sysfs via `kindle-hw` first and falls
+/// back to `/proc/bus/input/devices` `B: ABS=` masks when sysfs reports no
+/// matching name hint.
+#[cfg(all(feature = "kindle", target_os = "linux"))]
+pub(crate) fn native_accelerometer_available() -> std::io::Result<bool> {
+    if kindle_hw::orientation::sysfs_accelerometer_present(31) == Some(true) {
+        return Ok(true);
+    }
+    let proc_devices = std::fs::read_to_string("/proc/bus/input/devices")?;
+    Ok(lists_accelerometer_proc_devices(&proc_devices))
+}
+
+#[cfg(all(feature = "kindle", target_os = "linux"))]
+fn lists_accelerometer_proc_devices(proc_devices: &str) -> bool {
+    const SINGLE_TOUCH_POSITION_X: u16 = 0;
+    const PRESSURE_AXIS: u16 = 24;
+    const TOUCH_POSITION_X: u16 = 53;
+    proc_devices
+        .lines()
+        .filter_map(|line| line.strip_prefix("B: ABS="))
+        .any(|hex_words| {
+            let axes = hex_words.split_whitespace().fold(0u64, |axes, word| {
+                axes << 32 | u64::from_str_radix(word, 16).unwrap_or(0)
+            });
+            let reports = |axis: u16| axes & (1 << axis) != 0;
+            reports(PRESSURE_AXIS)
+                && !reports(SINGLE_TOUCH_POSITION_X)
+                && !reports(TOUCH_POSITION_X)
+        })
+}
+
 /// Successful inventory reads distinguish fixed portrait devices from
 /// accelerometer devices; absolute rotation codes are metadata only and never
 /// select a direction here.
@@ -564,8 +598,8 @@ pub fn native_portrait_framebuffer_record(profile: DeviceProfile) -> Result<Stri
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     {
         validate_native_launch_approval(profile)?;
-        let observed = slint_backend_kindle::probe_native_framebuffer(Some(profile.native_framebuffer_size()))?;
-        let automatic = slint_backend_kindle::native_accelerometer_available()?;
+        let observed = kindle_hw::probe_native_framebuffer_checked(Some(profile.native_framebuffer_size()))?;
+        let automatic = native_accelerometer_available()?;
         Ok(format!(
             "{}:{}",
             if automatic { "AUTO" } else { "FIXED" },
@@ -621,34 +655,7 @@ impl RefreshSink for KindleRefreshSink {
 
 #[cfg(all(feature = "kindle", target_os = "linux"))]
 fn kindle_refresh_request(plan: RefreshPlan) -> slint_backend_kindle::RefreshRequest {
-    use slint_backend_kindle::{PhysicalRect, RefreshArea, RefreshRequest, RefreshWaveform};
-    let (waveform, flashing) = match plan.kind {
-        RefreshKind::Full | RefreshKind::FlashUi | RefreshKind::FlashPartial => {
-            (RefreshWaveform::Gc16, true)
-        }
-        RefreshKind::Fast | RefreshKind::FastFull => (RefreshWaveform::Du, false),
-        RefreshKind::A2 => (RefreshWaveform::A2, false),
-        RefreshKind::Ui | RefreshKind::Partial => (RefreshWaveform::Auto, false),
-    };
-    let area = if plan.kind == RefreshKind::FastFull {
-        RefreshArea::Full
-    } else if let Some(rect) = plan.rect {
-        RefreshArea::Rect(PhysicalRect {
-            x: i32::try_from(rect.x.saturating_mul(2)).unwrap_or(i32::MAX),
-            y: i32::try_from(rect.y.saturating_mul(2)).unwrap_or(i32::MAX),
-            width: rect.width.saturating_mul(2),
-            height: rect.height.saturating_mul(2),
-        })
-    } else if matches!(plan.kind, RefreshKind::Full | RefreshKind::FlashUi) {
-        RefreshArea::Full
-    } else {
-        RefreshArea::Dirty
-    };
-    RefreshRequest {
-        waveform,
-        flashing,
-        area,
-    }
+    plan.to_request(&refresh::bilicomics_refresh_policy_config(), None)
 }
 
 #[cfg(test)]

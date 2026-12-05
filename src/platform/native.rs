@@ -34,6 +34,8 @@ fn native_performance_payload(sample: &slint_backend_kindle::PerformanceFrameSam
     let waveform = sample.refresh_waveform.map(|waveform| match waveform {
         RefreshWaveform::Auto => "auto",
         RefreshWaveform::Gc16 => "gc16",
+        RefreshWaveform::Gl16 => "gl16",
+        RefreshWaveform::Reagl => "reagl",
         RefreshWaveform::Du => "du",
         RefreshWaveform::A2 => "a2",
     });
@@ -266,7 +268,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const COMMAND_OUTPUT_LIMIT: usize = 4096;
 
 fn run_command(program: &Path, arguments: &[&str]) -> Result<String, PlatformError> {
-    slint_backend_kindle::run_bounded_command(
+    super::command::run_bounded_command(
         program,
         arguments,
         COMMAND_TIMEOUT,

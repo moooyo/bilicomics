@@ -451,7 +451,9 @@ dependencies = [
  "flate2",
  "gif",
  "image",
+ "kindle-fonts",
  "kindle-hot-pages",
+ "kindle-hw",
  "libc",
  "qrcode",
  "reqwest",
@@ -2714,10 +2716,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "kindle-fonts"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "kindle-hot-pages"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "kindle-hw"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "log",
 ]
 
 [[package]]
@@ -4751,6 +4768,7 @@ version = "0.7.1"
 dependencies = [
  "fontdb",
  "fontique",
+ "kindle-hw",
  "libc",
  "log",
  "slint",

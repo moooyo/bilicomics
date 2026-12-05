@@ -51,7 +51,7 @@ fn private_shelf_render_requires_only_full_gc16_and_an_outstanding_known_marker(
     for waveform in [RefreshWaveform::Auto, RefreshWaveform::Du, RefreshWaveform::A2] {
         let mut mixed = PendingRefresh::default();
         mixed.test_push(RefreshRequest::full());
-        mixed.test_push(RefreshRequest { waveform, flashing: false, area: RefreshArea::Dirty });
+        mixed.test_push(RefreshRequest { waveform, flashing: false, animation: None, area: RefreshArea::Dirty });
         assert!(!mixed.bind_initial_full());
         assert_eq!(scene.order(&mixed, &framebuffer), DrawOrder::WaitFirst);
     }

@@ -60,25 +60,8 @@ impl DirectReaderFrameHandle {
     }
 }
 
-/// Return true iff every byte is strictly `0x00` or `0xFF`.
-///
-/// For any 8-bit byte `b`, all 8 bits are equal (`0x00` or `0xFF`) if and only
-/// if every adjacent bit pair matches: `((b ^ (b >> 1)) & 0x7F) == 0`. Masking
-/// with `0x7F` prevents cross-byte borrow when checking 8 bytes per word.
-pub(crate) fn all_binary_bytes(bytes: &[u8]) -> bool {
-    const MASK: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_ne_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3],
-            chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        if ((word ^ (word >> 1)) & MASK) != 0 {
-            return false;
-        }
-    }
-    chunks.remainder().iter().all(|&b| b == 0 || b == 255)
-}
+/// Return true iff every byte is strictly `0x00` or `0xFF` (delegated to `kindle-hw`).
+pub(crate) use kindle_hw::all_binary_bytes;
 
 #[cfg(test)]
 mod tests {

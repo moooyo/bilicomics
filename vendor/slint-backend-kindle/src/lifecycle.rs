@@ -847,7 +847,7 @@ impl DisplayLifecycleHandle {
             return Err(failure("the Kindle event loop has terminated"));
         }
         self.inner.resume_frame_pending.set(false);
-        self.inner.sleep_presentation.cancel_pending();
+        let _ = self.inner.sleep_presentation.cancel_pending();
         let result = (|| {
             let mut observer = self.inner.portrait_observer.try_borrow_mut()
                 .map_err(|_| failure("portrait observer is already borrowed"))?;
@@ -910,7 +910,7 @@ impl DisplayLifecycleHandle {
         if self.inner.quit.load(Ordering::SeqCst) {
             return Err(failure("the Kindle event loop has terminated"));
         }
-        self.inner.sleep_presentation.cancel_pending();
+        let _ = self.inner.sleep_presentation.cancel_pending();
         let was_suspended = self.is_suspended();
         let mut observer = self.inner.portrait_observer.try_borrow_mut()
             .map_err(|_| failure("portrait observer is already borrowed"))?;

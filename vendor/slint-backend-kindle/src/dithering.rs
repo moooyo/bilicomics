@@ -1,9 +1,16 @@
 //! Explicit final-frame dithering policy, independent of application profiles.
 
-use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+
+#[allow(unused_imports)]
+pub(crate) use kindle_hw::dithering::{read_supported_scribe, software_gray};
+
+#[cfg(test)]
+fn supported_scribe(serial: &[u8]) -> bool {
+    kindle_hw::dithering::supported_scribe(serial.trim_ascii())
+}
 
 #[derive(Default)]
 struct State {
@@ -111,42 +118,10 @@ impl DitheringHandle {
     }
 }
 
-/// The proc transport may append NUL padding. FBInk's reviewed identity reader
-/// consumes exactly the first sixteen bytes, independently of the file length.
-/// Require a complete read before classifying the fixed-width identity.
-fn read_supported_scribe(mut reader: impl Read) -> io::Result<bool> {
-    let mut serial = [0u8; 16];
-    reader.read_exact(&mut serial)?;
-    Ok(supported_scribe(&serial))
-}
-
-/// Identify only the two reviewed monochrome Scribe generations. Never retain
-/// or log a complete serial number. Codes follow KOReader 7c38cf104cb9ea89df243e47ec820ef4aa97cab8.
-fn supported_scribe(serial: &[u8]) -> bool {
-    let serial = serial.trim_ascii();
-    if serial.len() != 16 || serial[0] != b'G'
-        || !serial.iter().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-    {
-        return false;
-    }
-    matches!(&serial[3..6],
-        b"27J" | b"2BL" | b"263" | b"227" | b"2BM" | b"23L" | b"23M" | b"270"
-        | b"3V0" | b"3V1" | b"3X5" | b"3UV" | b"3X4" | b"3X3" | b"41E" | b"410")
-}
-
-/// Quantize logical gray with the same four-by-four palette convention as the
-/// application's software path, anchored to final physical pixel coordinates.
-pub(crate) fn software_gray(value: u8, x: usize, y: usize) -> u8 {
-    const BAYER: [[i16; 4]; 4] = [
-        [0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5],
-    ];
-    let adjusted = (i16::from(value) + BAYER[y % 4][x % 4] - 8).clamp(0, 255) as u16;
-    (((adjusted + 8) / 17).min(15) * 17) as u8
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{self, Read};
 
     #[test]
     fn proc_identity_transport_accepts_nul_padding_without_consuming_it() {
