@@ -6,6 +6,7 @@ pub mod downloads;
 pub mod fonts;
 pub mod i18n;
 pub mod input;
+pub mod log_sinks;
 pub mod native_presentation;
 pub(crate) mod image_integrity;
 pub mod performance;

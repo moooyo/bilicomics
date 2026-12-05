@@ -55,6 +55,142 @@ def portrait_metadata_fixture():
         value = Path(env["TEST_PORTRAIT_METADATA"]).read_bytes()
     return value
 
+if sys.argv[1:2] == ["--serve-logs"]:
+    import errno, select, stat as stmod
+    lock_dir, logs_dir, header = Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    limit = 1024 * 1024
+    if env.get("TEST_LOG_FAIL_ON_START"):
+        gate = Path(env["TEST_LOG_FAIL_ON_START"])
+        while not gate.exists():
+            time.sleep(0.02)
+        sys.exit(1)
+
+    def write_atomic(target, data):
+        pending = Path(str(target) + ".pending")
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        os.replace(pending, target)
+
+    def open_verified_regular(path, writable=False):
+        flags = (os.O_RDWR | os.O_APPEND if writable else os.O_RDONLY) | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        fd = os.open(path, flags)
+        info = os.fstat(fd)
+        if not stmod.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            os.close(fd)
+            raise OSError(errno.EINVAL, "hostile log leaf")
+        return fd, info.st_size
+
+    def prepare_log_fd(name):
+        log_path = logs_dir / f"{name}.log"
+        backup_path = logs_dir / f"{name}.log.1"
+        for p in (log_path, backup_path):
+            if p.is_symlink():
+                raise OSError(errno.EINVAL, "symlink log")
+        if backup_path.exists():
+            bfd, blen = open_verified_regular(backup_path, False)
+            try:
+                if blen > limit:
+                    os.lseek(bfd, blen - limit, os.SEEK_SET)
+                    tail = os.read(bfd, limit)
+                    write_atomic(lock_dir / f"log-{name}-archive", tail)
+                    os.replace(lock_dir / f"log-{name}-archive", backup_path)
+            finally:
+                os.close(bfd)
+        if not log_path.exists():
+            cfd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            os.close(cfd)
+        lfd, llen = open_verified_regular(log_path, True)
+        if llen >= limit:
+            os.lseek(lfd, llen - limit, os.SEEK_SET)
+            tail = os.read(lfd, limit)
+            os.close(lfd)
+            if backup_path.exists():
+                bfd, _ = open_verified_regular(backup_path, False)
+                os.close(bfd)
+            pending_arch = lock_dir / f"log-{name}-archive.pending"
+            pending_arch.write_bytes(tail)
+            os.replace(pending_arch, backup_path)
+            pending_empty = lock_dir / f"log-{name}-empty.pending"
+            pending_empty.write_bytes(b"")
+            os.replace(pending_empty, log_path)
+            lfd, llen = open_verified_regular(log_path, True)
+        return lfd, max(0, limit - llen)
+
+    try:
+        if logs_dir.is_symlink() or not logs_dir.is_dir():
+            sys.exit(1)
+        streams = {}
+        for name in ("launcher", "application"):
+            lfd, rem = prepare_log_fd(name)
+            ffd = os.open(lock_dir / f"log-{name}-pipe", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+            streams[name] = [ffd, lfd, rem]
+        pid = os.getpid()
+        for name in ("launcher", "application"):
+            write_atomic(lock_dir / f"log-{name}-ready", f"{header}:{pid}:ok\n".encode())
+    except OSError:
+        sys.exit(1)
+
+    fault_marker = Path(env["TEST_LOG_FAULT_MARKER"]) if env.get("TEST_LOG_FAULT_MARKER") else None
+    while any(v[0] is not None for v in streams.values()):
+        rfds = [v[0] for v in streams.values() if v[0] is not None]
+        ready_fds, _, _ = select.select(rfds, [], [])
+        for name, state in streams.items():
+            ffd, lfd, rem = state
+            if ffd is None or ffd not in ready_fds:
+                continue
+            while True:
+                try:
+                    chunk = os.read(ffd, 65536)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    os.close(ffd)
+                    state[0] = None
+                    break
+                if lfd is not None and rem > 0:
+                    take = min(len(chunk), rem)
+                    try:
+                        os.write(lfd, chunk[:take])
+                        rem -= take
+                        state[2] = rem
+                        if rem == 0:
+                            if os.fstat(lfd).st_size == limit:
+                                (lock_dir / f"log-{name}-quota").write_text(f"{header}\n")
+                            os.close(lfd)
+                            state[1] = None
+                            lfd = None
+                    except OSError:
+                        os.close(lfd)
+                        state[1] = None
+                        lfd = None
+                elif name == "application" and fault_marker is not None and not fault_marker.exists():
+                    fault_marker.write_text("consumer-exit:7\n")
+                    stopping = (lock_dir / "log-stopping").read_text().strip() if (lock_dir / "log-stopping").exists() else ""
+                    if stopping != header:
+                        birth = Path("/proc/self/stat").read_text().rsplit(") ", 1)[1].split()[19]
+                        pid = os.getpid()
+                        write_atomic(lock_dir / f"log-{name}-exit", f"{header}:{pid}:{birth}:1\n".encode())
+                        evfd = os.open(lock_dir / "power-events", os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                        try:
+                            os.write(evfd, f"_bilicomics_log_sink_exit {header} {name} {pid} {birth}\n".encode())
+                        finally:
+                            os.close(evfd)
+                    sys.exit(1)
+    for state in streams.values():
+        if state[1] is not None:
+            os.close(state[1])
+    sys.exit(0)
+
 if sys.argv[1:2] == ["--probe-native-portrait-framebuffer"]:
     expected = ["--probe-native-portrait-framebuffer", "--kindle", "--device", env["BILICOMICS_APPROVED_PROFILE"]]
     if sys.argv[1:] != expected or env["BILICOMICS_APPROVED_FIRMWARE"] != "5.20.1":
@@ -1674,9 +1810,7 @@ class LauncherLifecycleTests(unittest.TestCase):
     def test_logging_failure_reaps_the_still_blocked_observer_timer(self):
         self.gate_startup_settle()
         timer = []
-        self.script(self.bin / "stat", 'case "$*" in *"$TEST_SETTLE_ROOT/bilicomics/data/logs/launcher.log")\n'
-                    '  while [ ! -e "$TEST_SETTLE_ROOT/fail-stat" ]; do /bin/sleep .02; done\n'
-                    '  exit 1;;\nesac\n' + f'exec "{shutil.which("stat")}" "$@"')
+        self.env["TEST_LOG_FAIL_ON_START"] = str(self.root / "fail-stat")
 
         def drive(_):
             self.wait_until(lambda: self.lines("timer-started"))
@@ -1757,20 +1891,10 @@ class LauncherLifecycleTests(unittest.TestCase):
             self.assertFalse((logs / (name + ".2")).exists())
 
     def test_failed_log_consumer_restarts_without_a_followup_power_event(self):
-        real_cat = shutil.which("cat", path=os.environ.get("PATH", ""))
-        self.assertIsNotNone(real_cat)
         marker = self.root / "log-consumer-fault"
         lock = self.root / "lock"
         self.env.update(TEST_APP_STDOUT_BYTES=str(3 * 1024 * 1024), TEST_HOLD="1", TEST_APP_EXIT="7",
-                        TEST_REAL_CAT=real_cat, TEST_LOG_FAULT_MARKER=str(marker),
-                        TEST_LOG_FAULT_FIFO=str(lock / "log-application-pipe"))
-        self.script(self.bin / "cat",
-                    'if [ "$#" -eq 0 ] && [ ! -e "$TEST_LOG_FAULT_MARKER" ] && '
-                    '[ "$(readlink /proc/self/fd/0)" = "$TEST_LOG_FAULT_FIFO" ]; then\n'
-                    '  printf "consumer-exit:7\\n" >"$TEST_LOG_FAULT_MARKER"\n'
-                    '  exit 7\n'
-                    'fi\n'
-                    'exec "$TEST_REAL_CAT" "$@"')
+                        TEST_LOG_FAULT_MARKER=str(marker))
         observed = {}
 
         def replacement_observed():

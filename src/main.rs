@@ -1052,6 +1052,7 @@ fn run(arguments: Arguments) -> Result<()> {
                                 startup_profile::mark("ui_ready");
                                 bilicomics::performance::startup("ui_ready", &serde_json::json!({"direct_shelf": true}));
                                 ready_at = Some(Instant::now());
+                                bilicomics::log_sinks::restore_normal_priority();
                                 let _ = platform.request_refresh(RefreshReason::EnterScreen);
                                 handle.spawn(async {
                                     tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -1318,6 +1319,7 @@ fn run(arguments: Arguments) -> Result<()> {
                         record_performance_gate(&mut performance_gate, "ready");
                         bilicomics::performance::startup("ui_ready", &());
                         ready_at = Some(Instant::now());
+                        bilicomics::log_sinks::restore_normal_priority();
                         handle.spawn(async {
                             tokio::time::sleep(Duration::from_millis(1200)).await;
                             bilicomics::app_cache::record_hot_pages_async();

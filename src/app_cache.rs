@@ -371,6 +371,7 @@ pub fn prepare_and_warm_cache(
     cache_dir: &Path,
     ready_file: Option<&Path>,
 ) -> Result<PathBuf> {
+    crate::log_sinks::boost_startup_priority();
     let src_exe = home_dir.join("app").join("bilicomics");
     let src_stamp = file_stamp(&src_exe)
         .with_context(|| format!("Source executable {} is missing", src_exe.display()))?;
@@ -422,6 +423,7 @@ pub fn prepare_and_warm_cache(
     if let Some(ready) = ready_file {
         publish_ready_path(ready, &cached_exe)?;
     }
+    crate::log_sinks::restore_normal_priority();
 
     let hot_path = cache_dir.join(HOT_PAGES_FILE);
     let ranges = fs::read(&hot_path)

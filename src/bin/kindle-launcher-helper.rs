@@ -50,6 +50,13 @@ fn run() -> Result<()> {
             )?;
             Ok(())
         }
+        [flag, lock_dir, logs_dir, header] if flag == "--serve-logs" => {
+            bilicomics::log_sinks::serve_logs(
+                std::path::Path::new(lock_dir),
+                std::path::Path::new(logs_dir),
+                header,
+            )
+        }
         _ => bail!("Unsupported launcher helper arguments"),
     }
 }

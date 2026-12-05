@@ -271,11 +271,6 @@ APPLICATION_LOG_PID=''
 APPLICATION_LOG_BIRTH=''
 LOG_OUTPUT_OPEN=0
 LOG_CLOSING=0
-LOG_BYTE_LIMIT=1048576
-PREPARED_LOG_LAUNCHER_IDENTITY=''
-PREPARED_LOG_LAUNCHER_SIZE=''
-PREPARED_LOG_APPLICATION_IDENTITY=''
-PREPARED_LOG_APPLICATION_SIZE=''
 
 launch_trace() {
     [ "${BILICOMICS_LAUNCH_TRACE:-0}" = 1 ] || return 0
@@ -303,53 +298,6 @@ process_parent() {
     printf '%s\n' "$PROCESS_PARENT"
 }
 
-log_leaf_identity() {
-    [ ! -L "$1" ] && [ -f "$1" ] || return 1
-    LOG_IDENTITY=$(LC_ALL=C stat -c '%d:%i:%h:%s' "$1" 2>/dev/null) || return 1
-    log_fields=$LOG_IDENTITY
-    log_fields=${log_fields#*:}
-    log_fields=${log_fields#*:}
-    [ "${log_fields%%:*}" = 1 ] || return 1
-    LOG_SIZE=${log_fields#*:}
-    case "$LOG_SIZE" in *[!0-9]*|'') return 1 ;; esac
-}
-
-prepare_log() {
-    log_path=$DATA_DIR/logs/$1.log
-    log_backup=$log_path.1
-    case "$1" in
-        launcher) PREPARED_LOG_LAUNCHER_IDENTITY=''; PREPARED_LOG_LAUNCHER_SIZE='' ;;
-        application) PREPARED_LOG_APPLICATION_IDENTITY=''; PREPARED_LOG_APPLICATION_SIZE='' ;;
-    esac
-    [ ! -L "$log_path" ] && [ ! -L "$log_backup" ] || return 1
-    if [ -e "$log_backup" ]; then
-        log_leaf_identity "$log_backup" || return 1
-        if [ "$LOG_SIZE" -gt "$LOG_BYTE_LIMIT" ]; then
-            log_previous=$LOG_IDENTITY
-            tail -c "$LOG_BYTE_LIMIT" "$log_backup" >"$LOCK_DIR/log-$1-archive.pending" || return 1
-            log_leaf_identity "$log_backup" && [ "$LOG_IDENTITY" = "$log_previous" ] || return 1
-            mv -f "$LOCK_DIR/log-$1-archive.pending" "$log_backup" || return 1
-        fi
-    fi
-    if [ ! -e "$log_path" ]; then
-        ( set -C; : >"$log_path" ) || return 1
-    fi
-    log_leaf_identity "$log_path" || return 1
-    if [ "$LOG_SIZE" -ge "$LOG_BYTE_LIMIT" ]; then
-        log_previous=$LOG_IDENTITY
-        tail -c "$LOG_BYTE_LIMIT" "$log_path" >"$LOCK_DIR/log-$1-archive.pending" || return 1
-        log_leaf_identity "$log_path" && [ "$LOG_IDENTITY" = "$log_previous" ] || return 1
-        mv -f "$LOCK_DIR/log-$1-archive.pending" "$log_backup" || return 1
-        : >"$LOCK_DIR/log-$1-empty.pending" || return 1
-        mv -f "$LOCK_DIR/log-$1-empty.pending" "$log_path" || return 1
-    else
-        case "$1" in
-            launcher) PREPARED_LOG_LAUNCHER_IDENTITY=$LOG_IDENTITY; PREPARED_LOG_LAUNCHER_SIZE=$LOG_SIZE ;;
-            application) PREPARED_LOG_APPLICATION_IDENTITY=$LOG_IDENTITY; PREPARED_LOG_APPLICATION_SIZE=$LOG_SIZE ;;
-        esac
-    fi
-}
-
 log_sink_is_owned() {
     [ -n "$1" ] && [ -n "$2" ] || return 1
     read_process "$1" 2>/dev/null || return 1
@@ -357,93 +305,15 @@ log_sink_is_owned() {
         [ "$PROCESS_GROUP:$PROCESS_SESSION" = "$1:$1" ]
 }
 
-launch_log_sink() {
-    log_name=$1
-    log_path=$DATA_DIR/logs/$log_name.log
-    log_remaining=0
-    log_expected=''
-    cached_log_identity=''
-    cached_log_size=''
-    case "$log_name" in
-        launcher)
-            cached_log_identity=$PREPARED_LOG_LAUNCHER_IDENTITY
-            cached_log_size=$PREPARED_LOG_LAUNCHER_SIZE
-            PREPARED_LOG_LAUNCHER_IDENTITY=''
-            PREPARED_LOG_LAUNCHER_SIZE=''
-            ;;
-        application)
-            cached_log_identity=$PREPARED_LOG_APPLICATION_IDENTITY
-            cached_log_size=$PREPARED_LOG_APPLICATION_SIZE
-            PREPARED_LOG_APPLICATION_IDENTITY=''
-            PREPARED_LOG_APPLICATION_SIZE=''
-            ;;
-    esac
-    if [ -n "$cached_log_identity" ] && [ -n "$cached_log_size" ] && [ "$cached_log_size" -le "$LOG_BYTE_LIMIT" ]; then
-        log_expected=${cached_log_identity%:*}
-        log_remaining=$((LOG_BYTE_LIMIT - cached_log_size))
-    elif log_leaf_identity "$log_path" && [ "$LOG_SIZE" -le "$LOG_BYTE_LIMIT" ]; then
-        log_expected=${LOG_IDENTITY%:*}
-        log_remaining=$((LOG_BYTE_LIMIT - LOG_SIZE))
-    fi
-    rm -f "$LOCK_DIR/log-$log_name-ready" "$LOCK_DIR/log-$log_name-ready.pending"
-    setsid sh -c '
-        fifo=$1
-        path=$2
-        expected=$3
-        remaining=$4
-        ready=$5
-        header=$6
-        quota=$7
-        name=$8
-        directory=$9
-        trap "" HUP INT TERM
-        exec 9>"$directory/power-events" || exit 1
-        log_sink_exit() {
-            sink_status=$?
-            trap - 0
-            stop_record=$(cat "$directory/log-stopping" 2>/dev/null || :)
-            [ "$stop_record" != "$header" ] || return 0
-            IFS= read -r sink_stat </proc/self/stat || return 0
-            sink_pid=${sink_stat%% *}
-            sink_tail=${sink_stat##*) }
-            set -- $sink_tail
-            [ "$#" -ge 20 ] || return 0
-            shift 19
-            sink_birth=$1
-            printf "%s:%s:%s:%s\n" "$header" "$sink_pid" "$sink_birth" "$sink_status" >"$directory/log-$name-exit.pending" &&
-                mv -f "$directory/log-$name-exit.pending" "$directory/log-$name-exit" || return 0
-            printf "_bilicomics_log_sink_exit %s %s %s %s\n" "$header" "$name" "$sink_pid" "$sink_birth" >&9 || :
-        }
-        trap log_sink_exit 0
-        # The wrapper retains the FIFO read descriptor while head or cat exits.
-        # Write failures stop disk logging, but continue draining application I/O.
-        exec 7<"$fifo" || exit 1
-        sink_wrapper_pid=$$
-        if (
-            trap - 0
-            [ -n "$expected" ] && [ ! -L "$path" ] && [ -f "$path" ] || exit 1
-            # A POSIX special-builtin redirection failure may exit this child.
-            # The outer wrapper retains the FIFO and always falls back to drain.
-            exec 8>>"$path" || exit 1
-            opened=$(LC_ALL=C stat -Lc "%d:%i:%h" /proc/self/fd/8 2>/dev/null || :)
-            [ "$opened" = "$expected" ] || exit 1
-            printf "%s:%s:ok\n" "$header" "$sink_wrapper_pid" >"$ready.pending" && mv -f "$ready.pending" "$ready" || exit 1
-            if [ "$remaining" -gt 0 ]; then head -c "$remaining" <&7 >&8 2>/dev/null || exit 1; fi
-            # This fixed-size marker does not consume any of the log byte quota.
-            if [ "$(LC_ALL=C stat -Lc %s /proc/self/fd/8 2>/dev/null || :)" = 1048576 ]; then
-                printf "%s\n" "$header" >"$quota" 2>/dev/null || :
-            fi
-        ) 9>&-; then :; else
-            printf "%s:%s:discard\n" "$header" "$sink_wrapper_pid" >"$ready.pending" && mv -f "$ready.pending" "$ready" || exit 1
-        fi
-        if cat <&7 >/dev/null 2>/dev/null 9>&-; then exit 0; else exit 1; fi
-    ' sh "$LOCK_DIR/log-$log_name-pipe" "$log_path" "$log_expected" "$log_remaining" \
-        "$LOCK_DIR/log-$log_name-ready" "$APP_GENERATION:$LAUNCH_TOKEN" "$LOCK_DIR/log-$log_name-quota" "$log_name" "$LOCK_DIR" \
-        >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- &
-    case "$log_name" in
-        launcher) LAUNCHER_LOG_PID=$!; LAUNCHER_LOG_BIRTH='' ;;
-        application) APPLICATION_LOG_PID=$!; APPLICATION_LOG_BIRTH='' ;;
-    esac
+launch_log_sinks() {
+    rm -f "$LOCK_DIR/log-launcher-ready" "$LOCK_DIR/log-launcher-ready.pending" \
+        "$LOCK_DIR/log-application-ready" "$LOCK_DIR/log-application-ready.pending"
+    "$APP_DIR/kindle-launcher-helper" --serve-logs "$LOCK_DIR" "$DATA_DIR/logs" "$APP_GENERATION:$LAUNCH_TOKEN" \
+        </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- &
+    LAUNCHER_LOG_PID=$!
+    LAUNCHER_LOG_BIRTH=''
+    APPLICATION_LOG_PID=$LAUNCHER_LOG_PID
+    APPLICATION_LOG_BIRTH=''
 }
 
 await_log_sink() {
@@ -474,8 +344,20 @@ await_log_sink() {
         usleep 2000
     done
     case "$log_name" in
-        launcher) LAUNCHER_LOG_PID=$log_pid; LAUNCHER_LOG_BIRTH=$log_birth ;;
-        application) APPLICATION_LOG_PID=$log_pid; APPLICATION_LOG_BIRTH=$log_birth ;;
+        launcher)
+            LAUNCHER_LOG_PID=$log_pid
+            LAUNCHER_LOG_BIRTH=$log_birth
+            if [ "$APPLICATION_LOG_PID" = "$log_pid" ] && [ -z "$APPLICATION_LOG_BIRTH" ]; then
+                APPLICATION_LOG_BIRTH=$log_birth
+            fi
+            ;;
+        application)
+            APPLICATION_LOG_PID=$log_pid
+            APPLICATION_LOG_BIRTH=$log_birth
+            if [ "$LAUNCHER_LOG_PID" = "$log_pid" ] && [ -z "$LAUNCHER_LOG_BIRTH" ]; then
+                LAUNCHER_LOG_BIRTH=$log_birth
+            fi
+            ;;
     esac
     log_sink_is_owned "$log_pid" "$log_birth" || return 1
     printf '%s:%s:%s:%s\n' "$APP_GENERATION" "$LAUNCH_TOKEN" "$log_pid" "$log_birth" >"$LOCK_DIR/log-$log_name-owned.pending" || return 1
@@ -486,20 +368,20 @@ await_log_sink() {
     return 1
 }
 
-start_log_sink() {
-    launch_log_sink "$1" && await_log_sink "$1"
+restart_log_sinks() {
+    launch_log_sinks && await_log_sink launcher && await_log_sink application
 }
 
 ensure_log_sinks() {
     [ "$LOG_OUTPUT_OPEN" -eq 1 ] || return 0
     [ "$LOG_CLOSING" -eq 0 ] || return 0
-    if ! log_sink_is_owned "$LAUNCHER_LOG_PID" "$LAUNCHER_LOG_BIRTH" || [ "$PROCESS_STATE" = Z ] || [ "$PROCESS_STATE" = X ]; then
-        [ -z "$LAUNCHER_LOG_PID" ] || wait "$LAUNCHER_LOG_PID" 2>/dev/null || :
-        start_log_sink launcher || return 1
-    fi
-    if ! log_sink_is_owned "$APPLICATION_LOG_PID" "$APPLICATION_LOG_BIRTH" || [ "$PROCESS_STATE" = Z ] || [ "$PROCESS_STATE" = X ]; then
-        [ -z "$APPLICATION_LOG_PID" ] || wait "$APPLICATION_LOG_PID" 2>/dev/null || :
-        start_log_sink application || return 1
+    if ! log_sink_is_owned "$LAUNCHER_LOG_PID" "$LAUNCHER_LOG_BIRTH" || [ "$PROCESS_STATE" = Z ] || [ "$PROCESS_STATE" = X ] ||
+        ! log_sink_is_owned "$APPLICATION_LOG_PID" "$APPLICATION_LOG_BIRTH" || [ "$PROCESS_STATE" = Z ] || [ "$PROCESS_STATE" = X ]; then
+        stop_log_sink "$LAUNCHER_LOG_PID" "$LAUNCHER_LOG_BIRTH"
+        if [ "$APPLICATION_LOG_PID" != "$LAUNCHER_LOG_PID" ]; then
+            stop_log_sink "$APPLICATION_LOG_PID" "$APPLICATION_LOG_BIRTH"
+        fi
+        restart_log_sinks || return 1
     fi
 }
 
@@ -516,13 +398,17 @@ handle_log_sink_exit() {
     log_exit_record=$(cat "$LOCK_DIR/log-$3-exit" 2>/dev/null || :)
     case "$log_exit_record" in "$APP_GENERATION:$LAUNCH_TOKEN:$notice_log_pid:$notice_log_birth:"*) ;; *) return 0 ;; esac
     case "${log_exit_record##*:}" in *[!0-9]*|'') return 0 ;; esac
-    # The exact wrapper has finished its consumer. Bound its final exit and
-    # promptly replace the drain even when no native power event follows.
+    # The unified log helper exited unexpectedly. Reap it and promptly replace
+    # the drain even when no native power event follows.
     stop_log_sink "$notice_log_pid" "$notice_log_birth"
-    start_log_sink "$3" || fail 'The bounded production log drain could not be restarted.'
+    restart_log_sinks || fail 'The bounded production log drain could not be restarted.'
 }
 
 stop_log_sink() {
+    [ -n "$1" ] || return 0
+    if [ -z "$2" ] && read_process "$1" 2>/dev/null && [ "$PROCESS_PARENT" = "$$" ]; then
+        set -- "$1" "$PROCESS_BIRTH"
+    fi
     log_stop_checks=20
     while log_sink_is_owned "$1" "$2" && [ "$log_stop_checks" -gt 0 ]; do
         case "$PROCESS_STATE" in Z|X) break ;; esac
@@ -531,15 +417,14 @@ stop_log_sink() {
     done
     if log_sink_is_owned "$1" "$2"; then
         kill -KILL "-$1" 2>/dev/null || :
-    elif [ -n "$1" ] && read_process "$1" 2>/dev/null && [ "$PROCESS_PARENT" = "$$" ] && [ "$PROCESS_BIRTH" = "$2" ]; then
+    elif read_process "$1" 2>/dev/null && [ "$PROCESS_PARENT" = "$$" ] && [ "$PROCESS_BIRTH" = "$2" ]; then
         kill -KILL "$1" 2>/dev/null || :
     fi
-    [ -z "$1" ] || wait "$1" 2>/dev/null || :
+    wait "$1" 2>/dev/null || :
 }
 
 prepare_logging() {
     [ ! -L "$DATA_DIR/logs" ] && [ -d "$DATA_DIR/logs" ] || return 1
-    prepare_log launcher && prepare_log application || return 1
     if [ ! -p "$LOCK_DIR/log-launcher-pipe" ]; then
         mkfifo "$LOCK_DIR/log-launcher-pipe" "$LOCK_DIR/log-application-pipe" || return 1
         # Keep a read end until cleanup. An unexpectedly terminated sink cannot
@@ -547,7 +432,7 @@ prepare_logging() {
         exec 5<>"$LOCK_DIR/log-launcher-pipe"
         exec 6<>"$LOCK_DIR/log-application-pipe"
     fi
-    launch_log_sink launcher && launch_log_sink application || return 1
+    launch_log_sinks
 }
 
 finish_logging() {
@@ -564,8 +449,14 @@ stop_logging() {
     exec 1>/dev/null 2>&1
     exec 5>&- 6>&-
     LOG_OUTPUT_OPEN=0
-    stop_log_sink "$APPLICATION_LOG_PID" "$APPLICATION_LOG_BIRTH"
     stop_log_sink "$LAUNCHER_LOG_PID" "$LAUNCHER_LOG_BIRTH"
+    if [ "$APPLICATION_LOG_PID" != "$LAUNCHER_LOG_PID" ]; then
+        stop_log_sink "$APPLICATION_LOG_PID" "$APPLICATION_LOG_BIRTH"
+    fi
+    LAUNCHER_LOG_PID=''
+    LAUNCHER_LOG_BIRTH=''
+    APPLICATION_LOG_PID=''
+    APPLICATION_LOG_BIRTH=''
     rm -f "$LOCK_DIR/log-launcher-pipe" "$LOCK_DIR/log-application-pipe" \
         "$LOCK_DIR/log-stopping" \
         "$LOCK_DIR/log-launcher-ready" "$LOCK_DIR/log-launcher-ready.pending" "$LOCK_DIR/log-launcher-quota" \
