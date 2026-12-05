@@ -954,18 +954,19 @@ fn run(arguments: Arguments) -> Result<()> {
 
     // Direct-Shelf fast path: on ordinary native Kindle launches, background
     // primary-font mmap and SQLite metadata preparation are already running.
-    // Wait up to a brief 150 ms budget before showing the window; if both
-    // finish and the launch targets Shelf, attach and commit Shelf immediately
-    // so the very first frame drawn is the real Shelf (skipping the loading
-    // screen draw and its EPDC update wait). Any slower startup falls straight
-    // through to the existing visible loading screen with buffered progress.
+    // Wait up to 350 ms (strictly below one wasted loading-screen GC16 refresh
+    // cycle) before showing the window; if both finish and the launch targets
+    // Shelf, attach and commit Shelf immediately so the very first frame drawn
+    // is the real Shelf (skipping the loading screen draw and its EPDC wait).
+    // Any slower startup still falls through to the visible loading screen.
     if overlap_startup_preparation
         && !arguments.demo
         && arguments.capture_startup.is_none()
         && startup_delay == 0
         && arguments.prepared_handoff_trace.is_none()
     {
-        let direct_deadline = Instant::now() + Duration::from_millis(150);
+        const DIRECT_SHELF_WAIT_BUDGET: Duration = Duration::from_millis(350);
+        let direct_deadline = Instant::now() + DIRECT_SHELF_WAIT_BUDGET;
         while failed_at.is_none() && (!fonts_registered || prepared.is_none()) {
             let Some(remaining) = direct_deadline.checked_duration_since(Instant::now()) else {
                 break;

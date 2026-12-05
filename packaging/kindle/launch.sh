@@ -272,6 +272,10 @@ APPLICATION_LOG_BIRTH=''
 LOG_OUTPUT_OPEN=0
 LOG_CLOSING=0
 LOG_BYTE_LIMIT=1048576
+PREPARED_LOG_LAUNCHER_IDENTITY=''
+PREPARED_LOG_LAUNCHER_SIZE=''
+PREPARED_LOG_APPLICATION_IDENTITY=''
+PREPARED_LOG_APPLICATION_SIZE=''
 
 launch_trace() {
     [ "${BILICOMICS_LAUNCH_TRACE:-0}" = 1 ] || return 0
@@ -313,6 +317,10 @@ log_leaf_identity() {
 prepare_log() {
     log_path=$DATA_DIR/logs/$1.log
     log_backup=$log_path.1
+    case "$1" in
+        launcher) PREPARED_LOG_LAUNCHER_IDENTITY=''; PREPARED_LOG_LAUNCHER_SIZE='' ;;
+        application) PREPARED_LOG_APPLICATION_IDENTITY=''; PREPARED_LOG_APPLICATION_SIZE='' ;;
+    esac
     [ ! -L "$log_path" ] && [ ! -L "$log_backup" ] || return 1
     if [ -e "$log_backup" ]; then
         log_leaf_identity "$log_backup" || return 1
@@ -334,6 +342,11 @@ prepare_log() {
         mv -f "$LOCK_DIR/log-$1-archive.pending" "$log_backup" || return 1
         : >"$LOCK_DIR/log-$1-empty.pending" || return 1
         mv -f "$LOCK_DIR/log-$1-empty.pending" "$log_path" || return 1
+    else
+        case "$1" in
+            launcher) PREPARED_LOG_LAUNCHER_IDENTITY=$LOG_IDENTITY; PREPARED_LOG_LAUNCHER_SIZE=$LOG_SIZE ;;
+            application) PREPARED_LOG_APPLICATION_IDENTITY=$LOG_IDENTITY; PREPARED_LOG_APPLICATION_SIZE=$LOG_SIZE ;;
+        esac
     fi
 }
 
@@ -349,7 +362,26 @@ launch_log_sink() {
     log_path=$DATA_DIR/logs/$log_name.log
     log_remaining=0
     log_expected=''
-    if log_leaf_identity "$log_path" && [ "$LOG_SIZE" -le "$LOG_BYTE_LIMIT" ]; then
+    cached_log_identity=''
+    cached_log_size=''
+    case "$log_name" in
+        launcher)
+            cached_log_identity=$PREPARED_LOG_LAUNCHER_IDENTITY
+            cached_log_size=$PREPARED_LOG_LAUNCHER_SIZE
+            PREPARED_LOG_LAUNCHER_IDENTITY=''
+            PREPARED_LOG_LAUNCHER_SIZE=''
+            ;;
+        application)
+            cached_log_identity=$PREPARED_LOG_APPLICATION_IDENTITY
+            cached_log_size=$PREPARED_LOG_APPLICATION_SIZE
+            PREPARED_LOG_APPLICATION_IDENTITY=''
+            PREPARED_LOG_APPLICATION_SIZE=''
+            ;;
+    esac
+    if [ -n "$cached_log_identity" ] && [ -n "$cached_log_size" ] && [ "$cached_log_size" -le "$LOG_BYTE_LIMIT" ]; then
+        log_expected=${cached_log_identity%:*}
+        log_remaining=$((LOG_BYTE_LIMIT - cached_log_size))
+    elif log_leaf_identity "$log_path" && [ "$LOG_SIZE" -le "$LOG_BYTE_LIMIT" ]; then
         log_expected=${LOG_IDENTITY%:*}
         log_remaining=$((LOG_BYTE_LIMIT - LOG_SIZE))
     fi
@@ -508,11 +540,13 @@ stop_log_sink() {
 prepare_logging() {
     [ ! -L "$DATA_DIR/logs" ] && [ -d "$DATA_DIR/logs" ] || return 1
     prepare_log launcher && prepare_log application || return 1
-    mkfifo "$LOCK_DIR/log-launcher-pipe" "$LOCK_DIR/log-application-pipe" || return 1
-    # Keep a read end until cleanup. An unexpectedly terminated sink cannot
-    # deliver SIGPIPE to the App; the event/cleanup path restarts its drain.
-    exec 5<>"$LOCK_DIR/log-launcher-pipe"
-    exec 6<>"$LOCK_DIR/log-application-pipe"
+    if [ ! -p "$LOCK_DIR/log-launcher-pipe" ]; then
+        mkfifo "$LOCK_DIR/log-launcher-pipe" "$LOCK_DIR/log-application-pipe" || return 1
+        # Keep a read end until cleanup. An unexpectedly terminated sink cannot
+        # deliver SIGPIPE to the App; the event/cleanup path restarts its drain.
+        exec 5<>"$LOCK_DIR/log-launcher-pipe"
+        exec 6<>"$LOCK_DIR/log-application-pipe"
+    fi
     launch_log_sink launcher && launch_log_sink application || return 1
 }
 
@@ -1075,6 +1109,9 @@ wait_for_observer_settle() {
 
 stop_observer() {
     if [ -n "$EVENT_SOURCE_PID" ]; then
+        if [ -z "$EVENT_SOURCE_BIRTH" ] && read_process "$EVENT_SOURCE_PID" 2>/dev/null && [ "$PROCESS_PARENT" = "$$" ]; then
+            EVENT_SOURCE_BIRTH=$PROCESS_BIRTH
+        fi
         if observer_group_is_owned; then
             # KILL also terminates a source that ignores TERM and a relay blocked
             # on a full event FIFO, while the verified leader pins this group.
@@ -1420,7 +1457,16 @@ command -v lipc-get-prop >/dev/null 2>&1 || fail 'Native display mode observatio
 command -v setsid >/dev/null 2>&1 || fail 'Private native display observation requires setsid.'
 command -v usleep >/dev/null 2>&1 || fail 'Bounded native display observation requires usleep.'
 command -v head >/dev/null 2>&1 && command -v tail >/dev/null 2>&1 && command -v stat >/dev/null 2>&1 || fail 'Bounded production logging requires head, tail, and stat.'
-LAUNCH_TOKEN=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+LAUNCH_TOKEN=''
+if [ -r /proc/sys/kernel/random/uuid ] && IFS=- read -r token_a token_b token_c token_d token_e </proc/sys/kernel/random/uuid; then
+    LAUNCH_TOKEN=$token_a$token_b$token_c$token_d$token_e
+fi
+case "$LAUNCH_TOKEN" in
+    *[!0-9a-f]*) LAUNCH_TOKEN='' ;;
+esac
+if [ "${#LAUNCH_TOKEN}" -ne 32 ]; then
+    LAUNCH_TOKEN=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+fi
 [ "${#LAUNCH_TOKEN}" -eq 32 ] || fail 'The launcher context token could not be generated.'
 printf '%s\n' "$LAUNCH_TOKEN" >"$LOCK_DIR/nonce"
 printf '%s:%s\n' "$APP_GENERATION" "$LAUNCH_TOKEN" >"$LOCK_DIR/generation"
@@ -1442,6 +1488,9 @@ if [ -n "$APP_CACHE_DIR" ]; then
     CACHE_WARM_PID=$!
 fi
 launch_observer
+mkfifo "$LOCK_DIR/log-launcher-pipe" "$LOCK_DIR/log-application-pipe" || fail 'Production log preparation or bounded output setup failed.'
+exec 5<>"$LOCK_DIR/log-launcher-pipe"
+exec 6<>"$LOCK_DIR/log-application-pipe"
 observer_started=0
 if await_observer_owned; then observer_started=1; fi
 start_logging || fail 'Production log preparation or bounded output setup failed.'

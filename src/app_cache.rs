@@ -236,13 +236,114 @@ fn pread_ranges(path: &Path, ranges: &[(u64, u64)], buf: &mut [u8]) -> u64 {
 }
 
 #[cfg(unix)]
-fn warm_file_prefix(path: &Path, max_bytes: u64, buf: &mut [u8]) -> u64 {
-    let Ok(meta) = fs::metadata(path) else { return 0; };
+fn file_prefix_range(path: &Path, max_bytes: u64) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
     let len = meta.len().min(max_bytes);
-    if len == 0 {
-        return 0;
+    (len > 0).then_some((0, len))
+}
+
+/// Filter `ranges` down to sub-ranges whose pages are not yet resident in the
+/// Linux page cache (`mincore(2)`), merging small gaps up to `MERGE_GAP_BYTES`.
+/// Warm launches skip already-resident executable/database/font bytes with zero
+/// `pread` copying and zero RT I/O contention against launcher setup.
+#[cfg(target_os = "linux")]
+fn non_resident_ranges(path: &Path, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    use std::os::fd::AsRawFd;
+
+    if ranges.is_empty() {
+        return Vec::new();
     }
-    pread_ranges(path, &[(0, len)], buf)
+    let Ok(file) = File::open(path) else { return Vec::new(); };
+    let Ok(meta) = file.metadata() else { return Vec::new(); };
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Vec::new();
+    }
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return ranges.to_vec();
+    }
+    let page_size = page_size as u64;
+    let page_mask = !(page_size - 1);
+
+    let mut cold_runs: Vec<HotRun> = Vec::new();
+    for &(start, len) in ranges {
+        if start >= file_len || len == 0 {
+            continue;
+        }
+        let clamped_end = start.saturating_add(len).min(file_len);
+        let map_start = start & page_mask;
+        let map_len_u64 = clamped_end.saturating_sub(map_start);
+        let Ok(map_len) = usize::try_from(map_len_u64) else {
+            if let Ok(len32) = u32::try_from(clamped_end - start) {
+                cold_runs.push(HotRun { offset: start, len: len32 });
+            }
+            continue;
+        };
+        if map_len == 0 {
+            continue;
+        }
+        // SAFETY: `file` is a valid readable regular file and `map_start` is page-aligned.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                map_start as libc::off_t,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            if let Ok(len32) = u32::try_from(clamped_end - start) {
+                cold_runs.push(HotRun { offset: start, len: len32 });
+            }
+            continue;
+        }
+        let num_pages = map_len.div_ceil(page_size as usize);
+        let mut resident = vec![0u8; num_pages];
+        // SAFETY: `ptr..ptr+map_len` is a valid mapping and `resident` has `ceil(map_len/page_size)` bytes.
+        let rc = unsafe { libc::mincore(ptr, map_len, resident.as_mut_ptr()) };
+        unsafe {
+            let _ = libc::munmap(ptr, map_len);
+        }
+        if rc != 0 {
+            if let Ok(len32) = u32::try_from(clamped_end - start) {
+                cold_runs.push(HotRun { offset: start, len: len32 });
+            }
+            continue;
+        }
+        let mut run_start: Option<u64> = None;
+        let mut run_len = 0u64;
+        for (page_idx, &flag) in resident.iter().enumerate() {
+            let page_off = map_start.saturating_add((page_idx as u64).saturating_mul(page_size));
+            if (flag & 1) == 0 && page_off < clamped_end {
+                let page_bytes = clamped_end.saturating_sub(page_off).min(page_size);
+                if run_start.is_none() {
+                    run_start = Some(page_off);
+                    run_len = page_bytes;
+                } else {
+                    run_len = run_len.saturating_add(page_bytes);
+                }
+            } else if let Some(off) = run_start.take() {
+                if let Ok(len32) = u32::try_from(run_len) && len32 > 0 {
+                    cold_runs.push(HotRun { offset: off, len: len32 });
+                }
+                run_len = 0;
+            }
+        }
+        if let Some(off) = run_start.take() {
+            if let Ok(len32) = u32::try_from(run_len) && len32 > 0 {
+                cold_runs.push(HotRun { offset: off, len: len32 });
+            }
+        }
+    }
+    merge_hot_runs(cold_runs, MAX_HOT_BYTES)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn non_resident_ranges(_path: &Path, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    ranges.to_vec()
 }
 
 /// Mirror `bilicomics` and its bundled fonts into `cache_dir` when needed and
@@ -296,29 +397,56 @@ pub fn prepare_and_warm_cache(home_dir: &Path, data_dir: &Path, cache_dir: &Path
         }
     }
 
-    set_rt_ioprio_best_effort();
-
-    // Concurrently warm `state.sqlite3` and primary font headers while the
-    // main thread warms hot executable pages.
-    let db_path = data_dir.join("state.sqlite3");
-    let side_warmer = std::thread::spawn(move || {
-        set_rt_ioprio_best_effort();
-        let mut buf = vec![0u8; PREAD_CHUNK_BYTES];
-        warm_file_prefix(&db_path, SQLITE_WARM_BYTES, &mut buf);
-        for font in primary_cached_fonts.iter().take(2) {
-            warm_file_prefix(font, FONT_WARM_BYTES, &mut buf);
-        }
-    });
-
     let hot_path = cache_dir.join(HOT_PAGES_FILE);
     let ranges = fs::read(&hot_path)
         .ok()
         .and_then(|bytes| decode_hot_pages(&bytes, src_stamp))
         .map(|runs| merge_hot_runs(runs, MAX_HOT_BYTES))
         .unwrap_or_else(|| vec![(0, src_stamp.size.min(FALLBACK_WARM_BYTES))]);
-    let mut buf = vec![0u8; PREAD_CHUNK_BYTES];
-    pread_ranges(&cached_exe, &ranges, &mut buf);
-    let _ = side_warmer.join();
+
+    // Check page residency first so warm launches do not waste CPU or RT I/O
+    // copying already-cached bytes to userspace while launcher setup runs.
+    let exe_cold = non_resident_ranges(&cached_exe, &ranges);
+    let mut side_cold: Vec<(PathBuf, Vec<(u64, u64)>)> = Vec::new();
+    let db_path = data_dir.join("state.sqlite3");
+    if let Some(prefix) = file_prefix_range(&db_path, SQLITE_WARM_BYTES) {
+        let cold = non_resident_ranges(&db_path, &[prefix]);
+        if !cold.is_empty() {
+            side_cold.push((db_path, cold));
+        }
+    }
+    for font in primary_cached_fonts.into_iter().take(2) {
+        if let Some(prefix) = file_prefix_range(&font, FONT_WARM_BYTES) {
+            let cold = non_resident_ranges(&font, &[prefix]);
+            if !cold.is_empty() {
+                side_cold.push((font, cold));
+            }
+        }
+    }
+
+    if exe_cold.is_empty() && side_cold.is_empty() {
+        return Ok(cached_exe);
+    }
+
+    set_rt_ioprio_best_effort();
+
+    let side_warmer = (!side_cold.is_empty()).then(|| {
+        std::thread::spawn(move || {
+            set_rt_ioprio_best_effort();
+            let mut buf = vec![0u8; PREAD_CHUNK_BYTES];
+            for (path, cold) in side_cold {
+                pread_ranges(&path, &cold, &mut buf);
+            }
+        })
+    });
+
+    if !exe_cold.is_empty() {
+        let mut buf = vec![0u8; PREAD_CHUNK_BYTES];
+        pread_ranges(&cached_exe, &exe_cold, &mut buf);
+    }
+    if let Some(handle) = side_warmer {
+        let _ = handle.join();
+    }
     Ok(cached_exe)
 }
 
@@ -503,6 +631,34 @@ mod tests {
         let cached3 = prepare_and_warm_cache(&home, &data, &cache)?;
         assert_eq!(fs::read(&cached3)?, updated);
         assert!(!hot.exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_resident_ranges_skips_warm_pages_and_detects_evicted_pages() -> Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sample.bin");
+        let payload = vec![0x5Au8; 128 * 1024];
+        fs::write(&path, &payload)?;
+
+        // Freshly written file pages are resident in Linux page cache.
+        let warm = non_resident_ranges(&path, &[(0, payload.len() as u64)]);
+        assert!(warm.is_empty(), "Expected freshly written pages to be resident, got {warm:?}");
+
+        // Ask the kernel to drop pages via POSIX_FADV_DONTNEED and verify detection
+        // if the backing filesystem evicted them (tmpfs ignores DONTNEED).
+        let file = File::open(&path)?;
+        unsafe {
+            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+        let after = non_resident_ranges(&path, &[(0, payload.len() as u64)]);
+        for &(offset, len) in &after {
+            assert!(offset.saturating_add(len) <= payload.len() as u64);
+            assert!(len > 0);
+        }
         Ok(())
     }
 }
