@@ -1,5 +1,7 @@
 use std::str::FromStr;
 
+use kindle_hw::profile::DeviceProfile as HwProfile;
+
 /// A design profile and native framebuffer expectation, not a hardware compatibility claim.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DeviceProfile {
@@ -11,57 +13,55 @@ pub enum DeviceProfile {
 }
 
 impl DeviceProfile {
+    pub const fn to_hw(self) -> HwProfile {
+        match self {
+            Self::Paperwhite5 => HwProfile::Paperwhite5,
+            Self::Paperwhite6 => HwProfile::Paperwhite6,
+            Self::Scribe => HwProfile::Scribe,
+            Self::Scribe2025 => HwProfile::Scribe3,
+        }
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
-        match value.to_ascii_lowercase().as_str() {
-            "pw5" | "paperwhite5" => Some(Self::Paperwhite5),
-            "pw6" | "paperwhite6" => Some(Self::Paperwhite6),
-            "scribe" | "scribe2022" | "scribe2024" => Some(Self::Scribe),
-            "scribe2025" => Some(Self::Scribe2025),
-            _ => None,
+        match HwProfile::parse(value)? {
+            HwProfile::Paperwhite5 => Some(Self::Paperwhite5),
+            HwProfile::Paperwhite6 => Some(Self::Paperwhite6),
+            HwProfile::Scribe | HwProfile::Scribe2 => Some(Self::Scribe),
+            HwProfile::Scribe3 => Some(Self::Scribe2025),
+            HwProfile::Scribe3NoFrontlight => None,
         }
     }
 
     pub const fn id(self) -> &'static str {
         match self {
-            Self::Paperwhite5 => "pw5",
-            Self::Paperwhite6 => "pw6",
-            Self::Scribe => "scribe",
+            Self::Paperwhite5 => HwProfile::Paperwhite5.id(),
+            Self::Paperwhite6 => HwProfile::Paperwhite6.id(),
+            Self::Scribe => HwProfile::Scribe.id(),
             Self::Scribe2025 => "scribe2025",
         }
     }
 
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Paperwhite5 => "Kindle Paperwhite 5",
-            Self::Paperwhite6 => "Kindle Paperwhite 6",
+            Self::Paperwhite5 => HwProfile::Paperwhite5.name(),
+            Self::Paperwhite6 => HwProfile::Paperwhite6.name(),
             Self::Scribe => "Kindle Scribe (2022 / 2024)",
-            Self::Scribe2025 => "Kindle Scribe (2025)",
+            Self::Scribe2025 => HwProfile::Scribe3.name(),
         }
     }
 
     /// Desktop design canvas in logical pixels; not necessarily half the native framebuffer.
     pub const fn logical_size(self) -> (u32, u32) {
-        match self {
-            Self::Paperwhite5 => (618, 824),
-            Self::Paperwhite6 => (632, 840),
-            Self::Scribe => (930, 1240),
-            Self::Scribe2025 => (990, 1320),
-        }
+        self.to_hw().portrait_logical_size()
     }
 
     /// Expected visible framebuffer in pixels, independent of the reference artwork.
     pub const fn native_framebuffer_size(self) -> (u32, u32) {
-        match self {
-            Self::Paperwhite5 => (1236, 1648),
-            // The stock Sangria device tree declares this for both panel and display.
-            Self::Paperwhite6 => (1272, 1696),
-            Self::Scribe => (1860, 2480),
-            Self::Scribe2025 => (1980, 2640),
-        }
+        self.to_hw().native_framebuffer_size()
     }
 
     pub const fn is_scribe(self) -> bool {
-        self.logical_size().0 >= 900
+        self.to_hw().is_scribe()
     }
 }
 

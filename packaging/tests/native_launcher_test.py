@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER_SRC = ROOT / "packaging" / "kindle" / "bilicomics_launcher.c"
 HOT_PAGES_DIR = ROOT / "third_party" / "kindle-dev-kit" / "c" / "hot_pages"
 HOT_PAGES_SRC = HOT_PAGES_DIR / "kindle_hot_pages.c"
+LAUNCHER_LIB_DIR = ROOT / "third_party" / "kindle-dev-kit" / "c" / "launcher"
+LAUNCHER_LIB_SRC = LAUNCHER_LIB_DIR / "kindle_launcher.c"
 
 FAKE_HELPER = r'''#!/usr/bin/env python3
 import os, select, signal, sys, time
@@ -145,8 +147,9 @@ class NativeLauncherTests(unittest.TestCase):
             [
                 cc, "-O2", "-Wall", "-Wextra", "-Werror",
                 "-I", str(HOT_PAGES_DIR),
+                "-I", str(LAUNCHER_LIB_DIR),
                 "-o", str(cls.binary),
-                str(LAUNCHER_SRC), str(HOT_PAGES_SRC),
+                str(LAUNCHER_SRC), str(HOT_PAGES_SRC), str(LAUNCHER_LIB_SRC),
             ],
             check=True,
         )

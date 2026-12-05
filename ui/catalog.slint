@@ -1008,7 +1008,7 @@ export component SearchScreen inherits Rectangle {
     property <length> header-height: Theme.scribe ? 73px : 53px;
     property <length> field-band-height: Theme.scribe ? 96px : 76px;
     property <length> body-y: root.header-height + root.field-band-height;
-    property <length> keyboard-height: Theme.scribe ? 395px : 311px;
+    property <length> keyboard-height: Theme.scribe ? 370px : 300px;
     property <length> results-row-height: Theme.scribe ? 176px : 112px;
     property <length> results-head-height: Theme.scribe ? 60px : 48px;
     Rectangle {
@@ -1049,7 +1049,7 @@ export component SearchScreen inherits Rectangle {
         candidate-page: CatalogModel.candidate-page; candidate-pages: CatalogModel.candidate-pages;
         latin: CatalogModel.latin; numeric: CatalogModel.numeric;
         key(code) => { CatalogModel.action("search.key", code); }
-        choose(index) => { Theme.refresh("keyboard"); CatalogModel.action("search.candidate", index); }
+        choose-text(text) => { Theme.refresh("keyboard"); CatalogModel.action("search.candidate", text); }
         page(delta) => { Theme.refresh("keyboard"); CatalogModel.action("search.candidate-page", delta); }
     }
     if !CatalogModel.keyboard-visible: Rectangle {

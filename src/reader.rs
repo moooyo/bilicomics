@@ -1698,9 +1698,8 @@ fn prepare_gray_source(proof: &ValidatedImage,
             let mut grayscale = GrayImage::new(width, height);
             for (x, y, pixel) in decoded.pixels() {
                 if x == 0 && y % 32 == 0 && is_cancelled() { return None; }
-                let alpha = u32::from(pixel[3]);
-                let luma = (54 * u32::from(pixel[0]) + 183 * u32::from(pixel[1]) + 19 * u32::from(pixel[2]) + 128) / 256;
-                let composite = ((luma * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+                let luma = kindle_imaging::rgb_to_luma(pixel[0], pixel[1], pixel[2]);
+                let composite = kindle_imaging::composite_on_white(luma, pixel[3]);
                 grayscale.put_pixel(x, y, image::Luma([composite]));
             }
             grayscale
@@ -1721,9 +1720,7 @@ fn rgb8_to_gray(source: &image::RgbImage, is_cancelled: &dyn Fn() -> bool) -> Op
     for (row, (input, output)) in source.as_raw().chunks_exact(width * 3)
         .zip(output.chunks_exact_mut(width)).enumerate() {
         if row % 32 == 0 && is_cancelled() { return None; }
-        for (rgb, gray) in input.chunks_exact(3).zip(output) {
-            *gray = ((54 * u32::from(rgb[0]) + 183 * u32::from(rgb[1]) + 19 * u32::from(rgb[2]) + 128) / 256) as u8;
-        }
+        kindle_imaging::rgb8_row_to_gray(output, input);
     }
     Some(grayscale)
 }

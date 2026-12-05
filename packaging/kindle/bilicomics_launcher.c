@@ -27,9 +27,10 @@
 #include <unistd.h>
 
 #include "kindle_hot_pages.h"
+#include "kindle_launcher.h"
 
 #define LOCK_DIR_DEFAULT "/tmp/bilicomics-launcher.lock"
-#define MAX_PAUSED_WM 32
+#define MAX_PAUSED_WM KINDLE_LAUNCHER_MAX_PAUSED_WM
 #define MAX_LINE_BYTES 512
 #define LIFECYCLE_TIMEOUT_MS 8000ULL
 #define READY_TIMEOUT_MS 3000ULL
@@ -37,18 +38,8 @@
 #define APP_STOP_TIMEOUT_MS 5000ULL
 #define PASSCODE_MARKER "/var/local/system/userpasswdenabled"
 
-struct proc_info {
-    char state;
-    pid_t ppid;
-    pid_t pgrp;
-    pid_t session;
-    uint64_t birth;
-};
-
-struct wm_entry {
-    pid_t pid;
-    uint64_t birth;
-};
+#define proc_info kindle_proc_info
+#define wm_entry kindle_wm_entry
 
 struct launcher {
     char home_dir[PATH_MAX];
@@ -142,34 +133,16 @@ static void fail_msg(const char *msg) {
     exit(1);
 }
 
-static uint64_t mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
-}
+static uint64_t mono_ms(void) { return kindle_monotonic_ms(); }
 
-static void sleep_us(unsigned us) {
-    struct timespec req = { (time_t)(us / 1000000U), (long)((us % 1000000U) * 1000U) };
-    nanosleep(&req, NULL);
-}
+static void sleep_us(unsigned us) { kindle_sleep_us(us); }
 
 static bool join_path(char out[PATH_MAX], const char *a, const char *b) {
-    int n = snprintf(out, PATH_MAX, "%s/%s", a, b);
-    return n > 0 && n < PATH_MAX;
+    return kindle_join_path(out, a, b);
 }
 
 static bool write_all(int fd, const void *buf, size_t len) {
-    const unsigned char *p = (const unsigned char *)buf;
-    while (len > 0) {
-        ssize_t w = write(fd, p, len);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        p += (size_t)w;
-        len -= (size_t)w;
-    }
-    return true;
+    return kindle_write_all_fd(fd, buf, len);
 }
 
 static bool is_regular_no_symlink(const char *path) {
@@ -228,33 +201,7 @@ static void unlink_lock_file(const struct launcher *st, const char *name) {
 }
 
 static bool read_proc_stat(pid_t pid, struct proc_info *out) {
-    if (pid <= 0) return false;
-    char path[64], buf[1024];
-    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return false;
-    buf[n] = '\0';
-    char *rp = strrchr(buf, ')');
-    if (!rp || rp[1] != ' ') return false;
-    char *p = rp + 2;
-    char state = '\0';
-    long ppid = 0, pgrp = 0, sess = 0;
-    unsigned long long birth = 0;
-    /* Fields after ') ': 1=state, 2=ppid, 3=pgrp, 4=session, ..., 20=starttime */
-    int matched = sscanf(
-        p,
-        "%c %ld %ld %ld %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %*d %*d %llu",
-        &state, &ppid, &pgrp, &sess, &birth);
-    if (matched != 5) return false;
-    out->state = state;
-    out->ppid = (pid_t)ppid;
-    out->pgrp = (pid_t)pgrp;
-    out->session = (pid_t)sess;
-    out->birth = (uint64_t)birth;
-    return true;
+    return kindle_read_proc_info(pid, out);
 }
 
 static bool owned_session_child(pid_t pid, uint64_t birth, struct proc_info *info_out) {
@@ -299,20 +246,7 @@ static void launch_trace(const struct launcher *st, const char *event) {
 }
 
 static bool mkdir_p_0700(const char *path) {
-    if (mkdir(path, 0700) == 0 || errno == EEXIST) {
-        return is_dir_no_symlink(path);
-    }
-    char copy[PATH_MAX];
-    if (strlen(path) >= sizeof(copy)) return false;
-    strcpy(copy, path);
-    for (char *p = copy + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            if (mkdir(copy, 0700) != 0 && errno != EEXIST) return false;
-            *p = '/';
-        }
-    }
-    return (mkdir(copy, 0700) == 0 || errno == EEXIST) && is_dir_no_symlink(copy);
+    return kindle_mkdir_p(path, 0700) && is_dir_no_symlink(path);
 }
 
 static bool find_in_path(const char *cmd, char out[PATH_MAX]) {
@@ -446,51 +380,11 @@ static bool run_cmd_capture(const char *exe, char *const argv[], char *out_buf, 
 static bool parse_firmware_version(char out[64]) {
     const char *path = getenv("BILICOMICS_FIRMWARE_FILE");
     if (!path || !*path) path = "/etc/prettyversion.txt";
-    FILE *f = fopen(path, "r");
-    if (!f) return false;
-    char line[256];
-    bool found = false;
-    while (fgets(line, sizeof(line), f)) {
-        size_t len = strlen(line);
-        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-        if (strncmp(line, "Kindle", 6) != 0) continue;
-        char *p = line + 6;
-        while (*p == ' ' || *p == '\t') p++;
-        if (!isdigit((unsigned char)*p)) continue;
-        size_t i = 0;
-        while (*p && (isdigit((unsigned char)*p) || *p == '.') && i + 1 < 64) {
-            out[i++] = *p++;
-        }
-        out[i] = '\0';
-        if (i > 0) {
-            found = true;
-            break;
-        }
-    }
-    fclose(f);
-    return found;
+    return kindle_parse_prettyversion_file(path, out, 64);
 }
 
 static bool check_allowlist(const char *file, const char *profile, const char *firmware) {
-    FILE *f = fopen(file, "r");
-    if (!f) return false;
-    char line[256];
-    bool matched = false;
-    while (fgets(line, sizeof(line), f)) {
-        size_t len = strlen(line);
-        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-        char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p == '\0' || *p == '#') continue;
-        char tok1[64], tok2[64], extra[8];
-        int count = sscanf(p, "%63s %63s %7s", tok1, tok2, extra);
-        if (count == 2 && strcmp(tok1, profile) == 0 && strcmp(tok2, firmware) == 0) {
-            matched = true;
-            break;
-        }
-    }
-    fclose(f);
-    return matched;
+    return kindle_check_allowlist_file(file, profile, firmware);
 }
 
 static void run_preflight(struct launcher *st) {

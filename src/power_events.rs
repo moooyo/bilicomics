@@ -80,10 +80,14 @@ fn relay_native_power_records(mut input: impl Read, mut output: impl Write) -> R
 }
 
 fn validate_native_power_record(record: &[u8]) -> Result<()> {
+    use kindle_hw::powerd::PowerdEvent;
     let line = std::str::from_utf8(record.strip_suffix(b"\n").context("Incomplete native power event record")?)?;
     let event = line.split(' ').next().unwrap_or_default();
-    ensure!(matches!(event, "goingToScreenSaver" | "outOfScreenSaver" | "exitingScreenSaver" | "wakeupFromSuspend" | "usbConfigured"),
-        "The native power event stream contains an unknown event");
+    let known = matches!(
+        PowerdEvent::from_signal_name(event),
+        Some(PowerdEvent::GoingToScreenSaver | PowerdEvent::OutOfScreenSaver | PowerdEvent::WakeupFromSuspend)
+    ) || matches!(event, "exitingScreenSaver" | "usbConfigured");
+    ensure!(known, "The native power event stream contains an unknown event");
     Ok(())
 }
 

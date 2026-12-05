@@ -454,6 +454,8 @@ dependencies = [
  "kindle-fonts",
  "kindle-hot-pages",
  "kindle-hw",
+ "kindle-imaging",
+ "kindle-ime",
  "libc",
  "qrcode",
  "reqwest",
@@ -2736,6 +2738,14 @@ dependencies = [
  "libc",
  "log",
 ]
+
+[[package]]
+name = "kindle-imaging"
+version = "0.1.0"
+
+[[package]]
+name = "kindle-ime"
+version = "0.1.0"
 
 [[package]]
 name = "kurbo"

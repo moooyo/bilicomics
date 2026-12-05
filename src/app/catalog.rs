@@ -865,13 +865,21 @@ impl App {
                 }
             }
             "search.key" => {
-                let key = match value { "back" => "backspace", "num" => "numeric", "lang" => "language", other => other };
-                if self.catalog.input.query.len() < 300 || matches!(key, "backspace" | "clear" | "enter" | "submit") {
-                    if self.catalog.input.press(key) == InputIntent::Submit { self.run_catalog_search()?; }
+                if let Some(mode) = value.strip_prefix("mode:") {
+                    self.catalog.input.set_mode(mode);
+                } else {
+                    let key = match value { "back" => "backspace", "num" => "numeric", "lang" => "language", other => other };
+                    if self.catalog.input.query.len() < 300 || matches!(key, "backspace" | "clear" | "enter" | "submit") {
+                        if self.catalog.input.press(key) == InputIntent::Submit { self.run_catalog_search()?; }
+                    }
                 }
             }
             "search.candidate" => {
-                if let Some(candidate) = value.parse::<usize>().ok().and_then(|index| self.catalog.input.candidates().get(index).cloned()) { self.catalog.input.choose(&candidate); }
+                if let Some(candidate) = value.parse::<usize>().ok().and_then(|index| self.catalog.input.candidates().get(index).cloned()) {
+                    self.catalog.input.choose(&candidate);
+                } else if !value.is_empty() {
+                    self.catalog.input.choose(value);
+                }
             }
             "search.candidate-page" => {
                 self.catalog.input.press(if page_delta(value) < 0 { "candidate-prev" } else { "candidate-next" });
