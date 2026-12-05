@@ -677,23 +677,21 @@ impl App {
 pub(super) fn qr_image(payload: &str) -> Result<slint::Image> {
     use qrcode::{Color, QrCode};
     let code = QrCode::new(payload.as_bytes()).context("Encode the login QR")?;
-    let modules = code.width();
-    let quiet = 4usize;
-    let factor = 4usize;
-    let side = (modules + quiet * 2) * factor;
-    let mut rgba = vec![255u8; side * side * 4];
-    for row in 0..modules {
-        for column in 0..modules {
-            if code[(column, row)] == Color::Dark {
-                for y in 0..factor { for x in 0..factor {
-                    let offset = (((row + quiet) * factor + y) * side + (column + quiet) * factor + x) * 4;
-                    rgba[offset..offset + 3].fill(0);
-                }}
-            }
+    let side = code.width();
+    let mut modules = Vec::with_capacity(side * side);
+    for row in 0..side {
+        for column in 0..side {
+            modules.push(code[(column, row)] == Color::Dark);
         }
     }
-    let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, side as u32, side as u32);
-    Ok(slint::Image::from_rgba8(pixels))
+    let (gray, out_side) = kindle_imaging::render_qr_matrix_gray8(&modules, side as u32, 4, 4)
+        .context("Render the login QR bitmap")?;
+    let mut rgb = Vec::with_capacity(gray.len() * 3);
+    for luma in gray {
+        rgb.extend_from_slice(&[luma, luma, luma]);
+    }
+    let pixels = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(&rgb, out_side, out_side);
+    Ok(slint::Image::from_rgb8(pixels))
 }
 
 #[cfg(test)]
