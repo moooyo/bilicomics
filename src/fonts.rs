@@ -9,7 +9,17 @@ use anyhow::{Context, Result, bail, ensure};
 use kindle_fonts::{FontBytes, MappedFont, ranges_cover_text, startup_hot_bytes};
 use slint::{ComponentHandle, fontique_010::fontique};
 
-use crate::ui::{AppWindow, Theme};
+use crate::ui::{AppWindow, KindleTheme, Theme};
+
+fn apply_theme_fonts(ui: &AppWindow, sans: &str, serif: &str) {
+    let theme = ui.global::<Theme>();
+    theme.set_ui_font(sans.into());
+    theme.set_serif_font(serif.into());
+    let kindle = ui.global::<KindleTheme>();
+    kindle.set_sans_font(sans.into());
+    kindle.set_serif_font(serif.into());
+    kindle.set_numeric_font(sans.into());
+}
 
 pub const STARTUP_FONT_FAMILY: &str = "BiliComics Startup";
 pub const STARTUP_SANS_FAMILY: &str = "BiliComics Startup Sans";
@@ -113,8 +123,7 @@ impl Fonts {
     pub fn register_bootstrap(ui: &AppWindow) -> Result<()> {
         let family = register_family(Arc::new(Self::bootstrap_bytes()))?;
         ensure!(family == STARTUP_FONT_FAMILY, "The startup font family does not match its provenance");
-        ui.global::<Theme>().set_ui_font(family.clone().into());
-        ui.global::<Theme>().set_serif_font(family.into());
+        apply_theme_fonts(ui, &family, &family);
         Ok(())
     }
 
@@ -142,8 +151,7 @@ impl Fonts {
             regular_family == STARTUP_SANS_FAMILY && bold_family == STARTUP_SANS_FAMILY,
             "Startup subset font family mismatch"
         );
-        ui.global::<Theme>().set_ui_font(STARTUP_SANS_FAMILY.into());
-        ui.global::<Theme>().set_serif_font(STARTUP_SANS_FAMILY.into());
+        apply_theme_fonts(ui, STARTUP_SANS_FAMILY, STARTUP_SANS_FAMILY);
         Ok(())
     }
 
@@ -174,8 +182,7 @@ impl Fonts {
         }
         let sans = sans.context("Missing deferred Sans font")?;
         let serif = serif.unwrap_or_else(|| sans.clone());
-        ui.global::<Theme>().set_ui_font(sans.into());
-        ui.global::<Theme>().set_serif_font(serif.into());
+        apply_theme_fonts(ui, &sans, &serif);
         Ok(())
     }
 
@@ -320,8 +327,7 @@ impl Fonts {
         ensure!(self.registered == self.expected_faces, "Bundled font registration is not complete");
         let sans = self.sans_family.as_ref().context("Missing Sans font")?.clone();
         let serif = self.serif_family.as_ref().cloned().unwrap_or_else(|| sans.clone());
-        ui.global::<Theme>().set_ui_font(sans.into());
-        ui.global::<Theme>().set_serif_font(serif.into());
+        apply_theme_fonts(ui, &sans, &serif);
         Ok(())
     }
 
@@ -338,8 +344,9 @@ impl Fonts {
                 serif = Some(family);
             }
         }
-        ui.global::<Theme>().set_ui_font(sans.context("Missing Sans font")?.into());
-        ui.global::<Theme>().set_serif_font(serif.context("Missing Serif font")?.into());
+        let sans = sans.context("Missing Sans font")?;
+        let serif = serif.context("Missing Serif font")?;
+        apply_theme_fonts(ui, &sans, &serif);
         Ok(())
     }
 }

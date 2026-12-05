@@ -321,6 +321,12 @@ impl App {
                 if let Ok(app) = app.try_borrow() { app.refresh_feedback(kind.as_str()); }
             }
         });
+        let weak_kindle = Rc::downgrade(&app);
+        ui.global::<crate::ui::KindleTheme>().on_refresh(move |kind| {
+            if let Some(app) = weak_kindle.upgrade() {
+                if let Ok(app) = app.try_borrow() { app.refresh_feedback(kind.as_str()); }
+            }
+        });
         Ok(app)
     }
 
@@ -522,7 +528,8 @@ impl App {
                                 match result.and_then(crate::fonts::Fonts::register_prepared_faces) {
                                     Ok(Some(serif_family)) => {
                                         if let Some(ui) = app.ui.upgrade() {
-                                            ui.global::<crate::ui::Theme>().set_serif_font(serif_family.into());
+                                            ui.global::<crate::ui::Theme>().set_serif_font(serif_family.clone().into());
+                                            ui.global::<crate::ui::KindleTheme>().set_serif_font(serif_family.into());
                                         }
                                     }
                                     Ok(None) => {}

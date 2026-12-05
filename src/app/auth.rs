@@ -459,6 +459,7 @@ impl App {
         reader.set_thumbnails(model(Vec::new()));
         reader.set_thumbnails_loading(false);
         reader.set_chapters(model(Vec::new()));
+        reader.set_catalog_chapters(model(Vec::new()));
         reader.set_chapter_count(0);
         reader.set_comic_title("".into());
         reader.set_episode_title("".into());

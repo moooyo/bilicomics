@@ -27,7 +27,7 @@ use crate::{
         RenderedLumaPage, SpatialDither, Viewport},
     source::ErrorKind,
     store::{DownloadRecord, DownloadStatus},
-    ui::{AppWindow, AuthModel, ReaderChapter, ReaderModel, ReaderThumbnail, ShellModel},
+    ui::{AppWindow, AuthModel, ComicChapterItem, ReaderChapter, ReaderModel, ReaderThumbnail, ShellModel},
 };
 
 const MAX_QUEUED_INTENTS: usize = 32;
@@ -88,6 +88,7 @@ struct ChapterDirectorySelection<'a> {
 
 struct ChapterDirectoryPage {
     rows: Vec<ReaderChapter>,
+    catalog_rows: Vec<ComicChapterItem>,
     page: usize,
     pages: usize,
     capacity: usize,
@@ -161,6 +162,7 @@ pub(super) struct ReadingState {
     thumbnail_cancelled: Arc<AtomicBool>,
     thumbnail_model: Rc<VecModel<ReaderThumbnail>>,
     chapter_model: Rc<VecModel<ReaderChapter>>,
+    catalog_chapter_model: Rc<VecModel<ComicChapterItem>>,
     thumbnails_pending: bool,
     thumbnail_version: u64,
     thumbnails_rendering: bool,
@@ -203,7 +205,8 @@ impl ReadingState {
             thumbnails: Vec::new(), thumbnail_plan: None, thumbnail_proofs: BTreeMap::new(),
             thumbnail_cancelled: Arc::new(AtomicBool::new(false)),
             thumbnail_model: Rc::new(VecModel::from(Vec::new())),
-            chapter_model: Rc::new(VecModel::from(Vec::new())), thumbnails_pending: false,
+            chapter_model: Rc::new(VecModel::from(Vec::new())),
+            catalog_chapter_model: Rc::new(VecModel::from(Vec::new())), thumbnails_pending: false,
             thumbnail_version: 0, thumbnails_rendering: false, thumbnails_again: false }
     }
 
@@ -1280,6 +1283,7 @@ impl App {
             view.set_overview_image(slint::Image::default());
             view.set_thumbnails(ModelRc::default());
             view.set_chapters(ModelRc::default());
+            view.set_catalog_chapters(ModelRc::default());
             view.set_thumbnails_loading(false);
             view.set_spread_active(false);
             view.set_retain_page(false);
@@ -1439,6 +1443,7 @@ impl App {
     fn reader_directory_page(&self, state: &ReadingState, capacity: usize) -> Result<ChapterDirectoryPage> {
         let selection = self.reader_directory_selection(state, capacity);
         let mut rows = Vec::new();
+        let mut catalog_rows = Vec::new();
         if state.detail.is_some() {
             let position = state.visible_core().map(|core| (core.page_index() + 1, core.page_count()));
             for episode in selection.episodes.iter().skip((selection.page - 1) * selection.capacity).take(selection.capacity) {
@@ -1456,13 +1461,38 @@ impl App {
                 } else { item.reading.to_string() };
                 let tag = if current { i18n::text("read_reading") }
                     else if episode.read { i18n::text("common_read") } else { item.access.to_string() };
+                let locked = episode.access == EpisodeAccess::Locked;
+                let badge = if locked {
+                    item.access.to_string()
+                } else if item.downloaded {
+                    i18n::text("cat_downloaded")
+                } else if current {
+                    i18n::text("read_reading")
+                } else if !item.readable {
+                    item.access.to_string()
+                } else {
+                    String::new()
+                };
+                catalog_rows.push(ComicChapterItem {
+                    id: item.id.clone(),
+                    order: item.order.clone(),
+                    title: item.title.clone(),
+                    meta: progress.clone().into(),
+                    badge: badge.into(),
+                    current,
+                    read: episode.read || current,
+                    downloaded: item.downloaded,
+                    locked,
+                    // Locked episodes remain tappable so the user can open BiliComics's purchase card.
+                    readable: item.readable || locked,
+                });
                 rows.push(ReaderChapter { id: item.id, order: item.order, title: item.title,
                     tag: tag.into(), progress: progress.into(), access: item.access, storage: item.storage,
                     current, read: episode.read || current, downloaded: item.downloaded,
                     readable: item.readable, temporary: item.temporary && item.readable });
             }
         }
-        Ok(ChapterDirectoryPage { rows, page: selection.page, pages: selection.pages, capacity: selection.capacity })
+        Ok(ChapterDirectoryPage { rows, catalog_rows, page: selection.page, pages: selection.pages, capacity: selection.capacity })
     }
 
     fn reader_directory_action(&mut self, value: &str) -> Result<()> {
@@ -3116,11 +3146,18 @@ impl App {
 
     fn change_reader_light(&mut self, kind: &str, value: &str) {
         if self.is_suspended() { return; }
-        let delta = if value == "+1" { 1i16 } else if value == "-1" { -1 } else { return; };
         let Some(state) = self.reading.as_ref() else { return; };
         if state.light_busy { return; }
         let Some(current) = (if kind == "brightness" { state.brightness } else { state.warmth }) else { return; };
-        let target = (i16::from(current) + delta).clamp(0, 24) as u8;
+        let target = if value == "+1" {
+            (i16::from(current) + 1).clamp(0, 24) as u8
+        } else if value == "-1" {
+            (i16::from(current) - 1).clamp(0, 24) as u8
+        } else if let Ok(explicit) = value.parse::<i16>() {
+            explicit.clamp(0, 24) as u8
+        } else {
+            return;
+        };
         let generation = state.generation;
         let brightness = kind == "brightness";
         if self.demo.is_some() {
@@ -3352,7 +3389,9 @@ impl App {
             state.episode_id.clone(), core.map(|_| (page, count)), directory.page,
             state.directory.filter.clone(), state.directory.descending,
         ));
-        let chapters = directory.map(|directory| directory.rows).unwrap_or_default();
+        let (chapters, catalog_chapters) = directory
+            .map(|directory| (directory.rows, directory.catalog_rows))
+            .unwrap_or_default();
         view.set_chapter_count(state.detail.as_ref().map_or(0, |detail| detail.episodes.len().min(i32::MAX as usize)) as i32);
         view.set_chapter_page(state.directory.page as i32);
         view.set_chapter_pages(state.directory.pages as i32);
@@ -3362,6 +3401,9 @@ impl App {
         sync_reader_rows(&state.chapter_model, &chapters, PartialEq::eq);
         let chapters: ModelRc<ReaderChapter> = state.chapter_model.clone().into();
         if view.get_chapters() != chapters { view.set_chapters(chapters); }
+        sync_reader_rows(&state.catalog_chapter_model, &catalog_chapters, PartialEq::eq);
+        let catalog_chapters: ModelRc<ComicChapterItem> = state.catalog_chapter_model.clone().into();
+        if view.get_catalog_chapters() != catalog_chapters { view.set_catalog_chapters(catalog_chapters); }
         if let Some(trace) = state.performance_presented.filter(|trace| state.performance_model_id != Some(trace.id())) {
             self.platform.set_reader_performance_operation(Some(trace.id()));
             trace.record("reader_model_published", &serde_json::json!({

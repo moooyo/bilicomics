@@ -146,14 +146,14 @@ def reading(args, profile):
             window.capture("reader-settings")
         else:
             window.capture("reader-layout")
-            window.click(96, height - 376 + 76)
+            window.click(112, height - 362 + 84)
             window.capture("reader-display-normal")
-            window.click(500, height - 376 + 136, **{"reader.refresh_mode": "fast"})
+            window.click(464, height - 98, **{"reader.refresh_mode": "fast"})
             window.capture("reader-display")
-            window.click(246, height - 376 + 256)
+            window.click(218, height - 40)
             window.state(**{"reader.dither_method": "bayer8", "reader.dither": True})
-            window.click(230, height - 376 + 136, **{"reader.refresh_mode": "normal"})
-        window.click(width - (92 if wide else 46), height - (610 if wide else 376) + 29,
+            window.click(168, height - 98, **{"reader.refresh_mode": "normal"})
+        window.click(width - (76 if wide else 52), height - (502 if wide else 378) + (46 if wide else 38),
                      **{"reader.sheet": "", "reader.menu": True})
         window.click(width * 7 / 8, height - 42, **{"reader.sheet": "light"})
         window.capture("reader-light-pointer")
@@ -166,19 +166,19 @@ def display_preferences(args, profile):
     wide = profile == "scribe"
     with Window(args, profile, "shelf", "display-preferences") as window:
         width, height = window.width, window.height
-        mode_y, clear_y, dither_y = (height - 420, height - 317, height - 214) if wide else (
-            height - 240, height - 180, height - 120)
-        mode_normal, mode_fast = (574, 794) if wide else (253, 493)
-        dither_off, dither_floyd = (540, 816) if wide else (212, 532)
+        mode_y, clear_y, dither_y = (height - 193, height - 289, height - 99) if wide else (
+            height - 98, height - 182, height - 40)
+        mode_normal, mode_fast = (600, 796) if wide else (168, 464)
+        dither_off, dither_floyd = (566, 828) if wide else (218, 533)
 
         def open_display():
             window.click(width / 2, height / 2, **{"reader.menu": True, "reader.sheet": ""})
             window.click(width * 3 / 8, height - 42, **{"reader.sheet": "display"})
             if not wide:
-                window.click(96, height - 376 + 76)
+                window.click(112, height - 362 + 84)
 
         def close_display():
-            window.click(width - (92 if wide else 46), height - (610 if wide else 376) + 29,
+            window.click(width - (76 if wide else 52), height - (502 if wide else 378) + (46 if wide else 38),
                          **{"reader.sheet": "", "reader.menu": True})
             window.click(width / 2, height / 4, **{"reader.sheet": "", "reader.menu": False})
 

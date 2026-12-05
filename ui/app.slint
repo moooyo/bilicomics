@@ -1,9 +1,11 @@
 import { Theme } from "theme.slint";
+import { KindleTheme } from "@kindle-ui/base/theme.slint";
+import { ComicChapterItem } from "@kindle-ui/reader/comic/catalog.slint";
 import { Strings } from "strings.slint";
 import { StatusBar, BottomNav } from "widgets.slint";
 import { CatalogModel, ShelfScreen, StoreScreen, SearchScreen } from "catalog.slint";
 import { ChapterBook } from "chapter-book.slint";
-import { ReaderModel, ReaderScreen } from "reader.slint";
+import { ReaderModel, ReaderScreen, ReaderDirectoryScreen } from "reader.slint";
 import { AccountModel, AccountScreen, RechargeDialog } from "account.slint";
 import { DownloadModel, DownloadsScreen } from "downloads.slint";
 import { PurchaseModel, PurchaseScreen } from "purchase.slint";
@@ -12,6 +14,8 @@ import { StartupScreen } from "startup.slint";
 import { SleepScreen, SleepScreenModel } from "sleep-screen.slint";
 
 export { Theme } from "theme.slint";
+export { KindleTheme } from "@kindle-ui/base/theme.slint";
+export { ComicChapterItem } from "@kindle-ui/reader/comic/catalog.slint";
 export { CatalogModel, ComicItem, EpisodeItem, CategoryItem, SearchHistoryItem } from "catalog.slint";
 export { ReaderModel, ReaderThumbnail, ReaderChapter } from "reader.slint";
 export { AccountModel, AccountInfoItem, AccountRecordItem } from "account.slint";
@@ -54,10 +58,10 @@ export component AppWindow inherits Window {
         !ShellModel.booting && (ShellModel.route == "shelf" || ShellModel.route == "store" || ShellModel.route == "downloads" || ShellModel.route == "account" || (ShellModel.route == "search" && !CatalogModel.keyboard-visible))
         && !(ShellModel.route == "downloads" && (DownloadModel.selecting || DownloadModel.sheet-open))
         && !(ShellModel.route == "account" && AccountModel.recharge-visible);
-    property <length> top-inset: root.reader-visible && !root.directory-visible ? 0px : Theme.status-height;
+    property <length> top-inset: root.reader-visible ? 0px : Theme.status-height;
     property <length> bottom-inset: root.navigation-visible ? Theme.nav-height : 0px;
 
-    if !ShellModel.booting && (!root.reader-visible || root.directory-visible): StatusBar {
+    if !ShellModel.booting && !root.reader-visible: StatusBar {
         x: 0px;
         y: 0px;
         width: root.width;
@@ -75,9 +79,9 @@ export component AppWindow inherits Window {
         if ShellModel.route == "shelf": ShelfScreen { width: parent.width; height: parent.height; }
         if ShellModel.route == "store": StoreScreen { width: parent.width; height: parent.height; }
         if ShellModel.route == "search": SearchScreen { width: parent.width; height: parent.height; }
-        if ShellModel.route == "detail" || root.directory-visible: ChapterBook {
+        if ShellModel.route == "detail": ChapterBook {
             width: parent.width; height: parent.height;
-            directory: root.directory-visible;
+            directory: false;
             action(name, value) => { CatalogModel.action(name, value); }
         }
         if ShellModel.route == "downloads": DownloadsScreen { width: parent.width; height: parent.height; }
@@ -87,6 +91,19 @@ export component AppWindow inherits Window {
         if ShellModel.route == "login": LoginScreen { width: parent.width; height: parent.height; }
     }
     if root.reader-visible && !root.directory-visible: ReaderScreen { x: 0px; y: 0px; width: root.width; height: root.height; }
+    if root.directory-visible: ReaderDirectoryScreen {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        clock: ShellModel.clock;
+        network: ShellModel.network;
+        battery: ShellModel.battery;
+        show-locate: CatalogModel.detail-locate-visible;
+        total-count: CatalogModel.detail-total;
+        downloaded-count: CatalogModel.detail-downloaded;
+        chapter-picked(id) => { CatalogModel.action("episode.open", id); }
+    }
     if !ShellModel.booting && ShellModel.route == "purchase" && AccountModel.recharge-visible: RechargeDialog {
         x: 0px; y: Theme.status-height; width: root.width; height: root.height - Theme.status-height;
     }

@@ -321,6 +321,7 @@ fn execute() -> Result<()> {
         size: slint::LogicalSize::new((WIDTH / 2) as f32, (HEIGHT / 2) as f32),
     })?;
     ui.global::<Theme>().set_scribe(true);
+    ui.global::<crate::ui::KindleTheme>().set_scribe(true);
     ui.global::<ShellModel>().set_landscape(false);
     ui.global::<ShellModel>().set_booting(true);
     // Font work is outside the reader measurement window and identical in both

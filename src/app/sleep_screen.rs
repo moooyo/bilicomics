@@ -526,6 +526,7 @@ impl App {
         };
         let model = ui.global::<SleepScreenModel>();
         model.set_has_cover(cover.is_some());
+        model.set_show_cover_title_banner(true);
         model.set_cover(cover.unwrap_or_default());
         model.set_title(title);
         model.set_author(author);

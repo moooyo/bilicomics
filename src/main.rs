@@ -20,8 +20,8 @@ use bilicomics::{
     platform::{self, DeviceProfile, Platform, RefreshReason},
     power_events::{PowerAck, PowerEvent, SignalBridge},
     ui::{
-        AccountModel, AppWindow, AuthModel, CatalogModel, DownloadModel, PurchaseModel, ReaderModel,
-        ShellModel, SleepScreenModel, Theme,
+        AccountModel, AppWindow, AuthModel, CatalogModel, DownloadModel, KindleTheme, PurchaseModel,
+        ReaderModel, ShellModel, SleepScreenModel, Theme,
     },
 };
 use clap::Parser;
@@ -657,8 +657,9 @@ fn run(arguments: Arguments) -> Result<()> {
     if arguments.landscape {
         std::mem::swap(&mut width, &mut height);
     }
-    ui.global::<Theme>()
-        .set_scribe(arguments.device.is_scribe());
+    let scribe = arguments.device.is_scribe();
+    ui.global::<Theme>().set_scribe(scribe);
+    ui.global::<KindleTheme>().set_scribe(scribe);
     ui.global::<ShellModel>().set_landscape(arguments.landscape);
     ui.global::<ShellModel>().set_demo(arguments.demo);
     ui.global::<ShellModel>().set_booting(true);
