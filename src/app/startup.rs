@@ -369,6 +369,21 @@ impl App {
         self.advance_startup_with_budget(Duration::from_millis(4))
     }
 
+    /// Complete all remaining UI-thread startup stages in a single turn once
+    /// background fonts and prepared state are ready, avoiding intermediate
+    /// event-loop yields and redundant loading redraws before the first Shelf.
+    pub fn advance_startup_to_completion(&mut self) -> Result<bool> {
+        loop {
+            if self.is_suspended() { return Ok(false); }
+            let previous = self.startup_stage;
+            let previous_covers = self.startup_covers.len();
+            if self.advance_startup_stage()? { return Ok(true); }
+            if self.startup_stage == previous && self.startup_covers.len() == previous_covers {
+                return Ok(false);
+            }
+        }
+    }
+
     fn advance_startup_with_budget(&mut self, budget: Duration) -> Result<bool> {
         let started = Instant::now();
         loop {
@@ -1137,6 +1152,29 @@ mod tests {
         assert!(!app.advance_startup()?);
         assert!(matches!(app.startup_stage, Some(AttachStage::Account)));
         assert!(app.is_suspended());
+        Ok(())
+    }
+
+    #[test]
+    fn advance_startup_to_completion_finishes_all_stages_in_one_call() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let client = BiliClient::new(None, directory.path())?;
+        let mut app = super::super::test_support::app(directory.path(), DeviceProfile::Paperwhite5,
+            client, runtime.handle().clone())?;
+        app.startup_stage = Some(AttachStage::Covers);
+        app.startup_account = Some(PreparedAccount::load(&app.store, &app.account, None)?);
+        for (id, width, height) in [("first", 1200, 1200), ("remaining", 1, 1)] {
+            let rgb = vec![255u8; width as usize * height as usize * 3];
+            app.startup_covers.push_back(PreparedCover {
+                comic_id: id.into(), path: directory.path().join(format!("{id}.png")),
+                pixels: slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(&rgb, width, height),
+            });
+        }
+        assert!(app.advance_startup_to_completion()?);
+        assert!(!app.is_starting());
+        assert!(app.startup_covers.is_empty());
+        assert_eq!(app.cover_images.len(), 2);
         Ok(())
     }
 }

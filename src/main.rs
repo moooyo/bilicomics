@@ -1035,7 +1035,9 @@ fn run(arguments: Arguments) -> Result<()> {
                     record_performance_gate(&mut performance_gate, "state");
                     if fonts_registered {
                         if let Some(prepared) = prepared.take() {
-                            shell.set_startup_phase("attach".into());
+                            if startup_capture.is_some() {
+                                shell.set_startup_phase("attach".into());
+                            }
                             let phase = startup_profile::span("app_attach");
                             let attachment = App::attach_prepared(&ui, prepared, tick_platform.clone(), handle.clone());
                             startup_profile::finish(phase, if attachment.is_ok() { "ok" } else { "error" });
@@ -1048,7 +1050,10 @@ fn run(arguments: Arguments) -> Result<()> {
                                     *tick_control.application.borrow_mut() = Some(application);
                                     startup_profile::mark("app_attached");
                                     record_startup_stage(startup_trace.as_deref(), "application_attached", trace_moment(), None);
-                                    startup_continue.schedule();
+                                    if startup_capture.is_some() {
+                                        startup_continue.schedule();
+                                        return;
+                                    }
                                 }
                                 Err(error) => {
                                     tick_failures
@@ -1056,14 +1061,19 @@ fn run(arguments: Arguments) -> Result<()> {
                                         .push(format!("Attach application failed: {error:#}"));
                                     shell.set_startup_error(true);
                                     failed_at = Some(Instant::now());
+                                    return;
                                 }
                             }
                         } else {
-                            shell.set_startup_phase("state".into());
+                            if shell.get_startup_phase() != "state" {
+                                shell.set_startup_phase("state".into());
+                            }
                             update_startup_activity(&ui, &tick_platform, &mut frame, &mut last_animation);
+                            return;
                         }
+                    } else {
+                        return;
                     }
-                    return;
                 }
                 let application = tick_control
                     .application
@@ -1071,7 +1081,11 @@ fn run(arguments: Arguments) -> Result<()> {
                     .clone()
                     .expect("Attached startup application");
                 record_performance_gate(&mut performance_gate, "attach");
-                let startup_result = { application.borrow_mut().advance_startup() };
+                let startup_result = if startup_capture.is_some() {
+                    application.borrow_mut().advance_startup()
+                } else {
+                    application.borrow_mut().advance_startup_to_completion()
+                };
                 match startup_result {
                     Ok(true) => {
                         shell.set_booting(false);

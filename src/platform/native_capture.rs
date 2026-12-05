@@ -110,35 +110,90 @@ pub(super) fn capture(profile: DeviceProfile) -> Result<String, PlatformError> {
 }
 
 #[cfg(all(feature = "kindle", target_os = "linux"))]
+pub(super) fn capture_with_observer(
+    profile: DeviceProfile,
+    observer: &mut crate::power_events::dbus_observer::DbusObserver,
+) -> Result<String, PlatformError> {
+    system::capture_with_observer(profile, observer)
+}
+
+#[cfg(all(feature = "kindle", target_os = "linux"))]
 mod system {
     use super::*;
     use crate::platform::validate_native_launch_approval;
-    use crate::power_events::dbus_observer::DbusLipcClient;
+    use crate::power_events::dbus_observer::{DbusLipcClient, DbusObserver};
     use std::time::Instant;
+
+    trait LipcQuery {
+        fn get_string_property(
+            &mut self,
+            service: &str,
+            property: &str,
+            deadline: Instant,
+        ) -> anyhow::Result<String>;
+    }
+
+    impl LipcQuery for DbusLipcClient {
+        fn get_string_property(
+            &mut self,
+            service: &str,
+            property: &str,
+            deadline: Instant,
+        ) -> anyhow::Result<String> {
+            DbusLipcClient::get_string_property(self, service, property, deadline)
+        }
+    }
+
+    impl LipcQuery for DbusObserver {
+        fn get_string_property(
+            &mut self,
+            service: &str,
+            property: &str,
+            deadline: Instant,
+        ) -> anyhow::Result<String> {
+            DbusObserver::get_lipc_string_property(self, service, property, deadline)
+        }
+    }
 
     pub(super) fn capture(profile: DeviceProfile) -> Result<String, PlatformError> {
         let started = Instant::now();
         validate_native_launch_approval(profile)?;
         let deadline = started.checked_add(CAPTURE_TIMEOUT).ok_or_else(timeout)?;
-        let dbus = DbusLipcClient::connect(deadline)
+        let mut dbus = DbusLipcClient::connect(deadline)
             .map_err(|error| PlatformError::Operation(format!("Connect native D-Bus LIPC client: {error:#}")))?;
         let mut source = NativeSource {
             profile,
             started,
             deadline,
-            dbus,
+            dbus: &mut dbus,
         };
         capture_with(profile, &mut source)
     }
 
-    struct NativeSource {
+    pub(super) fn capture_with_observer(
+        profile: DeviceProfile,
+        observer: &mut DbusObserver,
+    ) -> Result<String, PlatformError> {
+        let started = Instant::now();
+        validate_native_launch_approval(profile)?;
+        let deadline = started.checked_add(CAPTURE_TIMEOUT).ok_or_else(timeout)?;
+        let mut source = NativeSource {
+            profile,
+            started,
+            deadline,
+            dbus: observer,
+        };
+        capture_with(profile, &mut source)
+    }
+
+    struct NativeSource<'a, Q: LipcQuery> {
         profile: DeviceProfile,
         started: Instant,
         deadline: Instant,
-        dbus: DbusLipcClient,
+        dbus: &'a mut Q,
     }
 
-    impl CaptureSource for NativeSource {
+    impl<Q: LipcQuery> CaptureSource for NativeSource<'_, Q> {
         fn elapsed(&self) -> Duration {
             self.started.elapsed()
         }

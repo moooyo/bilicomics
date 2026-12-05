@@ -656,6 +656,21 @@ capture_native_epdc_mode() {
     NATIVE_CAPTURE_STATUS=$capture_status
 }
 
+consume_observer_startup_capture() {
+    NATIVE_EPDC_MODE=''
+    NATIVE_PORTRAIT_ORIENTATION=''
+    NATIVE_PORTRAIT_ROTATION=''
+    NATIVE_CAPTURE_STATUS=unknown
+    observer_capture=$LOCK_DIR/observer-startup-capture.$APP_GENERATION.$LAUNCH_TOKEN.$EVENT_SOURCE_PID
+    [ -f "$observer_capture" ] && [ ! -L "$observer_capture" ] || return 1
+    mv -f "$observer_capture" "$LOCK_DIR/native-read-output" 2>/dev/null || return 1
+    parse_native_capture_output || return 1
+    NATIVE_EPDC_MODE=$capture_mode
+    NATIVE_PORTRAIT_ORIENTATION=$capture_orientation
+    NATIVE_PORTRAIT_ROTATION=$capture_rotation
+    NATIVE_CAPTURE_STATUS=$capture_status
+}
+
 publish_native_epdc_mode() {
     published_native_mode=$NATIVE_EPDC_MODE
     if [ "$1" = resume-native-epdc-mode ] && [ "$NATIVE_RESUME_PRESENTATION" = framebuffer ]; then
@@ -955,6 +970,7 @@ observe_power() {
         generation=$2
         token=$3
         application=$4
+        profile=$5
         wrapper_pid=$$
         trap - 0 HUP INT TERM
         gate_checks=1000
@@ -973,14 +989,14 @@ observe_power() {
         cd -P "$directory" || exit 97
         # Subscribe directly over the system D-Bus, wait for all five AddMatch
         # replies, publish observer-settled.*.ok in cwd, and relay signals.
-        BILICOMICS_POWER_RELAY_GENERATION=$generation BILICOMICS_POWER_RELAY_TOKEN=$token BILICOMICS_POWER_OBSERVER_LEADER=$wrapper_pid "$application" --relay-power-events </dev/null >"$directory/power-events" 2>/dev/null 3<"$directory/power-control" 4>&- &
+        BILICOMICS_POWER_RELAY_GENERATION=$generation BILICOMICS_POWER_RELAY_TOKEN=$token BILICOMICS_POWER_OBSERVER_LEADER=$wrapper_pid BILICOMICS_STARTUP_CAPTURE_PROFILE=$profile "$application" --relay-power-events </dev/null >"$directory/power-events" 2>/dev/null 3<"$directory/power-control" 4>&- &
         relay_pid=$!
         printf "%s\n" "$relay_pid" >"$directory/observer-relay-pid.pending"
         mv -f "$directory/observer-relay-pid.pending" "$directory/observer-relay-pid"
         if wait "$relay_pid"; then observer_status=0; else observer_status=$?; fi
         printf "_bilicomics_observer_exit %s\n" "$observer_status" >&3
         while :; do sleep 1; done
-    ' sh "$LOCK_DIR" "$APP_GENERATION" "$LAUNCH_TOKEN" "$APP_DIR/kindle-launcher-helper" </dev/null >/dev/null 2>&1 4>&- 5>&- 6>&-
+    ' sh "$LOCK_DIR" "$APP_GENERATION" "$LAUNCH_TOKEN" "$APP_DIR/kindle-launcher-helper" "$PROFILE" </dev/null >/dev/null 2>&1 4>&- 5>&- 6>&-
 }
 
 observer_is_owned() {
@@ -1071,6 +1087,8 @@ stop_observer() {
                 rm -f "$settle_leaf" 2>/dev/null || :
             fi
         done
+        rm -f "$LOCK_DIR/observer-startup-capture.$APP_GENERATION.$LAUNCH_TOKEN.$EVENT_SOURCE_PID" \
+            "$LOCK_DIR/observer-startup-capture.$APP_GENERATION.$LAUNCH_TOKEN.$EVENT_SOURCE_PID.pending"
         EVENT_SOURCE_PID=''
         EVENT_SOURCE_BIRTH=''
     fi
@@ -1410,7 +1428,12 @@ launch_trace startup_logging_ready
 wait_for_observer_settle || fail 'Power event subscription did not complete.'
 export BILICOMICS_HOME
 launch_trace startup_sample_begin
-if ! capture_native_epdc_mode || [ "$NATIVE_CAPTURE_STATUS" != known ]; then
+if ! consume_observer_startup_capture; then
+    if ! capture_native_epdc_mode; then
+        fail 'The native display mode could not be read before startup.'
+    fi
+fi
+if [ "$NATIVE_CAPTURE_STATUS" != known ]; then
     fail 'The native display mode could not be read before startup.'
 fi
 launch_trace startup_sample_ready

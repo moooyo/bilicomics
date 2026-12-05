@@ -74,11 +74,12 @@ struct DbusMessage {
 }
 
 #[derive(Debug)]
-pub(super) struct DbusObserver {
+pub(crate) struct DbusObserver {
     stream: UnixStream,
     read_buf: Vec<u8>,
     queued: VecDeque<Vec<u8>>,
     cover_sleep_supported: bool,
+    next_serial: u32,
 }
 
 impl DbusObserver {
@@ -97,11 +98,49 @@ impl DbusObserver {
             read_buf: Vec::with_capacity(4096),
             queued: VecDeque::new(),
             cover_sleep_supported: false,
+            next_serial: 8,
         };
         observer.authenticate_external(deadline)?;
         observer.subscribe_power_events(deadline)?;
         observer.cover_sleep_supported = observer.probe_blanket_cover_support(deadline)?;
         Ok(observer)
+    }
+
+    /// Execute one LIPC string property query over the already-authenticated
+    /// system D-Bus connection while retaining any interleaved power signals.
+    #[cfg(any(test, all(feature = "kindle", target_os = "linux")))]
+    pub(crate) fn get_lipc_string_property(
+        &mut self,
+        service: &str,
+        property: &str,
+        deadline: Instant,
+    ) -> Result<String> {
+        ensure!(Instant::now() < deadline, "Native D-Bus LIPC query timed out");
+        let serial = self.next_serial;
+        self.next_serial = self.next_serial.checked_add(1).context("D-Bus serial overflow")?;
+        let member = format!("get{property}Str");
+        let call = encode_method_call(serial, service, LIPC_DEFAULT_PATH, service, &member, None);
+        self.write_all_until(&call, deadline)
+            .with_context(|| format!("Send D-Bus LIPC {service}.{property}"))?;
+        loop {
+            let message = self.read_message_until(deadline)?;
+            match (message.msg_type, message.reply_serial) {
+                (MSG_METHOD_RETURN, Some(s)) if s == serial => {
+                    let value = decode_lipc_string_reply(&message, LIPC_MAX_STRING_BYTES)?;
+                    self.extract_signals()?;
+                    return Ok(value);
+                }
+                (MSG_ERROR, Some(s)) if s == serial => {
+                    self.extract_signals()?;
+                    bail!(
+                        "D-Bus LIPC {service}.{property} error: {}",
+                        message.error_name.as_deref().unwrap_or("unknown")
+                    );
+                }
+                (MSG_SIGNAL, _) => self.accept_signal(&message)?,
+                _ => {}
+            }
+        }
     }
 
     pub(super) fn cover_sleep_supported(&self) -> bool {
@@ -578,6 +617,29 @@ pub(super) fn publish_readiness(
     };
     let name = format!("observer-settled.{generation}.{token}.{leader}.{suffix}");
     std::fs::create_dir(&name).context("Publish power observer readiness")
+}
+
+/// Atomically publish a pre-takeover native display snapshot captured over the
+/// observer's existing D-Bus connection before readiness is signalled.
+#[cfg(all(feature = "kindle", target_os = "linux"))]
+pub(super) fn publish_startup_capture(
+    generation: &str,
+    token: &str,
+    leader: &str,
+    record: &str,
+) -> Result<()> {
+    ensure!(
+        !leader.is_empty()
+            && !leader.starts_with('0')
+            && leader.bytes().all(|byte| byte.is_ascii_digit()),
+        "Invalid power observer leader PID"
+    );
+    let pending = format!("observer-startup-capture.{generation}.{token}.{leader}.pending");
+    let final_name = format!("observer-startup-capture.{generation}.{token}.{leader}");
+    std::fs::write(&pending, format!("{record}\n"))
+        .context("Write startup native display snapshot")?;
+    std::fs::rename(&pending, &final_name)
+        .context("Publish startup native display snapshot")
 }
 
 pub(super) fn system_bus_socket_path() -> Result<PathBuf> {
@@ -1165,6 +1227,51 @@ mod tests {
         let err = DbusObserver::connect_path_with_timeout(&stall_sock, Duration::from_millis(120)).unwrap_err();
         assert!(format!("{err:#}").contains("timed out") || format!("{err:#}").contains("expired"));
         stall.join().unwrap();
+    }
+
+    #[test]
+    fn observer_lipc_queries_reuse_connection_and_preserve_signals() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("observer_lipc_bus");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut nul = [0u8; 1];
+            conn.read_exact(&mut nul).unwrap();
+            let _ = read_line(&mut conn);
+            conn.write_all(b"OK 99887766\r\n").unwrap();
+            let _ = read_line(&mut conn);
+            let _ = read_msg(&mut conn);
+            conn.write_all(&encode_reply(MSG_METHOD_RETURN, 1, None)).unwrap();
+            for s in 2u32..=6 {
+                let _ = read_msg(&mut conn);
+                conn.write_all(&encode_reply(MSG_METHOD_RETURN, s, None)).unwrap();
+            }
+            let (s7, _, _) = read_msg(&mut conn);
+            assert_eq!(s7, 7);
+            conn.write_all(&encode_lipc_str_reply(7, 0, Some("screensaver"), true)).unwrap();
+
+            // Serial 8: com.lab126.powerd.state with an interleaved power signal
+            let (s8, m8, _) = read_msg(&mut conn);
+            assert_eq!((s8, m8.interface.as_deref(), m8.member.as_deref()), (8, Some("com.lab126.powerd"), Some("getstateStr")));
+            conn.write_all(&encode_signal(POWER_INTERFACE, "goingToScreenSaver", true)).unwrap();
+            conn.write_all(&encode_lipc_str_reply(8, 0, Some("active"), true)).unwrap();
+
+            // Serial 9: com.lab126.winmgr.epdcMode
+            let (s9, m9, _) = read_msg(&mut conn);
+            assert_eq!((s9, m9.interface.as_deref(), m9.member.as_deref()), (9, Some("com.lab126.winmgr"), Some("getepdcModeStr")));
+            conn.write_all(&encode_lipc_str_reply(9, 0, Some("Y8INV"), true)).unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut obs = DbusObserver::connect_path_with_timeout(&sock, Duration::from_secs(2)).unwrap();
+        assert!(obs.cover_sleep_supported());
+        assert_eq!(obs.get_lipc_string_property("com.lab126.powerd", "state", deadline).unwrap(), "active");
+        assert_eq!(obs.get_lipc_string_property("com.lab126.winmgr", "epdcMode", deadline).unwrap(), "Y8INV");
+        assert_eq!(obs.pop_event().as_deref(), Some(&b"goingToScreenSaver\n"[..]));
+        assert_eq!(obs.pop_event(), None);
+        server.join().unwrap();
     }
 
     #[test]

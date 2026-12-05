@@ -166,8 +166,22 @@ pub(super) fn run(mut commands: File, mut output: File) -> Result<()> {
     let mut control = Control::from_environment()?;
     let leader = std::env::var("BILICOMICS_POWER_OBSERVER_LEADER").ok();
     let mut dbus = match DbusObserver::connect_and_subscribe() {
-        Ok(observer) => {
+        #[allow(unused_mut)]
+        Ok(mut observer) => {
             if let Some(leader_pid) = leader.as_deref() {
+                #[cfg(all(feature = "kindle", target_os = "linux"))]
+                if let Ok(raw_profile) = std::env::var("BILICOMICS_STARTUP_CAPTURE_PROFILE")
+                    && let Some(profile) = crate::platform::DeviceProfile::parse(&raw_profile)
+                        .filter(|parsed| parsed.id() == raw_profile)
+                    && let Ok(record) = crate::platform::capture_native_display_with_observer(profile, &mut observer)
+                {
+                    let _ = super::dbus_observer::publish_startup_capture(
+                        &control.generation,
+                        &control.token,
+                        leader_pid,
+                        &record,
+                    );
+                }
                 let readiness = Readiness::Ok { cover_sleep: observer.cover_sleep_supported() };
                 if let Err(error) = publish_readiness(&control.generation, &control.token, leader_pid, readiness) {
                     let _ = publish_readiness(&control.generation, &control.token, leader_pid, Readiness::Failed);

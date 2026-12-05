@@ -543,6 +543,17 @@ pub fn capture_native_display_record(profile: DeviceProfile) -> Result<String, P
     }
 }
 
+/// Capture one consistent native display record over an already-authenticated
+/// D-Bus power observer connection, avoiding a second process spawn and bus
+/// handshake during startup.
+#[cfg(all(feature = "kindle", target_os = "linux"))]
+pub(crate) fn capture_native_display_with_observer(
+    profile: DeviceProfile,
+    observer: &mut crate::power_events::dbus_observer::DbusObserver,
+) -> Result<String, PlatformError> {
+    native_capture::capture_with_observer(profile, observer)
+}
+
 /// Produce one bounded-launcher record without starting UI, workers, or input.
 ///
 /// The owning launcher runs this internal helper before pausing the native WM.
