@@ -125,33 +125,30 @@ mod system {
     use std::time::Instant;
 
     trait LipcQuery {
-        fn get_string_property(
+        fn get_string_properties(
             &mut self,
-            service: &str,
-            property: &str,
+            queries: &[(&str, &str)],
             deadline: Instant,
-        ) -> anyhow::Result<String>;
+        ) -> anyhow::Result<Vec<String>>;
     }
 
     impl LipcQuery for DbusLipcClient {
-        fn get_string_property(
+        fn get_string_properties(
             &mut self,
-            service: &str,
-            property: &str,
+            queries: &[(&str, &str)],
             deadline: Instant,
-        ) -> anyhow::Result<String> {
-            DbusLipcClient::get_string_property(self, service, property, deadline)
+        ) -> anyhow::Result<Vec<String>> {
+            DbusLipcClient::get_string_properties(self, queries, deadline)
         }
     }
 
     impl LipcQuery for DbusObserver {
-        fn get_string_property(
+        fn get_string_properties(
             &mut self,
-            service: &str,
-            property: &str,
+            queries: &[(&str, &str)],
             deadline: Instant,
-        ) -> anyhow::Result<String> {
-            DbusObserver::get_lipc_string_property(self, service, property, deadline)
+        ) -> anyhow::Result<Vec<String>> {
+            DbusObserver::get_lipc_string_properties(self, queries, deadline)
         }
     }
 
@@ -161,13 +158,7 @@ mod system {
         let deadline = started.checked_add(CAPTURE_TIMEOUT).ok_or_else(timeout)?;
         let mut dbus = DbusLipcClient::connect(deadline)
             .map_err(|error| PlatformError::Operation(format!("Connect native D-Bus LIPC client: {error:#}")))?;
-        let mut source = NativeSource {
-            profile,
-            started,
-            deadline,
-            dbus: &mut dbus,
-        };
-        capture_with(profile, &mut source)
+        capture_pipelined(profile, started, deadline, &mut dbus)
     }
 
     pub(super) fn capture_with_observer(
@@ -177,47 +168,78 @@ mod system {
         let started = Instant::now();
         validate_native_launch_approval(profile)?;
         let deadline = started.checked_add(CAPTURE_TIMEOUT).ok_or_else(timeout)?;
-        let mut source = NativeSource {
-            profile,
+        capture_pipelined(profile, started, deadline, observer)
+    }
+
+    /// Probe local framebuffer/accelerometer metadata first, then pipeline all
+    /// required read-only LIPC queries in one D-Bus round-trip and feed the
+    /// collected responses through the exact `capture_with` validator.
+    fn capture_pipelined<Q: LipcQuery>(
+        profile: DeviceProfile,
+        started: Instant,
+        deadline: Instant,
+        dbus: &mut Q,
+    ) -> Result<String, PlatformError> {
+        let observed = slint_backend_kindle::probe_native_framebuffer(
+            Some(profile.native_framebuffer_size()),
+        )?;
+        let automatic = slint_backend_kindle::native_accelerometer_available()?;
+        let metadata = PortraitMetadata {
+            automatic,
+            rotation: observed.rotation,
+        };
+        let queries: &[(&str, &str)] = if automatic {
+            &[
+                ("com.lab126.powerd", "state"),
+                ("com.lab126.winmgr", "epdcMode"),
+                ("com.lab126.winmgr", "accelerometer"),
+            ]
+        } else {
+            &[
+                ("com.lab126.powerd", "state"),
+                ("com.lab126.winmgr", "epdcMode"),
+            ]
+        };
+        let mut replies = dbus
+            .get_string_properties(queries, deadline)
+            .map_err(|error| PlatformError::Operation(format!("Native D-Bus LIPC query failed: {error:#}")))?;
+        let holding_reply = if automatic { replies.pop() } else { None };
+        let mode_reply = replies.pop().ok_or_else(|| failure("Missing native display mode reply"))?;
+        let power_reply = replies.pop().ok_or_else(|| failure("Missing native power state reply"))?;
+        let mut source = PipelinedSource {
             started,
-            deadline,
-            dbus: observer,
+            metadata,
+            power: Some(power_reply),
+            mode: Some(mode_reply),
+            holding: holding_reply,
         };
         capture_with(profile, &mut source)
     }
 
-    struct NativeSource<'a, Q: LipcQuery> {
-        profile: DeviceProfile,
+    struct PipelinedSource {
         started: Instant,
-        deadline: Instant,
-        dbus: &'a mut Q,
+        metadata: PortraitMetadata,
+        power: Option<String>,
+        mode: Option<String>,
+        holding: Option<String>,
     }
 
-    impl<Q: LipcQuery> CaptureSource for NativeSource<'_, Q> {
+    impl CaptureSource for PipelinedSource {
         fn elapsed(&self) -> Duration {
             self.started.elapsed()
         }
 
         fn query(&mut self, query: Query, _: Duration) -> Result<String, PlatformError> {
-            let (service, property) = match query {
-                Query::Power => ("com.lab126.powerd", "state"),
-                Query::Mode => ("com.lab126.winmgr", "epdcMode"),
-                Query::Holding => ("com.lab126.winmgr", "accelerometer"),
+            let value = match query {
+                Query::Power => self.power.take(),
+                Query::Mode => self.mode.take(),
+                Query::Holding => self.holding.take(),
             };
-            self.dbus
-                .get_string_property(service, property, self.deadline)
-                .map_err(|error| PlatformError::Operation(format!("Native D-Bus LIPC query failed: {error:#}")))
+            value.ok_or_else(|| failure("Unexpected native D-Bus LIPC query"))
         }
 
         fn metadata(&mut self, _: Duration) -> Result<PortraitMetadata, PlatformError> {
-            let observed = slint_backend_kindle::probe_native_framebuffer(
-                Some(self.profile.native_framebuffer_size()),
-            )?;
-            let automatic = slint_backend_kindle::native_accelerometer_available()?;
-            Ok(PortraitMetadata {
-                automatic,
-                rotation: observed.rotation,
-            })
+            Ok(self.metadata)
         }
     }
 

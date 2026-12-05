@@ -115,22 +115,59 @@ impl DbusObserver {
         property: &str,
         deadline: Instant,
     ) -> Result<String> {
+        let mut results = self.get_lipc_string_properties(&[(service, property)], deadline)?;
+        Ok(results.pop().expect("single LIPC query returns one result"))
+    }
+
+    /// Pipeline multiple read-only LIPC string property queries in a single
+    /// write over the already-authenticated system D-Bus connection, matching
+    /// replies out-of-order by `reply_serial` while retaining interleaved
+    /// power signals.
+    #[cfg(any(test, all(feature = "kindle", target_os = "linux")))]
+    pub(crate) fn get_lipc_string_properties(
+        &mut self,
+        queries: &[(&str, &str)],
+        deadline: Instant,
+    ) -> Result<Vec<String>> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
         ensure!(Instant::now() < deadline, "Native D-Bus LIPC query timed out");
-        let serial = self.next_serial;
-        self.next_serial = self.next_serial.checked_add(1).context("D-Bus serial overflow")?;
-        let member = format!("get{property}Str");
-        let call = encode_method_call(serial, service, LIPC_DEFAULT_PATH, service, &member, None);
-        self.write_all_until(&call, deadline)
-            .with_context(|| format!("Send D-Bus LIPC {service}.{property}"))?;
-        loop {
+        let base_serial = self.next_serial;
+        let end_serial = base_serial
+            .checked_add(queries.len() as u32)
+            .context("D-Bus serial overflow")?;
+        self.next_serial = end_serial;
+        let mut batch = Vec::with_capacity(queries.len() * 128);
+        for (offset, (service, property)) in queries.iter().enumerate() {
+            let serial = base_serial + offset as u32;
+            let member = format!("get{property}Str");
+            batch.extend_from_slice(&encode_method_call(
+                serial,
+                service,
+                LIPC_DEFAULT_PATH,
+                service,
+                &member,
+                None,
+            ));
+        }
+        self.write_all_until(&batch, deadline)
+            .context("Send pipelined D-Bus LIPC queries")?;
+        let mut results: Vec<Option<String>> = vec![None; queries.len()];
+        let mut remaining = queries.len();
+        while remaining > 0 {
             let message = self.read_message_until(deadline)?;
             match (message.msg_type, message.reply_serial) {
-                (MSG_METHOD_RETURN, Some(s)) if s == serial => {
-                    let value = decode_lipc_string_reply(&message, LIPC_MAX_STRING_BYTES)?;
-                    self.extract_signals()?;
-                    return Ok(value);
+                (MSG_METHOD_RETURN, Some(s)) if s >= base_serial && s < end_serial => {
+                    let index = (s - base_serial) as usize;
+                    if results[index].is_none() {
+                        results[index] = Some(decode_lipc_string_reply(&message, LIPC_MAX_STRING_BYTES)?);
+                        remaining -= 1;
+                    }
                 }
-                (MSG_ERROR, Some(s)) if s == serial => {
+                (MSG_ERROR, Some(s)) if s >= base_serial && s < end_serial => {
+                    let index = (s - base_serial) as usize;
+                    let (service, property) = queries[index];
                     self.extract_signals()?;
                     bail!(
                         "D-Bus LIPC {service}.{property} error: {}",
@@ -141,6 +178,8 @@ impl DbusObserver {
                 _ => {}
             }
         }
+        self.extract_signals()?;
+        Ok(results.into_iter().map(|value| value.expect("all pipelined replies matched")).collect())
     }
 
     pub(super) fn cover_sleep_supported(&self) -> bool {
@@ -438,20 +477,54 @@ impl DbusLipcClient {
         property: &str,
         deadline: Instant,
     ) -> Result<String> {
+        let mut results = self.get_string_properties(&[(service, property)], deadline)?;
+        Ok(results.pop().expect("single LIPC query returns one result"))
+    }
+
+    pub(crate) fn get_string_properties(
+        &mut self,
+        queries: &[(&str, &str)],
+        deadline: Instant,
+    ) -> Result<Vec<String>> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
         ensure!(Instant::now() < deadline, "Native D-Bus LIPC query timed out");
-        let serial = self.next_serial;
-        self.next_serial = self.next_serial.checked_add(1).context("D-Bus serial overflow")?;
-        let member = format!("get{property}Str");
-        let call = encode_method_call(serial, service, LIPC_DEFAULT_PATH, service, &member, None);
-        self.write_all_until(&call, deadline)
-            .with_context(|| format!("Send D-Bus LIPC {service}.{property}"))?;
-        loop {
+        let base_serial = self.next_serial;
+        let end_serial = base_serial
+            .checked_add(queries.len() as u32)
+            .context("D-Bus serial overflow")?;
+        self.next_serial = end_serial;
+        let mut batch = Vec::with_capacity(queries.len() * 128);
+        for (offset, (service, property)) in queries.iter().enumerate() {
+            let serial = base_serial + offset as u32;
+            let member = format!("get{property}Str");
+            batch.extend_from_slice(&encode_method_call(
+                serial,
+                service,
+                LIPC_DEFAULT_PATH,
+                service,
+                &member,
+                None,
+            ));
+        }
+        self.write_all_until(&batch, deadline)
+            .context("Send pipelined D-Bus LIPC queries")?;
+        let mut results: Vec<Option<String>> = vec![None; queries.len()];
+        let mut remaining = queries.len();
+        while remaining > 0 {
             let message = self.read_message_until(deadline)?;
             match (message.msg_type, message.reply_serial) {
-                (MSG_METHOD_RETURN, Some(s)) if s == serial => {
-                    return decode_lipc_string_reply(&message, LIPC_MAX_STRING_BYTES);
+                (MSG_METHOD_RETURN, Some(s)) if s >= base_serial && s < end_serial => {
+                    let index = (s - base_serial) as usize;
+                    if results[index].is_none() {
+                        results[index] = Some(decode_lipc_string_reply(&message, LIPC_MAX_STRING_BYTES)?);
+                        remaining -= 1;
+                    }
                 }
-                (MSG_ERROR, Some(s)) if s == serial => {
+                (MSG_ERROR, Some(s)) if s >= base_serial && s < end_serial => {
+                    let index = (s - base_serial) as usize;
+                    let (service, property) = queries[index];
                     bail!(
                         "D-Bus LIPC {service}.{property} error: {}",
                         message.error_name.as_deref().unwrap_or("unknown")
@@ -460,6 +533,7 @@ impl DbusLipcClient {
                 _ => {}
             }
         }
+        Ok(results.into_iter().map(|value| value.expect("all pipelined replies matched")).collect())
     }
 
     fn authenticate_external(&mut self, deadline: Instant) -> Result<()> {
@@ -1252,23 +1326,34 @@ mod tests {
             assert_eq!(s7, 7);
             conn.write_all(&encode_lipc_str_reply(7, 0, Some("screensaver"), true)).unwrap();
 
-            // Serial 8: com.lab126.powerd.state with an interleaved power signal
+            // Serials 8, 9, 10 sent pipelined in one batch; respond out-of-order
+            // (10 -> signal -> 8 -> 9) to verify reply_serial matching.
             let (s8, m8, _) = read_msg(&mut conn);
+            let (s9, m9, _) = read_msg(&mut conn);
+            let (s10, m10, _) = read_msg(&mut conn);
             assert_eq!((s8, m8.interface.as_deref(), m8.member.as_deref()), (8, Some("com.lab126.powerd"), Some("getstateStr")));
+            assert_eq!((s9, m9.interface.as_deref(), m9.member.as_deref()), (9, Some("com.lab126.winmgr"), Some("getepdcModeStr")));
+            assert_eq!((s10, m10.interface.as_deref(), m10.member.as_deref()), (10, Some("com.lab126.winmgr"), Some("getaccelerometerStr")));
+            conn.write_all(&encode_lipc_str_reply(10, 0, Some("U"), true)).unwrap();
             conn.write_all(&encode_signal(POWER_INTERFACE, "goingToScreenSaver", true)).unwrap();
             conn.write_all(&encode_lipc_str_reply(8, 0, Some("active"), true)).unwrap();
-
-            // Serial 9: com.lab126.winmgr.epdcMode
-            let (s9, m9, _) = read_msg(&mut conn);
-            assert_eq!((s9, m9.interface.as_deref(), m9.member.as_deref()), (9, Some("com.lab126.winmgr"), Some("getepdcModeStr")));
-            conn.write_all(&encode_lipc_str_reply(9, 0, Some("Y8INV"), true)).unwrap();
+            conn.write_all(&encode_lipc_str_reply(9, 0, Some("Y8INV"), false)).unwrap();
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut obs = DbusObserver::connect_path_with_timeout(&sock, Duration::from_secs(2)).unwrap();
         assert!(obs.cover_sleep_supported());
-        assert_eq!(obs.get_lipc_string_property("com.lab126.powerd", "state", deadline).unwrap(), "active");
-        assert_eq!(obs.get_lipc_string_property("com.lab126.winmgr", "epdcMode", deadline).unwrap(), "Y8INV");
+        let values = obs
+            .get_lipc_string_properties(
+                &[
+                    ("com.lab126.powerd", "state"),
+                    ("com.lab126.winmgr", "epdcMode"),
+                    ("com.lab126.winmgr", "accelerometer"),
+                ],
+                deadline,
+            )
+            .unwrap();
+        assert_eq!(values, vec!["active", "Y8INV", "U"]);
         assert_eq!(obs.pop_event().as_deref(), Some(&b"goingToScreenSaver\n"[..]));
         assert_eq!(obs.pop_event(), None);
         server.join().unwrap();

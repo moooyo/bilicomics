@@ -797,6 +797,41 @@ async fn apply_prepared_reader_defers_speculative_worker_until_next_idle_tick() 
 }
 
 #[tokio::test]
+async fn direct_reader_frame_hits_apply_synchronously_when_source_stamp_is_unchanged() -> Result<()> {
+    let _serial = crate::source::work::process_test_lock().lock().await;
+    struct CaptureSink(std::sync::Mutex<Option<DirectReaderFrame>>);
+    impl crate::platform::DirectReaderFrameSink for CaptureSink {
+        fn set_direct_reader_frame(&self, frame: Option<DirectReaderFrame>) {
+            *self.0.lock().unwrap() = frame;
+        }
+    }
+    let directory = tempfile::tempdir()?;
+    let (mut app, files) = app(directory.path()).await?;
+    let sink = Arc::new(CaptureSink(std::sync::Mutex::new(None)));
+    app.platform.set_direct_reader_frame_sink(sink.clone())?;
+    readable(&mut app);
+
+    let (next_core, key) = target(&app);
+    let next = prepare_next_frame_mode(next_core, key, &files, &AtomicBool::new(false), None, true)?
+        .context("Prepared deferred next frame should succeed")?;
+    let expected_ptr = next.frame.page.pixels.luma_arc().unwrap().as_ptr();
+    app.reading.as_mut().unwrap().next_frame = NextFrameSlot::Ready(Box::new(next));
+
+    let sequence_before = app.sequence;
+    app.reader_action("turn", "next")?;
+    // Synchronous fast path applied page 1 immediately with zero background worker.
+    assert_eq!(app.sequence, sequence_before);
+    assert!(!app.pending.contains_key("reader-render"));
+    let state = app.reading.as_ref().unwrap();
+    assert!(!state.loading && !state.rendering);
+    assert_eq!(state.displayed_anchor(0).unwrap().0.page_index, 1);
+    assert_eq!(sink.0.lock().unwrap().as_ref().unwrap().luma.as_ptr(), expected_ptr);
+    assert!(state.next_frame_deferred);
+    app.close_reader()?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn disabled_preloading_rejects_late_predictions_and_foreground_candidates() -> Result<()> {
     let _serial = crate::source::work::process_test_lock().lock().await;
     let directory = tempfile::tempdir()?;

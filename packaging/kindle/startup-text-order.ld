@@ -78,3 +78,52 @@ SECTIONS {
     *(.text.*slint_generatedAppWindow*InnerComponent_path*)
   }
 } INSERT BEFORE .text;
+
+/* Group hot cold-startup read-only constants (bootstrap font, Kindle backend,
+ * Slint software renderer, Shelf/Startup UI tables) ahead of .rodata, while
+ * deferring cold subsystems (pinyin dictionary, reader/dither tables, clap
+ * help metadata, secondary screens) into .rodata.cold_deferred after .rodata. */
+SECTIONS {
+  .rodata.startup_hot : {
+    *(.rodata.*10bilicomics5fonts*)
+    *(.rodata.*10bilicomics4i18n*)
+    *(.rodata.*10bilicomics4main*)
+    *(.rodata.*10bilicomics3app7startup*)
+    *(.rodata.*10bilicomics3app7catalog*)
+    *(.rodata.*10bilicomics5store*)
+    *(.rodata.*10bilicomics8platform*)
+    *(.rodata.*10bilicomics12power_events*)
+    *(.rodata.*10bilicomics19native_presentation*)
+    *(.rodata.*slint_backend_kindle*)
+    *(.rodata.*i_slint_renderer_software*)
+    *(.rodata.*i_slint_core*)
+    *(.rodata.*slint_generatedAppWindow*InnerAppWindow*)
+    *(.rodata.*slint_generatedAppWindow*InnerStartupScreen*)
+    *(.rodata.*slint_generatedAppWindow*InnerComponent_startupscreen*)
+    *(.rodata.*slint_generatedAppWindow*InnerComponent_shelf*)
+    *(.rodata.*slint_generatedAppWindow*InnerShelf*)
+    *(.rodata.*slint_generatedAppWindow*InnerBookCover*)
+    *(.rodata.*slint_generatedAppWindow*InnerBottomNav*)
+    *(.rodata.*slint_generatedAppWindow*InnerTheme*)
+    *(.rodata.*slint_generatedAppWindow*InnerStrings*)
+    *(.rodata.*slint_generatedAppWindow*InnerShellModel*)
+    *(.rodata.*slint_generatedAppWindow*InnerCatalog*)
+  }
+} INSERT BEFORE .rodata;
+
+SECTIONS {
+  .rodata.cold_deferred : {
+    *(.rodata.*10bilicomics5input*)
+    *(.rodata.*10bilicomics6reader*)
+    *(.rodata.*10bilicomics3app7reading*)
+    *(.rodata.*10bilicomics9downloads*)
+    *(.rodata.*10bilicomics4demo*)
+    *(.rodata.*10bilicomics6source6crypto*)
+    *(.rodata.*clap*)
+    *(.rodata.*image*)
+    *(.rodata.*zune_jpeg*)
+    *(.rodata.*png*)
+    *(.rodata.*webp*)
+    *(.rodata.*wasm*)
+  }
+} INSERT AFTER .rodata;

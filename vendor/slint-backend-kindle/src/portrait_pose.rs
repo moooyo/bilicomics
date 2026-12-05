@@ -207,7 +207,7 @@ pub(crate) fn open_native_portrait_sensor() -> io::Result<Option<(File, [u8; NAM
             }
             record_unique_sensor(&mut found, (file, name))?;
         }
-        if current && found.is_some() && snapshot.is_current() {
+        if current && snapshot.is_current() {
             return Ok(found);
         }
         // Retire every tentative descriptor before the authoritative fallback.

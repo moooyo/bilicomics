@@ -346,9 +346,103 @@ impl StartupWorkers {
     }
 }
 
+impl Arguments {
+    /// Fast-path CLI parser for ordinary Kindle production launches
+    /// (`--kindle --device PROFILE --data-dir PATH` plus optional `--offline`,
+    /// `--demo`, `--landscape`, `--screen SCREEN`). Avoids constructing the
+    /// full `clap` command/help tree on cold startup while falling back to
+    /// `clap::Parser::parse()` for any diagnostic, capture, or help flags.
+    fn parse_fast() -> Self {
+        Self::try_parse_fast_from(std::env::args_os()).unwrap_or_else(Self::parse)
+    }
+
+    fn try_parse_fast_from<I, T>(args: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString>,
+    {
+        let mut iter = args.into_iter().map(Into::into);
+        let _argv0 = iter.next()?;
+        let mut parsed = Self {
+            device: DeviceProfile::Paperwhite5,
+            kindle: false,
+            data_dir: None,
+            demo: false,
+            offline: false,
+            screen: String::new(),
+            landscape: false,
+            capture: None,
+            capture_startup: None,
+            actions: None,
+            exit_after_ms: None,
+            startup_delay_ms: None,
+            serial_startup_preparation: false,
+            lifecycle_trace: None,
+            performance_trace: None,
+            shelf_render_trace: None,
+            prepared_handoff_trace: None,
+            #[cfg(all(feature = "kindle", target_os = "linux"))]
+            startup_phases: None,
+            serial_shelf_render: false,
+            relay_power_events: false,
+            capture_native_display: false,
+            probe_native_portrait_framebuffer: false,
+        };
+        let mut seen_device = false;
+        let mut seen_data_dir = false;
+        let mut seen_screen = false;
+        while let Some(arg) = iter.next() {
+            let text = arg.to_str()?;
+            match text {
+                "--kindle" => {
+                    if parsed.kindle { return None; }
+                    parsed.kindle = true;
+                }
+                "--demo" => {
+                    if parsed.demo { return None; }
+                    parsed.demo = true;
+                }
+                "--offline" => {
+                    if parsed.offline { return None; }
+                    parsed.offline = true;
+                }
+                "--landscape" => {
+                    if parsed.landscape { return None; }
+                    parsed.landscape = true;
+                }
+                "--device" => {
+                    if seen_device { return None; }
+                    let val = iter.next()?;
+                    let profile = DeviceProfile::parse(val.to_str()?)?;
+                    if profile.id() != val.to_str()? { return None; }
+                    parsed.device = profile;
+                    seen_device = true;
+                }
+                "--data-dir" => {
+                    if seen_data_dir { return None; }
+                    let val = iter.next()?;
+                    if val.to_str().is_some_and(|s| s.starts_with('-')) { return None; }
+                    parsed.data_dir = Some(PathBuf::from(val));
+                    seen_data_dir = true;
+                }
+                "--screen" => {
+                    if seen_screen { return None; }
+                    let val = iter.next()?;
+                    let s = val.to_str()?;
+                    if s.starts_with('-') { return None; }
+                    parsed.screen = s.to_owned();
+                    seen_screen = true;
+                }
+                _ => return None,
+            }
+        }
+        Some(parsed)
+    }
+}
+
 fn main() -> std::process::ExitCode {
     runtime_wakeup::initialize_trace_clock();
-    let result = run(Arguments::parse());
+    let result = run(Arguments::parse_fast());
     bilicomics::performance::finish();
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -1947,6 +2041,34 @@ mod trace_tests {
         let arguments = Arguments::try_parse_from(["bilicomics", "--kindle", "--demo", "--offline",
             "--prepared-handoff-trace", path, "--shelf-render-trace", "shelf.jsonl"]).unwrap();
         assert_eq!(arguments.prepared_handoff_trace.as_deref(), Some(Path::new(path)));
+    }
+
+    #[test]
+    fn parse_fast_matches_clap_for_production_launches_and_falls_back_otherwise() {
+        for argv in [
+            vec!["bilicomics", "--kindle", "--device", "scribe", "--data-dir", "/mnt/us/bilicomics/data"],
+            vec!["bilicomics", "--kindle", "--device", "pw6", "--data-dir", "/tmp/d", "--offline"],
+            vec!["bilicomics", "--demo", "--offline", "--screen", "shelf", "--landscape"],
+        ] {
+            let fast = Arguments::try_parse_fast_from(&argv).expect("fast path should match production argv");
+            let clap = Arguments::try_parse_from(&argv).expect("clap should parse the same argv");
+            assert_eq!(fast.device, clap.device);
+            assert_eq!(fast.kindle, clap.kindle);
+            assert_eq!(fast.data_dir, clap.data_dir);
+            assert_eq!(fast.demo, clap.demo);
+            assert_eq!(fast.offline, clap.offline);
+            assert_eq!(fast.screen, clap.screen);
+            assert_eq!(fast.landscape, clap.landscape);
+        }
+        // Duplicate flags, unknown flags, help, or diagnostic flags must fall back to clap.
+        for fallback in [
+            vec!["bilicomics", "--help"],
+            vec!["bilicomics", "--kindle", "--kindle"],
+            vec!["bilicomics", "--kindle", "--device", "unknown"],
+            vec!["bilicomics", "--kindle", "--performance-trace", "/tmp/p.jsonl"],
+        ] {
+            assert!(Arguments::try_parse_fast_from(&fallback).is_none());
+        }
     }
 
     #[test]

@@ -4,8 +4,22 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+static PAGE_RECEIPT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic in-process generation bumped on every committed mutation to
+/// `page_receipts`, letting verified in-memory reader frames fast-path without
+/// a SQLite round-trip while invalidating immediately on any download/eviction.
+pub(crate) fn page_receipt_generation() -> u64 {
+    PAGE_RECEIPT_GENERATION.load(Ordering::Acquire)
+}
+
+fn bump_page_receipt_generation() {
+    PAGE_RECEIPT_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -966,10 +980,12 @@ impl Store {
     /// An explicit download may promote an already cached reader page without fetching it again.
     pub fn retain_page(&self, account: &str, episode_id: &str, revision: &str, page_id: &str) -> Result<bool> {
         validate_key(account)?;
-        Ok(self.connection.execute(
+        let changed = self.connection.execute(
             "UPDATE page_receipts SET payload=json_set(payload,'$.retained',json('true'))
              WHERE account_key=?1 AND episode_id=?2 AND revision=?3 AND page_id=?4",
-            params![account,episode_id,revision,page_id])? > 0)
+            params![account,episode_id,revision,page_id])? > 0;
+        if changed { bump_page_receipt_generation(); }
+        Ok(changed)
     }
 
     pub fn begin_page_commit(&self, account: &str, task_id: &str, receipt: &PageReceipt) -> Result<()> {
@@ -1074,6 +1090,7 @@ impl Store {
         transaction.execute("DELETE FROM page_commit_journal WHERE account_key=?1 AND task_id=?2 AND page_id=?3",
             params![account,task_id,receipt.page_id])?;
         transaction.commit()?;
+        bump_page_receipt_generation();
         Ok(())
     }
 
@@ -1102,6 +1119,7 @@ impl Store {
         transaction.execute("DELETE FROM downloads WHERE account_key=?1 AND episode_id=?2 AND revision=?3", params![account,episode_id,revision])?;
         transaction.execute("DELETE FROM page_receipts WHERE account_key=?1 AND episode_id=?2 AND revision=?3", params![account,episode_id,revision])?;
         transaction.commit()?;
+        bump_page_receipt_generation();
         Ok(receipts)
     }
 
@@ -1455,6 +1473,7 @@ fn receipt_progress_from(
 
 fn invalidate_page_from(transaction: &Transaction<'_>, account: &str, episode_id: &str, revision: &str, page_id: &str) -> Result<()> {
     transaction.execute("DELETE FROM page_receipts WHERE account_key=?1 AND episode_id=?2 AND revision=?3 AND page_id=?4", params![account,episode_id,revision,page_id])?;
+    bump_page_receipt_generation();
     transaction.execute(
         "DELETE FROM page_commit_journal WHERE account_key=?1 AND page_id=?4
          AND task_id IN (SELECT task_id FROM downloads WHERE account_key=?1 AND episode_id=?2 AND revision=?3)",

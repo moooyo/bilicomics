@@ -124,7 +124,7 @@ pub(super) struct ReadingState {
     ahead_frame_pending: bool,
     reader_view_deferred: bool,
     prepared_cache: VecDeque<CachedPreparedFrame>,
-    presented_proof: Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation)>,
+    presented_proof: Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation, Option<SourceStamp>)>,
     cover_activity_version: u64,
     cover_presented_version: u64,
     queued: VecDeque<(String, String, Option<Operation>)>,
@@ -413,11 +413,68 @@ impl RawFrame {
 
 enum RawOutcome { Ready(RawFrame), Missing(Vec<usize>), Cancelled }
 
+/// Lightweight in-memory validity token attached to a verified single-page
+/// prepared frame so Kindle direct-write page turns can apply already-verified
+/// RAM pixels synchronously without a Tokio worker or wakeup-pipe round-trip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SourceStamp {
+    Account {
+        receipt_generation: u64,
+    },
+    Demo {
+        path: PathBuf,
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+    },
+}
+
+fn capture_source_stamp(
+    files: &ReaderFiles,
+    index: &ImageIndex,
+    position: usize,
+    receipt_generation_before: u64,
+) -> Option<SourceStamp> {
+    match files {
+        ReaderFiles::Account(_) => Some(SourceStamp::Account {
+            receipt_generation: receipt_generation_before,
+        }),
+        ReaderFiles::Demo { .. } => {
+            let path = files.local_page(index, position).ok().flatten()?;
+            let meta = std::fs::metadata(&path).ok()?;
+            Some(SourceStamp::Demo {
+                path,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        }
+    }
+}
+
+fn source_stamp_valid(
+    stamp: &SourceStamp,
+    files: &ReaderFiles,
+    index: &ImageIndex,
+    position: usize,
+) -> bool {
+    match (stamp, files) {
+        (SourceStamp::Account { receipt_generation }, ReaderFiles::Account(_)) => {
+            crate::store::page_receipt_generation() == *receipt_generation
+        }
+        (SourceStamp::Demo { path, len, modified }, ReaderFiles::Demo { .. }) => {
+            let Ok(Some(current_path)) = files.local_page(index, position) else { return false; };
+            if current_path != *path { return false; }
+            let Ok(meta) = std::fs::metadata(path) else { return false; };
+            meta.len() == *len && meta.modified().ok() == *modified
+        }
+        _ => false,
+    }
+}
+
 enum PreparedOutcome { Ready(PreparedFrame), Missing(Vec<usize>), Cancelled, Failed }
 struct PreparedReader {
     core: ReaderCore,
     outcome: PreparedOutcome,
-    presented_proof: Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation)>,
+    presented_proof: Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation, Option<SourceStamp>)>,
 }
 
 /// A pre-render input, distinct from the focus written back by rendering.
@@ -508,6 +565,7 @@ struct NextFrame {
     frame: PreparedFrame,
     proof: crate::image_integrity::ValidatedImage,
     preparation: crate::reader::SourcePreparation,
+    source_stamp: Option<SourceStamp>,
 }
 
 impl NextFrame {
@@ -541,6 +599,7 @@ struct CachedPreparedFrame {
     frame: PreparedFrame,
     proof: crate::image_integrity::ValidatedImage,
     preparation: crate::reader::SourcePreparation,
+    source_stamp: Option<SourceStamp>,
 }
 
 impl CachedPreparedFrame {
@@ -597,7 +656,7 @@ impl CachedPreparedFrame {
     }
 
     fn into_next_frame(self, key: NextFrameKey) -> NextFrame {
-        NextFrame { key, core: self.core, frame: self.frame, proof: self.proof, preparation: self.preparation }
+        NextFrame { key, core: self.core, frame: self.frame, proof: self.proof, preparation: self.preparation, source_stamp: self.source_stamp }
     }
 }
 
@@ -2004,6 +2063,7 @@ impl App {
                     state.next_frame_deferred = false;
                     if self.preferences.preload > 1 {
                         state.ahead_frame_pending = true;
+                        self.jobs.wake_next_turn();
                     }
                 }
                 return;
@@ -2012,6 +2072,7 @@ impl App {
         if let Some(state) = self.reading.as_mut() {
             state.next_frame_deferred = true;
         }
+        self.jobs.wake_next_turn();
     }
 
     fn request_next_frame(&mut self) {
@@ -2259,6 +2320,7 @@ impl App {
                 frame: frame.frame,
                 proof: frame.proof,
                 preparation: frame.preparation,
+                source_stamp: frame.source_stamp,
             };
             let entry_bytes = cached.retained_bytes();
             if state.total_prepared_bytes().saturating_add(entry_bytes) <= NEXT_FRAME_BYTES {
@@ -2383,6 +2445,49 @@ impl App {
         if let Some(trace) = trace {
             trace.record("prepared_frame_lookup", &serde_json::json!({"candidate": next_frame.is_some()}));
         }
+        // Synchronous in-memory fast path for Kindle direct-write hits whose
+        // receipt generation (account) or file stat stamp (demo) is unchanged.
+        // Eliminates the Tokio worker spawn, compute semaphore, file re-hash,
+        // and wakeup-pipe round-trip while preserving full background recheck
+        // whenever any receipt/file changes or direct-write is inactive.
+        let fast_hit_valid = self.platform.supports_direct_reader_frame()
+            && !self.options.landscape
+            && next_frame.as_ref().is_some_and(|next| {
+                next.preparation == core.source_preparation(viewport)
+                    && next.key.target.matches(&core)
+                    && next.source_stamp.as_ref().is_some_and(|stamp| {
+                        source_stamp_valid(stamp, &files, core.index(), core.page_index())
+                    })
+            });
+        if fast_hit_valid {
+            let next = next_frame.expect("fast_hit_valid implies next_frame is Some");
+            if let Some(trace) = trace {
+                trace.mark("prepared_frame_hit");
+            }
+            if let Some(state) = self.reading.as_mut() {
+                state.render_cancelled = cancelled;
+                state.rendering = true;
+                state.rendering_version = Some(version);
+                state.rendering_viewport = Some(viewport);
+                state.render_again = false;
+                state.loading = true;
+                state.render_started = Some(Instant::now());
+                state.error = None;
+                state.missing_pages.clear();
+                state.performance_request = None;
+            }
+            self.apply_prepared_reader(
+                generation,
+                version,
+                trace,
+                Ok(PreparedReader {
+                    core: next.core,
+                    outcome: PreparedOutcome::Ready(next.frame),
+                    presented_proof: Some((next.proof, next.preparation, next.source_stamp)),
+                }),
+            );
+            return Ok(());
+        }
         if let Some(state) = self.reading.as_mut() {
             state.render_cancelled = cancelled.clone();
             state.rendering = true; state.rendering_version = Some(version);
@@ -2499,7 +2604,7 @@ impl App {
                                     && !state.presented_strip
                                     && state.presented_viewport.is_some()
                                     && state.presented_viewport == rendered_viewport
-                                    && let (Some(old_raster), Some(old_core), Some((old_proof, old_prep)), Some(new_core)) = (
+                                    && let (Some(old_raster), Some(old_core), Some((old_proof, old_prep, old_stamp)), Some(new_core)) = (
                                         state.page_raster.take(),
                                         state.presented_core.as_ref(),
                                         state.presented_proof.take(),
@@ -2527,6 +2632,7 @@ impl App {
                                         },
                                         proof: old_proof,
                                         preparation: old_prep,
+                                        source_stamp: old_stamp,
                                     };
                                     state.insert_prepared_cache(cached);
                                 }
@@ -3674,7 +3780,7 @@ fn prepare_reader_frame_profiled_mode(core: &mut ReaderCore, files: &ReaderFiles
 fn prepare_reader_frame_profiled_mode_with_proof(core: &mut ReaderCore, files: &ReaderFiles, viewport: Viewport,
     overview_size: (u32, u32), cancelled: &AtomicBool,
     mut profile: Option<&mut crate::reader::ReaderPreparationProfile>, defer_rgb: bool,
-) -> (Result<PreparedOutcome>, Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation)>) {
+) -> (Result<PreparedOutcome>, Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation, Option<SourceStamp>)>) {
     let (raw, proof) = match prepare_reader_raw_frame_with_proof(core, files, viewport, overview_size, cancelled, profile.as_deref_mut()) {
         Ok(value) => value,
         Err(error) => return (Err(error), None),
@@ -3685,12 +3791,13 @@ fn prepare_reader_frame_profiled_mode_with_proof(core: &mut ReaderCore, files: &
 fn prepare_reader_raw_frame_with_proof(core: &mut ReaderCore, files: &ReaderFiles, viewport: Viewport,
     overview_size: (u32, u32), cancelled: &AtomicBool,
     mut profile: Option<&mut crate::reader::ReaderPreparationProfile>,
-) -> Result<(RawOutcome, Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation)>)> {
+) -> Result<(RawOutcome, Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation, Option<SourceStamp>)>)> {
     let index = core.index();
     let primary_index = core.page_index();
     let spread = core.is_spread();
     let pair = if spread { core.spread_indices() } else { [Some(primary_index), None] };
     let preparation = core.source_preparation(viewport);
+    let receipt_gen_before = crate::store::page_receipt_generation();
     let mut sources = Vec::new();
     let mut missing = Vec::new();
     for position in pair.into_iter().flatten() {
@@ -3703,7 +3810,10 @@ fn prepare_reader_raw_frame_with_proof(core: &mut ReaderCore, files: &ReaderFile
     if cancelled.load(Ordering::Acquire) { return Ok((RawOutcome::Cancelled, None)); }
     if !missing.is_empty() { return Ok((RawOutcome::Missing(missing), None)); }
     let single_proof = (!spread && core.settings().mode == DisplayMode::Page && sources.len() == 1)
-        .then(|| (sources[0].1.proof().clone(), preparation));
+        .then(|| {
+            let stamp = capture_source_stamp(files, index, primary_index, receipt_gen_before);
+            (sources[0].1.proof().clone(), preparation, stamp)
+        });
     let raw = render_reader_sources(core, sources, viewport, overview_size, cancelled, profile)?;
     Ok((raw, single_proof))
 }
@@ -3784,12 +3894,14 @@ fn prepare_next_frame_mode(mut core: ReaderCore, key: NextFrameKey, files: &Read
     if cancelled.load(Ordering::Acquire) { return Ok(None); }
     let position = core.page_index();
     let preparation = core.source_preparation(key.viewport);
+    let receipt_gen_before = crate::store::page_receipt_generation();
     // This local-only lookup is also the existence check. A receipt lookup can
     // perform integrity work and therefore never belongs on the UI thread.
     let source = files.prepared_source_profiled(core.index(), position, None, preparation, cancelled, profile.as_deref_mut())?;
     if cancelled.load(Ordering::Acquire) { return Ok(None); }
     let Some(Some(source)) = source else { return Ok(None); };
     let proof = source.proof().clone();
+    let source_stamp = capture_source_stamp(files, core.index(), position, receipt_gen_before);
     let outcome = render_reader_sources(&mut core, vec![(position, source)], key.viewport,
         (1, 1), cancelled, profile.as_deref_mut())?;
     if cancelled.load(Ordering::Acquire) { return Ok(None); }
@@ -3808,7 +3920,7 @@ fn prepare_next_frame_mode(mut core: ReaderCore, key: NextFrameKey, files: &Read
     }
     let outcome = prepare_raw_outcome_mode(outcome, cancelled, profile, defer_rgb)?;
     let PreparedOutcome::Ready(frame) = outcome else { return Ok(None); };
-    let candidate = NextFrame { key, core, frame, proof, preparation };
+    let candidate = NextFrame { key, core, frame, proof, preparation, source_stamp };
     if candidate.retained_bytes() > NEXT_FRAME_BYTES { return Ok(None); }
     Ok(Some(candidate))
 }
@@ -3825,9 +3937,10 @@ fn reuse_next_frame_mode_with_proof(core: &mut ReaderCore, next: NextFrame, file
     viewport: Viewport, overview_size: (u32, u32), cancelled: &AtomicBool,
     mut profile: Option<&mut crate::reader::ReaderPreparationProfile>, trace: Option<Operation>,
     defer_rgb: bool,
-) -> (Result<PreparedOutcome>, Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation)>) {
+) -> (Result<PreparedOutcome>, Option<(crate::image_integrity::ValidatedImage, crate::reader::SourcePreparation, Option<SourceStamp>)>) {
     if cancelled.load(Ordering::Acquire) { return (Ok(PreparedOutcome::Cancelled), None); }
     let preparation = core.source_preparation(viewport);
+    let receipt_gen_before = crate::store::page_receipt_generation();
     let same_preparation = next.preparation == preparation
         && next.key.target.matches(core);
     let previous = same_preparation.then_some(&next.proof);
@@ -3842,8 +3955,9 @@ fn reuse_next_frame_mode_with_proof(core: &mut ReaderCore, next: NextFrame, file
             // Only a fresh read/hash and the resolver's current receipt/object
             // checks can authorize using the previously rendered pixels.
             if let Some(trace) = trace { trace.mark("prepared_frame_hit"); }
+            let stamp = capture_source_stamp(files, core.index(), core.page_index(), receipt_gen_before);
             *core = next.core;
-            (Ok(PreparedOutcome::Ready(next.frame)), Some((next.proof, next.preparation)))
+            (Ok(PreparedOutcome::Ready(next.frame)), Some((next.proof, next.preparation, stamp)))
         }
         Some(Some(source)) => {
             if let Some(trace) = trace { trace.mark("prepared_frame_source_changed"); }
@@ -3851,12 +3965,13 @@ fn reuse_next_frame_mode_with_proof(core: &mut ReaderCore, next: NextFrame, file
             drop(next);
             let proof = source.proof().clone();
             let position = core.page_index();
+            let stamp = capture_source_stamp(files, core.index(), position, receipt_gen_before);
             let raw = match render_reader_sources(core, vec![(position, source)], viewport,
                 overview_size, cancelled, profile.as_deref_mut()) {
                 Ok(raw) => raw,
                 Err(error) => return (Err(error), None),
             };
-            (prepare_raw_outcome_mode(raw, cancelled, profile, defer_rgb), Some((proof, preparation)))
+            (prepare_raw_outcome_mode(raw, cancelled, profile, defer_rgb), Some((proof, preparation, stamp)))
         }
         None => {
             if let Some(trace) = trace { trace.mark("prepared_frame_source_missing"); }

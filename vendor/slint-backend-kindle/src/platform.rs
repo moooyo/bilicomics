@@ -477,8 +477,12 @@ impl Platform for KindlePlatform {
             }
 
             let force_full = self.lifecycle.needs_full_redraw() || sleep_token.is_some();
+            // Nonblocking poll(0) touch priority check: if a finger tap arrived
+            // while wakeup closures ran, dispatch it ahead of maintenance timers
+            // or queued background repaints.
             let touch_ready = input_generation == self.lifecycle.input_generation()
-                && file_descriptors[0].revents & libc::POLLIN != 0;
+                && ((file_descriptors[0].revents & libc::POLLIN != 0)
+                    || (wakeup_ran && !force_full && fd_readable_nonblocking(touch_fd)));
             if !force_full && touch_ready {
                 last_interaction = Instant::now();
             }
@@ -980,6 +984,19 @@ impl Platform for KindlePlatform {
             None => Ok(()),
         }
     }
+}
+
+fn fd_readable_nonblocking(fd: libc::c_int) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid single-element pollfd struct for the duration of poll(2).
+    unsafe { libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & libc::POLLIN) != 0 }
 }
 
 fn binary_du_repaint_guard(
