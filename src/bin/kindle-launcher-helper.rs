@@ -41,13 +41,13 @@ fn run() -> Result<()> {
             println!("{record}");
             Ok(())
         }
-        [flag, home, data, cache] if flag == "--warm-app-cache" => {
-            let cached = bilicomics::app_cache::prepare_and_warm_cache(
+        [flag, home, data, cache, ready_file] if flag == "--warm-app-cache" => {
+            let _ = bilicomics::app_cache::prepare_and_warm_cache(
                 std::path::Path::new(home),
                 std::path::Path::new(data),
                 std::path::Path::new(cache),
+                Some(std::path::Path::new(ready_file)),
             )?;
-            println!("{}", cached.display());
             Ok(())
         }
         _ => bail!("Unsupported launcher helper arguments"),

@@ -346,11 +346,31 @@ fn non_resident_ranges(_path: &Path, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
     ranges.to_vec()
 }
 
-/// Mirror `bilicomics` and its bundled fonts into `cache_dir` when needed and
-/// warm hot executable pages + `state.sqlite3` + primary font headers into the
-/// Linux page cache. Returns the path of the cached executable on success.
 #[cfg(unix)]
-pub fn prepare_and_warm_cache(home_dir: &Path, data_dir: &Path, cache_dir: &Path) -> Result<PathBuf> {
+fn publish_ready_path(ready_file: &Path, cached_exe: &Path) -> Result<()> {
+    let mut pending = ready_file.as_os_str().to_os_string();
+    pending.push(".pending");
+    let pending = PathBuf::from(pending);
+    let mut content = cached_exe.to_string_lossy().into_owned();
+    content.push('\n');
+    fs::write(&pending, content.as_bytes())
+        .with_context(|| format!("Write cache readiness marker {}", pending.display()))?;
+    fs::rename(&pending, ready_file)
+        .with_context(|| format!("Publish cache readiness marker {}", ready_file.display()))?;
+    Ok(())
+}
+
+/// Mirror `bilicomics` and its bundled fonts into `cache_dir` when needed,
+/// atomically publish `ready_file` as soon as the ext3 mirror is ready so the
+/// launcher can `exec` immediately, and then asynchronously warm any cold
+/// executable/database/font pages into the Linux page cache.
+#[cfg(unix)]
+pub fn prepare_and_warm_cache(
+    home_dir: &Path,
+    data_dir: &Path,
+    cache_dir: &Path,
+    ready_file: Option<&Path>,
+) -> Result<PathBuf> {
     let src_exe = home_dir.join("app").join("bilicomics");
     let src_stamp = file_stamp(&src_exe)
         .with_context(|| format!("Source executable {} is missing", src_exe.display()))?;
@@ -397,6 +417,12 @@ pub fn prepare_and_warm_cache(home_dir: &Path, data_dir: &Path, cache_dir: &Path
         }
     }
 
+    // Publish readiness BEFORE cold-page readahead so `launch.sh` never blocks
+    // application `exec` on slow eMMC reads.
+    if let Some(ready) = ready_file {
+        publish_ready_path(ready, &cached_exe)?;
+    }
+
     let hot_path = cache_dir.join(HOT_PAGES_FILE);
     let ranges = fs::read(&hot_path)
         .ok()
@@ -428,30 +454,27 @@ pub fn prepare_and_warm_cache(home_dir: &Path, data_dir: &Path, cache_dir: &Path
         return Ok(cached_exe);
     }
 
+    // Warm sequentially on one thread (executable hot pages first, then SQLite,
+    // then primary fonts) to avoid two competing RT/0 streams thrashing Kindle's
+    // single-queue eMMC while the launcher and application run concurrently.
     set_rt_ioprio_best_effort();
-
-    let side_warmer = (!side_cold.is_empty()).then(|| {
-        std::thread::spawn(move || {
-            set_rt_ioprio_best_effort();
-            let mut buf = vec![0u8; PREAD_CHUNK_BYTES];
-            for (path, cold) in side_cold {
-                pread_ranges(&path, &cold, &mut buf);
-            }
-        })
-    });
-
+    let mut buf = vec![0u8; PREAD_CHUNK_BYTES];
     if !exe_cold.is_empty() {
-        let mut buf = vec![0u8; PREAD_CHUNK_BYTES];
         pread_ranges(&cached_exe, &exe_cold, &mut buf);
     }
-    if let Some(handle) = side_warmer {
-        let _ = handle.join();
+    for (path, cold) in side_cold {
+        pread_ranges(&path, &cold, &mut buf);
     }
     Ok(cached_exe)
 }
 
 #[cfg(not(unix))]
-pub fn prepare_and_warm_cache(_home_dir: &Path, _data_dir: &Path, _cache_dir: &Path) -> Result<PathBuf> {
+pub fn prepare_and_warm_cache(
+    _home_dir: &Path,
+    _data_dir: &Path,
+    _cache_dir: &Path,
+    _ready_file: Option<&Path>,
+) -> Result<PathBuf> {
     bail!("App cache warming is supported on Unix platforms only")
 }
 
@@ -612,8 +635,10 @@ mod tests {
         fs::write(home.join("assets/fonts/NotoSansCJKsc-Regular.otf"), b"font-bytes")?;
         fs::write(data.join("state.sqlite3"), b"sqlite-fixture")?;
 
-        let cached = prepare_and_warm_cache(&home, &data, &cache)?;
+        let ready = dir.path().join("app-cache-exe");
+        let cached = prepare_and_warm_cache(&home, &data, &cache, Some(&ready))?;
         assert_eq!(cached, cache.join("bilicomics"));
+        assert_eq!(fs::read_to_string(&ready)?.trim(), cached.to_string_lossy());
         assert_eq!(fs::read(&cached)?, exe_bytes);
         assert_eq!(fs::read(cache.join("fonts/NotoSansCJKsc-Regular.otf"))?, b"font-bytes");
 
@@ -621,14 +646,14 @@ mod tests {
         let stamp = file_stamp(&cached).unwrap();
         let hot = cache.join(HOT_PAGES_FILE);
         fs::write(&hot, encode_hot_pages(stamp, &[HotRun { offset: 0, len: 4096 }]))?;
-        let cached2 = prepare_and_warm_cache(&home, &data, &cache)?;
+        let cached2 = prepare_and_warm_cache(&home, &data, &cache, Some(&ready))?;
         assert_eq!(cached2, cached);
         assert!(hot.is_file());
 
         // Changing the source binary invalidates hot-pages.v1 and updates the cache.
         let updated = vec![0xCDu8; 68 * 1024];
         fs::write(home.join("app/bilicomics"), &updated)?;
-        let cached3 = prepare_and_warm_cache(&home, &data, &cache)?;
+        let cached3 = prepare_and_warm_cache(&home, &data, &cache, None)?;
         assert_eq!(fs::read(&cached3)?, updated);
         assert!(!hot.exists());
         Ok(())

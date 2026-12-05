@@ -1443,7 +1443,7 @@ cleanup() {
         exec 4>&-
     fi
     stop_logging
-    rm -f "$LOCK_DIR/power-events" "$LOCK_DIR/power-control" "$LOCK_DIR/application-exit" "$LOCK_DIR/application-exit.pending" "$LOCK_DIR/lifecycle-ready" "$LOCK_DIR/lifecycle-ready.pending" "$LOCK_DIR/lifecycle-request" "$LOCK_DIR/lifecycle-request.pending" "$LOCK_DIR/lifecycle-ack" "$LOCK_DIR/lifecycle-ack.pending" "$LOCK_DIR/sleep-cover-request" "$LOCK_DIR/sleep-cover-request.pending" "$LOCK_DIR/sleep-cover-ready" "$LOCK_DIR/sleep-cover-ready.pending" "$LOCK_DIR/native-epdc-mode" "$LOCK_DIR/native-epdc-mode.pending" "$LOCK_DIR/resume-native-epdc-mode" "$LOCK_DIR/resume-native-epdc-mode.pending" "$LOCK_DIR/native-portrait-orientation" "$LOCK_DIR/native-portrait-orientation.pending" "$LOCK_DIR/resume-native-portrait-orientation" "$LOCK_DIR/resume-native-portrait-orientation.pending" "$LOCK_DIR/native-output-capability" "$LOCK_DIR/native-output-capability.pending" "$LOCK_DIR/native-read-output" "$LOCK_DIR/app-cache-exe" "$LOCK_DIR/pid" "$LOCK_DIR/nonce" "$LOCK_DIR/generation"
+    rm -f "$LOCK_DIR/power-events" "$LOCK_DIR/power-control" "$LOCK_DIR/application-exit" "$LOCK_DIR/application-exit.pending" "$LOCK_DIR/lifecycle-ready" "$LOCK_DIR/lifecycle-ready.pending" "$LOCK_DIR/lifecycle-request" "$LOCK_DIR/lifecycle-request.pending" "$LOCK_DIR/lifecycle-ack" "$LOCK_DIR/lifecycle-ack.pending" "$LOCK_DIR/sleep-cover-request" "$LOCK_DIR/sleep-cover-request.pending" "$LOCK_DIR/sleep-cover-ready" "$LOCK_DIR/sleep-cover-ready.pending" "$LOCK_DIR/native-epdc-mode" "$LOCK_DIR/native-epdc-mode.pending" "$LOCK_DIR/resume-native-epdc-mode" "$LOCK_DIR/resume-native-epdc-mode.pending" "$LOCK_DIR/native-portrait-orientation" "$LOCK_DIR/native-portrait-orientation.pending" "$LOCK_DIR/resume-native-portrait-orientation" "$LOCK_DIR/resume-native-portrait-orientation.pending" "$LOCK_DIR/native-output-capability" "$LOCK_DIR/native-output-capability.pending" "$LOCK_DIR/native-read-output" "$LOCK_DIR/app-cache-exe" "$LOCK_DIR/app-cache-exe.pending" "$LOCK_DIR/pid" "$LOCK_DIR/nonce" "$LOCK_DIR/generation"
     rmdir "$LOCK_DIR" 2>/dev/null || :
     exit "$saved_status"
 }
@@ -1484,7 +1484,7 @@ elif [ "$BILICOMICS_HOME" = /mnt/us/bilicomics ] && [ -d /var/local ] && [ -w /v
     APP_CACHE_DIR=/var/local/bilicomics-app-cache
 fi
 if [ -n "$APP_CACHE_DIR" ]; then
-    "$APP_DIR/kindle-launcher-helper" --warm-app-cache "$BILICOMICS_HOME" "$DATA_DIR" "$APP_CACHE_DIR" >"$LOCK_DIR/app-cache-exe" 2>/dev/null 3>&- 4>&- &
+    "$APP_DIR/kindle-launcher-helper" --warm-app-cache "$BILICOMICS_HOME" "$DATA_DIR" "$APP_CACHE_DIR" "$LOCK_DIR/app-cache-exe" >/dev/null 2>&1 3>&- 4>&- &
     CACHE_WARM_PID=$!
 fi
 launch_observer
@@ -1596,8 +1596,14 @@ while IFS= read -r power_event <&3; do
                 [ "$SLEEP_REQUESTED" -eq 0 ] || fail 'Power state changed before native display takeover.'
                 take_display
                 if [ -n "$CACHE_WARM_PID" ]; then
-                    wait "$CACHE_WARM_PID" 2>/dev/null || :
-                    CACHE_WARM_PID=''
+                    # Wait only until the ext3 mirror path is atomically published
+                    # (typically already ready before take_display finishes). Never
+                    # block application exec on background cold-page readahead.
+                    cache_checks=5000
+                    while [ ! -f "$LOCK_DIR/app-cache-exe" ] && [ "$cache_checks" -gt 0 ] && kill -0 "$CACHE_WARM_PID" 2>/dev/null; do
+                        cache_checks=$((cache_checks - 1))
+                        usleep 2000 || break
+                    done
                 fi
                 APP_PHASE=running
                 run_application &
