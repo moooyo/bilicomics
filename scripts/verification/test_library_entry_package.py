@@ -38,6 +38,7 @@ from verify_package import (ALLOWED_FILES, EXECUTABLE_FILES, FIXED_TIMESTAMP,
 
 
 APPLICATION = "bilicomics/app/bilicomics"
+NATIVE_LAUNCHER = "bilicomics/app/bilicomics-launcher"
 LAUNCHER_HELPER = "bilicomics/app/kindle-launcher-helper"
 LAUNCHER = "bilicomics/launch.sh"
 LIBRARY_COMMAND = b"exec sh /mnt/us/bilicomics/launch.sh --library"
@@ -107,6 +108,7 @@ class LibraryPackageFixture(unittest.TestCase):
                         (self.source / LIBRARY_ENTRY_REFERENCE / name).read_bytes()
                         for name in LIBRARY_ENTRY_NOTICES}
         self.application_bytes = arm_header_fixture(b"Selected application fixture.\n")
+        self.native_launcher_bytes = arm_header_fixture(b"Selected native launcher fixture.\n")
         self.helper_bytes = arm_header_fixture(b"Selected launcher helper fixture.\n")
 
     def write_source(self, relative, content):
@@ -344,6 +346,7 @@ class LibraryFullPackageGuardTests(LibraryPackageFixture):
                 self.copy_source(reference + "/" + name)
             members.update({prefix + name: (self.source / reference / name).read_bytes() for name in notices})
         members[APPLICATION] = self.application_bytes
+        members[NATIVE_LAUNCHER] = self.native_launcher_bytes
         members[LAUNCHER_HELPER] = self.helper_bytes
         members["bilicomics/data/device-allowlist"] = b"# No approved runtime pair.\n"
         return members
@@ -428,6 +431,7 @@ class LibraryEntryRebundleTests(LibraryPackageFixture):
     def base_members(self, names=LEGACY_ALLOWED_FILES):
         members = {name: ("Retained fixture: " + name + "\n").encode("utf-8") for name in names}
         members[APPLICATION] = self.application_bytes
+        members[NATIVE_LAUNCHER] = self.native_launcher_bytes
         members[LAUNCHER_HELPER] = self.helper_bytes
         members["bilicomics/data/device-profile"] = b"scribe\n"
         members["bilicomics/data/device-allowlist"] = b"# No accepted firmware in a development bundle.\n"

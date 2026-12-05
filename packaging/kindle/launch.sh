@@ -7,6 +7,14 @@ umask 077
 
 BILICOMICS_HOME=${BILICOMICS_HOME:-/mnt/us/bilicomics}
 APP_DIR=$BILICOMICS_HOME/app
+if [ "${BILICOMICS_LAUNCHER_MODE:-native}" != shell ]; then
+    if [ "$APP_DIR" = /mnt/us/bilicomics/app ] && [ "${BILICOMICS_VAR_LOCAL_CACHE:-1}" != 0 ] &&
+        [ -x /var/local/bilicomics-app-cache/bilicomics-launcher ] && [ ! -L /var/local/bilicomics-app-cache/bilicomics-launcher ]; then
+        exec /var/local/bilicomics-app-cache/bilicomics-launcher "$@"
+    elif [ -x "$APP_DIR/bilicomics-launcher" ] && [ ! -L "$APP_DIR/bilicomics-launcher" ]; then
+        exec "$APP_DIR/bilicomics-launcher" "$@"
+    fi
+fi
 DATA_DIR=$BILICOMICS_HOME/data
 PROFILE_FILE=$DATA_DIR/device-profile
 ALLOWLIST_FILE=$DATA_DIR/device-allowlist

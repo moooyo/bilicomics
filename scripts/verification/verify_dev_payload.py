@@ -26,7 +26,11 @@ from verify_package import (
 LAUNCHER = "bilicomics/launch.sh"
 ALLOWLIST = "bilicomics/data/device-allowlist"
 PROFILE = "bilicomics/data/device-profile"
-BINARIES = {"bilicomics/app/bilicomics", "bilicomics/app/kindle-launcher-helper"}
+BINARIES = {
+    "bilicomics/app/bilicomics",
+    "bilicomics/app/bilicomics-launcher",
+    "bilicomics/app/kindle-launcher-helper",
+}
 SCRIPTS = {LAUNCHER, LIBRARY_DOCUMENT}
 TEMPLATES = SCRIPTS | {ALLOWLIST, PROFILE, LIBRARY_COVER}
 CHUNK_SIZE = 1024 * 1024

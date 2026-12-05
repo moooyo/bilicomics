@@ -67,6 +67,7 @@ LEGACY_ALLOWED_FILES = frozenset({
     "README.md",
     "THIRD_PARTY_NOTICES.md",
     "bilicomics/app/bilicomics",
+    "bilicomics/app/bilicomics-launcher",
     "bilicomics/app/kindle-launcher-helper",
     "bilicomics/launch.sh",
     "bilicomics/data/device-allowlist",
@@ -137,6 +138,7 @@ ALLOWED_FILES = LEGACY_ALLOWED_FILES | {LIBRARY_DOCUMENT, LIBRARY_COVER} | {
     LIBRARY_ENTRY_PREFIX + name for name in LIBRARY_ENTRY_NOTICES
 }
 EXECUTABLE_FILES = {"bilicomics/app/bilicomics",
+                    "bilicomics/app/bilicomics-launcher",
                     "bilicomics/app/kindle-launcher-helper",
                     "bilicomics/launch.sh", LIBRARY_DOCUMENT}
 FIXED_TIMESTAMP = (1980, 1, 1, 0, 0, 0)

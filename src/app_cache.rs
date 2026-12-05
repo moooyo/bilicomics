@@ -390,6 +390,21 @@ pub fn prepare_and_warm_cache(
         let _ = fs::remove_file(cache_dir.join(HOT_PAGES_FILE));
     }
 
+    // Mirror launcher helper and static native launcher into ext3 cache too so
+    // cold launches avoid FUSE `/mnt/us` exec latency on every startup binary.
+    for helper_name in ["bilicomics-launcher", "kindle-launcher-helper"] {
+        let src_aux = home_dir.join("app").join(helper_name);
+        if let Some(aux_stamp) = file_stamp(&src_aux) {
+            let dst_aux = cache_dir.join(helper_name);
+            if file_stamp(&dst_aux) != Some(aux_stamp) {
+                let free = available_space_bytes(cache_dir).unwrap_or(0);
+                if free >= aux_stamp.size.saturating_add(MIN_CACHE_FREE_BYTES) {
+                    let _ = copy_file_preserving_stamp(&src_aux, &dst_aux, aux_stamp, 0o755);
+                }
+            }
+        }
+    }
+
     // Mirror bundled external fonts into ext3 cache so first-Shelf CJK glyph
     // faults stay off `/mnt/us` FUSE.
     let src_fonts = home_dir.join("assets").join("fonts");
