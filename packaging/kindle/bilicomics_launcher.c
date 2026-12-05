@@ -19,8 +19,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -860,10 +862,296 @@ static bool launch_observer(struct launcher *st) {
     return true;
 }
 
+#define HOT_HEADER_BYTES 36U
+#define HOT_RUN_BYTES 12U
+#define HOT_MAX_RUNS 4096U
+#define HOT_MAX_BYTES (12ULL * 1024ULL * 1024ULL)
+#define HOT_FALLBACK_BYTES (4ULL * 1024ULL * 1024ULL)
+#define HOT_SQLITE_BYTES (4ULL * 1024ULL * 1024ULL)
+#define HOT_MERGE_GAP (32ULL * 1024ULL)
+#define HOT_PREAD_CHUNK (512U * 1024U)
+#define IOPRIO_WHO_PROCESS 1L
+#define IOPRIO_PRIO_RT0 (1L << 13)
+#define IOPRIO_PRIO_BE4 ((2L << 13) | 4L)
+
+struct hot_range {
+    uint64_t off;
+    uint64_t len;
+};
+
+static uint32_t rd_le32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t rd_le64(const unsigned char *p) {
+    return (uint64_t)rd_le32(p) | ((uint64_t)rd_le32(p + 4) << 32);
+}
+
+static void set_ioprio_pid(pid_t pid, long prio) {
+#ifdef SYS_ioprio_set
+    (void)syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, (long)pid, prio);
+#else
+    (void)pid; (void)prio;
+#endif
+}
+
+static bool stamp_matches_file(const char *src, const char *dst) {
+    struct stat a, b;
+    if (stat(src, &a) != 0 || !S_ISREG(a.st_mode)) return false;
+    if (lstat(dst, &b) != 0 || !S_ISREG(b.st_mode)) return false;
+    return a.st_size == b.st_size && a.st_mtim.tv_sec == b.st_mtim.tv_sec &&
+           a.st_mtim.tv_nsec == b.st_mtim.tv_nsec;
+}
+
+static bool cache_mirror_is_current(const struct launcher *st) {
+    char src[PATH_MAX], dst[PATH_MAX];
+    if (!join_path(src, st->app_dir, "bilicomics") ||
+        !join_path(dst, st->cache_dir, "bilicomics") ||
+        !stamp_matches_file(src, dst) || access(dst, X_OK) != 0) {
+        return false;
+    }
+    const char *aux[] = { "bilicomics-launcher", "kindle-launcher-helper" };
+    for (size_t i = 0; i < 2; i++) {
+        if (join_path(src, st->app_dir, aux[i]) && is_regular_no_symlink(src)) {
+            if (!join_path(dst, st->cache_dir, aux[i]) || !stamp_matches_file(src, dst)) {
+                return false;
+            }
+        }
+    }
+    char src_fonts[PATH_MAX], dst_fonts[PATH_MAX];
+    if (join_path(src_fonts, st->home_dir, "assets/fonts") && is_dir_no_symlink(src_fonts)) {
+        if (!join_path(dst_fonts, st->cache_dir, "fonts") || !is_dir_no_symlink(dst_fonts)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Return true if at least one page in [off, off+len) is NOT resident in page cache. */
+static bool range_has_cold_pages(int fd, uint64_t file_len, uint64_t off, uint64_t len, long page_sz) {
+    if (off >= file_len || len == 0 || page_sz <= 0) return false;
+    uint64_t end = off + len;
+    if (end > file_len) end = file_len;
+    uint64_t mask = ~((uint64_t)page_sz - 1ULL);
+    uint64_t mstart = off & mask;
+    size_t mlen = (size_t)(end - mstart);
+    void *ptr = mmap(NULL, mlen, PROT_READ, MAP_PRIVATE, fd, (off_t)mstart);
+    if (ptr == MAP_FAILED) return true;
+    size_t npages = (mlen + (size_t)page_sz - 1U) / (size_t)page_sz;
+    unsigned char *vec = (unsigned char *)malloc(npages);
+    if (!vec) {
+        munmap(ptr, mlen);
+        return true;
+    }
+    bool cold = true;
+    if (mincore(ptr, mlen, vec) == 0) {
+        cold = false;
+        for (size_t i = 0; i < npages; i++) {
+            if ((vec[i] & 1U) == 0) {
+                cold = true;
+                break;
+            }
+        }
+    }
+    free(vec);
+    munmap(ptr, mlen);
+    return cold;
+}
+
+static void pread_file_range(int fd, uint64_t off, uint64_t len, unsigned char *buf, size_t cap) {
+    uint64_t pos = off, rem = len;
+    while (rem > 0) {
+        size_t chunk = rem > (uint64_t)cap ? cap : (size_t)rem;
+        ssize_t n = pread(fd, buf, chunk, (off_t)pos);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        pos += (uint64_t)n;
+        rem -= (uint64_t)n;
+    }
+}
+
+static size_t load_and_merge_hot_pages(const char *hot_path, const struct stat *exe_st,
+                                       struct hot_range *out, size_t out_cap) {
+    int fd = open(hot_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat hst;
+    if (fstat(fd, &hst) != 0 || !S_ISREG(hst.st_mode) ||
+        hst.st_size < (off_t)HOT_HEADER_BYTES ||
+        hst.st_size > (off_t)(HOT_HEADER_BYTES + HOT_MAX_RUNS * HOT_RUN_BYTES)) {
+        close(fd);
+        return 0;
+    }
+    size_t flen = (size_t)hst.st_size;
+    unsigned char *raw = (unsigned char *)malloc(flen);
+    if (!raw) { close(fd); return 0; }
+    size_t got = 0;
+    while (got < flen) {
+        ssize_t r = read(fd, raw + got, flen - got);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            free(raw); close(fd); return 0;
+        }
+        got += (size_t)r;
+    }
+    close(fd);
+
+    if (memcmp(raw, "BHOT0001", 8) != 0) { free(raw); return 0; }
+    uint64_t fsize = rd_le64(raw + 8);
+    int64_t m_sec = (int64_t)rd_le64(raw + 16);
+    int64_t m_nsec = (int64_t)rd_le64(raw + 24);
+    uint32_t count = rd_le32(raw + 32);
+    if (fsize != (uint64_t)exe_st->st_size ||
+        m_sec != (int64_t)exe_st->st_mtim.tv_sec ||
+        m_nsec != (int64_t)exe_st->st_mtim.tv_nsec ||
+        count == 0 || count > HOT_MAX_RUNS ||
+        flen != HOT_HEADER_BYTES + (size_t)count * HOT_RUN_BYTES) {
+        free(raw);
+        return 0;
+    }
+
+    /* Decode runs and dynamically coalesce <= 32 KiB gaps up to 12 MiB total. */
+    size_t merged = 0;
+    uint64_t budget = HOT_MAX_BYTES;
+    const unsigned char *p = raw + HOT_HEADER_BYTES;
+    for (uint32_t i = 0; i < count && budget > 0; i++, p += HOT_RUN_BYTES) {
+        uint64_t roff = rd_le64(p);
+        uint64_t rlen = (uint64_t)rd_le32(p + 8);
+        if (rlen == 0 || roff >= fsize) continue;
+        if (roff + rlen > fsize) rlen = fsize - roff;
+        if (merged > 0) {
+            uint64_t last_end = out[merged - 1].off + out[merged - 1].len;
+            if (roff >= out[merged - 1].off && roff <= last_end + HOT_MERGE_GAP) {
+                uint64_t new_end = roff + rlen;
+                if (new_end > last_end) {
+                    uint64_t delta = new_end - last_end;
+                    if (delta > budget) delta = budget;
+                    out[merged - 1].len += delta;
+                    budget -= delta;
+                }
+                continue;
+            }
+        }
+        if (merged >= out_cap) break;
+        if (rlen > budget) rlen = budget;
+        out[merged].off = roff;
+        out[merged].len = rlen;
+        merged++;
+        budget -= rlen;
+    }
+    free(raw);
+    return merged;
+}
+
+static void run_native_prefetch_child(const struct launcher *st) {
+    long page_sz = sysconf(_SC_PAGESIZE);
+    if (page_sz <= 0) page_sz = 4096;
+
+    char db_path[PATH_MAX], exe_path[PATH_MAX], hot_path[PATH_MAX];
+    bool have_db = join_path(db_path, st->data_dir, "state.sqlite3");
+    bool have_exe = join_path(exe_path, st->cache_dir, "bilicomics") &&
+                    join_path(hot_path, st->cache_dir, "hot-pages.v1");
+
+    int db_fd = -1;
+    uint64_t db_read_len = 0;
+    bool db_cold = false;
+    if (have_db) {
+        db_fd = open(db_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (db_fd >= 0) {
+            struct stat dst;
+            if (fstat(db_fd, &dst) == 0 && S_ISREG(dst.st_mode) && dst.st_size > 0) {
+                db_read_len = (uint64_t)dst.st_size;
+                if (db_read_len > HOT_SQLITE_BYTES) db_read_len = HOT_SQLITE_BYTES;
+                db_cold = range_has_cold_pages(db_fd, (uint64_t)dst.st_size, 0, db_read_len, page_sz);
+            }
+        }
+    }
+
+    int exe_fd = -1;
+    struct stat est;
+    struct hot_range *ranges = NULL;
+    size_t n_ranges = 0;
+    bool exe_cold = false;
+    if (have_exe) {
+        exe_fd = open(exe_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (exe_fd >= 0 && fstat(exe_fd, &est) == 0 && S_ISREG(est.st_mode) && est.st_size > 0) {
+            ranges = (struct hot_range *)malloc(HOT_MAX_RUNS * sizeof(struct hot_range));
+            if (ranges) {
+                n_ranges = load_and_merge_hot_pages(hot_path, &est, ranges, HOT_MAX_RUNS);
+                if (n_ranges == 0) {
+                    ranges[0].off = 0;
+                    ranges[0].len = (uint64_t)est.st_size < HOT_FALLBACK_BYTES
+                                        ? (uint64_t)est.st_size : HOT_FALLBACK_BYTES;
+                    n_ranges = 1;
+                }
+                for (size_t i = 0; i < n_ranges; i++) {
+                    if (range_has_cold_pages(exe_fd, (uint64_t)est.st_size,
+                                             ranges[i].off, ranges[i].len, page_sz)) {
+                        exe_cold = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!db_cold && !exe_cold) {
+        if (db_fd >= 0) close(db_fd);
+        if (exe_fd >= 0) close(exe_fd);
+        free(ranges);
+        _exit(0);
+    }
+
+    /* Use RT/0 sequential 512 KiB bursts while the launcher sets up the display;
+     * parent demotes us to BE/4 immediately before execing `bilicomics`. */
+    set_ioprio_pid(0, IOPRIO_PRIO_RT0);
+    unsigned char *buf = (unsigned char *)malloc(HOT_PREAD_CHUNK);
+    if (buf) {
+        if (db_cold && db_fd >= 0 && db_read_len > 0) {
+            pread_file_range(db_fd, 0, db_read_len, buf, HOT_PREAD_CHUNK);
+        }
+        if (exe_cold && exe_fd >= 0 && ranges) {
+            for (size_t i = 0; i < n_ranges; i++) {
+                if (range_has_cold_pages(exe_fd, (uint64_t)est.st_size,
+                                         ranges[i].off, ranges[i].len, page_sz)) {
+                    pread_file_range(exe_fd, ranges[i].off, ranges[i].len, buf, HOT_PREAD_CHUNK);
+                }
+            }
+        }
+        free(buf);
+    }
+    if (db_fd >= 0) close(db_fd);
+    if (exe_fd >= 0) close(exe_fd);
+    free(ranges);
+    _exit(0);
+}
+
 static void launch_cache_warmer(struct launcher *st) {
     if (!st->cache_dir[0]) return;
     char ready_path[PATH_MAX];
     if (!join_path(ready_path, st->lock_dir, "app-cache-exe")) return;
+
+    /* Fast path: when ext3 mirror is already up-to-date, publish readiness
+     * immediately in-process and run sequential cold-page prefetch directly in
+     * C without cold-loading the 486 KiB Rust helper binary. */
+    if (cache_mirror_is_current(st)) {
+        char cached_exe[PATH_MAX], line[PATH_MAX + 2];
+        if (join_path(cached_exe, st->cache_dir, "bilicomics") &&
+            snprintf(line, sizeof(line), "%s\n", cached_exe) < (int)sizeof(line)) {
+            write_file_atomic(st->lock_dir, "app-cache-exe", line);
+        }
+        pid_t pid = fork();
+        if (pid == 0) {
+            (void)setpriority(PRIO_PROCESS, 0, 0);
+            run_native_prefetch_child(st);
+        } else if (pid > 0) {
+            st->cache_warm_pid = pid;
+        }
+        return;
+    }
+
     pid_t pid = fork();
     if (pid < 0) return;
     if (pid == 0) {
@@ -1049,6 +1337,12 @@ static bool launch_application(struct launcher *st) {
             strcpy(exec_bin, expected_exe);
             using_cache = true;
         }
+    }
+
+    /* Demote any still-running background prefetcher from RT/0 to BE/4 right
+     * before execing `bilicomics` so it never starves foreground demand faults. */
+    if (st->cache_warm_pid > 0) {
+        set_ioprio_pid(st->cache_warm_pid, IOPRIO_PRIO_BE4);
     }
 
     pid_t pid = fork();

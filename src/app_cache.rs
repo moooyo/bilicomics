@@ -18,10 +18,11 @@ const HOT_MAGIC: &[u8; 8] = b"BHOT0001";
 const HOT_HEADER_BYTES: usize = 8 + 8 + 8 + 8 + 4;
 const HOT_RUN_BYTES: usize = 8 + 4;
 const MAX_HOT_RUNS: usize = 4096;
-const MAX_HOT_BYTES: u64 = 6 * 1024 * 1024;
+const MAX_HOT_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_COLD_RESIDENT_PAGES: usize = 3072; // 12 MiB; reject warm/post-copy page cache
 const FALLBACK_WARM_BYTES: u64 = 4 * 1024 * 1024;
 const SQLITE_WARM_BYTES: u64 = 4 * 1024 * 1024;
-const PREAD_CHUNK_BYTES: usize = 256 * 1024;
+const PREAD_CHUNK_BYTES: usize = 512 * 1024;
 const MERGE_GAP_BYTES: u64 = 32 * 1024;
 const MIN_CACHE_FREE_BYTES: u64 = 64 * 1024 * 1024;
 const HOT_PAGES_FILE: &str = "hot-pages.v1";
@@ -465,16 +466,15 @@ pub fn prepare_and_warm_cache(
         return Ok(cached_exe);
     }
 
-    // Warm sequentially on one thread (executable hot pages first, then SQLite,
-    // then primary fonts) to avoid two competing RT/0 streams thrashing Kindle's
-    // single-queue eMMC while the launcher and application run concurrently.
+    // Warm sequentially on one thread (`state.sqlite3` first so metadata is
+    // immediately hot, then executable hot pages in ascending order).
     set_rt_ioprio_best_effort();
     let mut buf = vec![0u8; PREAD_CHUNK_BYTES];
-    if !exe_cold.is_empty() {
-        pread_ranges(&cached_exe, &exe_cold, &mut buf);
-    }
     for (path, cold) in side_cold {
         pread_ranges(&path, &cold, &mut buf);
+    }
+    if !exe_cold.is_empty() {
+        pread_ranges(&cached_exe, &exe_cold, &mut buf);
     }
     Ok(cached_exe)
 }
@@ -508,6 +508,69 @@ pub fn record_hot_pages_async() {
 }
 
 #[cfg(target_os = "linux")]
+struct SampledMapping {
+    is_exec: bool,
+    file_offset: u64,
+    resident: Vec<u8>,
+}
+
+/// Select bounded hot runs from sampled executable mappings, prioritizing
+/// executable (`r-xp` / `.text`) segments ahead of read-only (`r--p` / `.rodata`)
+/// segments so low-address `.rodata` can never crowd out `.text`, and sorting
+/// the final runs in ascending file-offset order for forward sequential `pread`.
+#[cfg(target_os = "linux")]
+fn select_prioritized_runs(
+    mappings: &[SampledMapping],
+    page_size: usize,
+    exe_size: u64,
+    max_bytes: u64,
+) -> Option<Vec<HotRun>> {
+    let total_resident_pages: usize = mappings
+        .iter()
+        .map(|m| m.resident.iter().filter(|&&flag| (flag & 1) != 0).count())
+        .sum();
+    if total_resident_pages == 0 || total_resident_pages > MAX_COLD_RESIDENT_PAGES {
+        return None;
+    }
+
+    let mut order: Vec<usize> = (0..mappings.len()).collect();
+    order.sort_by_key(|&i| (!mappings[i].is_exec, mappings[i].file_offset));
+
+    let mut runs = Vec::new();
+    let mut total_bytes = 0u64;
+    for idx in order {
+        let mapping = &mappings[idx];
+        let mut run_start: Option<u64> = None;
+        let mut run_len = 0u64;
+        for (page_idx, &flag) in mapping.resident.iter().enumerate() {
+            let page_off = mapping.file_offset.saturating_add((page_idx * page_size) as u64);
+            if (flag & 1) != 0 && page_off < exe_size {
+                if run_start.is_none() {
+                    run_start = Some(page_off);
+                    run_len = page_size as u64;
+                } else {
+                    run_len = run_len.saturating_add(page_size as u64);
+                }
+            } else if let Some(off) = run_start.take() {
+                push_bounded_run(&mut runs, &mut total_bytes, off, run_len, exe_size, max_bytes);
+                run_len = 0;
+            }
+        }
+        if let Some(off) = run_start.take() {
+            push_bounded_run(&mut runs, &mut total_bytes, off, run_len, exe_size, max_bytes);
+        }
+        if total_bytes >= max_bytes || runs.len() >= MAX_HOT_RUNS {
+            break;
+        }
+    }
+    if runs.is_empty() {
+        return None;
+    }
+    runs.sort_by_key(|run| run.offset);
+    Some(runs)
+}
+
+#[cfg(target_os = "linux")]
 fn record_hot_pages_in(cache_dir: &Path) -> Result<usize> {
     let exe = fs::canonicalize(std::env::current_exe()?)?;
     let expected = fs::canonicalize(cache_dir.join("bilicomics"))?;
@@ -515,14 +578,24 @@ fn record_hot_pages_in(cache_dir: &Path) -> Result<usize> {
         return Ok(0);
     }
     let Some(stamp) = file_stamp(&exe) else { return Ok(0); };
+    let final_path = cache_dir.join(HOT_PAGES_FILE);
+    // Cold-boot gate: never overwrite an already valid cold-boot recording on
+    // subsequent warm launches (which would pollute it with warm page cache).
+    if fs::read(&final_path)
+        .ok()
+        .and_then(|bytes| decode_hot_pages(&bytes, stamp))
+        .is_some()
+    {
+        return Ok(0);
+    }
+
     let exe_str = exe.to_string_lossy();
     let maps = fs::read_to_string("/proc/self/maps")?;
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     ensure!(page_size > 0, "Invalid system page size");
     let page_size = page_size as usize;
 
-    let mut runs = Vec::new();
-    let mut total_bytes = 0u64;
+    let mut mappings = Vec::new();
     for line in maps.lines() {
         let mut fields = line.split_whitespace();
         let (Some(range), Some(perms), Some(offset_hex), _, _) = (
@@ -550,35 +623,18 @@ fn record_hot_pages_in(cache_dir: &Path) -> Result<usize> {
         if rc != 0 {
             continue;
         }
-        let mut run_start: Option<u64> = None;
-        let mut run_len = 0u64;
-        for (page_idx, &flag) in resident.iter().enumerate() {
-            let page_off = file_offset.saturating_add((page_idx * page_size) as u64);
-            if (flag & 1) != 0 && page_off < stamp.size {
-                if run_start.is_none() {
-                    run_start = Some(page_off);
-                    run_len = page_size as u64;
-                } else {
-                    run_len = run_len.saturating_add(page_size as u64);
-                }
-            } else if let Some(off) = run_start.take() {
-                push_bounded_run(&mut runs, &mut total_bytes, off, run_len, stamp.size);
-                run_len = 0;
-            }
-        }
-        if let Some(off) = run_start.take() {
-            push_bounded_run(&mut runs, &mut total_bytes, off, run_len, stamp.size);
-        }
-        if total_bytes >= MAX_HOT_BYTES || runs.len() >= MAX_HOT_RUNS {
-            break;
-        }
+        mappings.push(SampledMapping {
+            is_exec: perms.as_bytes().get(2) == Some(&b'x'),
+            file_offset,
+            resident,
+        });
     }
-    if runs.is_empty() {
+
+    let Some(runs) = select_prioritized_runs(&mappings, page_size, stamp.size, MAX_HOT_BYTES) else {
         return Ok(0);
-    }
+    };
     let encoded = encode_hot_pages(stamp, &runs);
     let pending = cache_dir.join("hot-pages.v1.pending");
-    let final_path = cache_dir.join(HOT_PAGES_FILE);
     fs::write(&pending, &encoded)?;
     fs::rename(&pending, &final_path)?;
     Ok(runs.len())
@@ -591,11 +647,12 @@ fn push_bounded_run(
     offset: u64,
     len: u64,
     exe_size: u64,
+    max_bytes: u64,
 ) {
-    if runs.len() >= MAX_HOT_RUNS || *total_bytes >= MAX_HOT_BYTES || offset >= exe_size {
+    if runs.len() >= MAX_HOT_RUNS || *total_bytes >= max_bytes || offset >= exe_size {
         return;
     }
-    let clamped = len.min(exe_size - offset).min(MAX_HOT_BYTES - *total_bytes);
+    let clamped = len.min(exe_size - offset).min(max_bytes - *total_bytes);
     if let Ok(len32) = u32::try_from(clamped) && len32 > 0 {
         runs.push(HotRun { offset, len: len32 });
         *total_bytes += u64::from(len32);
@@ -696,5 +753,33 @@ mod tests {
             assert!(len > 0);
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn select_prioritized_runs_keeps_exec_text_ahead_of_low_rodata_and_rejects_warm_cache() {
+        // Simulate lld ARMv7 layout: low-address .rodata (10 pages) + higher-address .text (4 pages).
+        // With an 8-page budget, all 4 .text pages must be kept first, followed by 4 .rodata pages,
+        // and final output must be sorted ascending by file offset.
+        let mappings = vec![
+            SampledMapping { is_exec: false, file_offset: 0, resident: vec![1u8; 10] },
+            SampledMapping { is_exec: true, file_offset: 100 * 4096, resident: vec![1u8; 4] },
+        ];
+        let runs = select_prioritized_runs(&mappings, 4096, 200 * 4096, 8 * 4096).expect("cold runs");
+        assert_eq!(
+            runs,
+            vec![
+                HotRun { offset: 0, len: 4 * 4096 },
+                HotRun { offset: 100 * 4096, len: 4 * 4096 },
+            ]
+        );
+
+        // Warm cache exceeding MAX_COLD_RESIDENT_PAGES must be rejected.
+        let warm = vec![SampledMapping {
+            is_exec: false,
+            file_offset: 0,
+            resident: vec![1u8; MAX_COLD_RESIDENT_PAGES + 1],
+        }];
+        assert!(select_prioritized_runs(&warm, 4096, 20 * 1024 * 1024, MAX_HOT_BYTES).is_none());
     }
 }

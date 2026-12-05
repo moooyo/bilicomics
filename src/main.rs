@@ -1101,7 +1101,8 @@ fn run(arguments: Arguments) -> Result<()> {
                                     schedule_deferred_full_fonts(&handle, ui.as_weak());
                                 }
                                 handle.spawn(async {
-                                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                                    // Record Frame #1 cold residency BEFORE deferred full-Noto loading runs.
+                                    tokio::time::sleep(Duration::from_millis(150)).await;
                                     bilicomics::app_cache::record_hot_pages_async();
                                 });
                             }
@@ -1405,7 +1406,7 @@ fn run(arguments: Arguments) -> Result<()> {
                             schedule_deferred_full_fonts(&handle, ui.as_weak());
                         }
                         handle.spawn(async {
-                            tokio::time::sleep(Duration::from_millis(1200)).await;
+                            tokio::time::sleep(Duration::from_millis(150)).await;
                             bilicomics::app_cache::record_hot_pages_async();
                         });
                         let _ = tick_platform.request_refresh(RefreshReason::EnterScreen);
