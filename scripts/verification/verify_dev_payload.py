@@ -22,6 +22,11 @@ from verify_package import (
     library_cover_has_expected_format, require,
 )
 
+_KIT_TOOLS = Path(__file__).resolve().parents[2] / "third_party" / "kindle-dev-kit" / "tools"
+if str(_KIT_TOOLS) not in sys.path:
+    sys.path.insert(0, str(_KIT_TOOLS))
+from byte_verified_zip import collect_staging_files, verify_zip_against_staging
+
 
 LAUNCHER = "bilicomics/launch.sh"
 ALLOWLIST = "bilicomics/data/device-allowlist"
@@ -61,6 +66,7 @@ SOURCE_FILES = {
         "vendor/zune-jpeg/patches/0001-strict-entropy-completeness.patch",
 }
 NOTICE_DIRS = {
+    "kindle-dev-kit": "third_party/kindle-dev-kit",
     "backend": "vendor/slint-backend-kindle",
     "fonts": "assets/fonts",
     "pinyin": "assets/pinyin",
@@ -221,11 +227,23 @@ def verify_payload(archive_path, app_root, staging, release_dir):
     app_root, staging, release_dir = map(input_directory, (app_root, staging, release_dir))
     version = verify_version(app_root, archive_path)
     staged = staged_files(staging)
+    expected_order = collect_staging_files(
+        staging,
+        allowed_paths=set(ALLOWED_FILES),
+        forbidden_dir_names=(),
+    )
+    verify_zip_against_staging(
+        archive_path,
+        staging,
+        expected_paths=expected_order,
+        allowed_paths=set(ALLOWED_FILES),
+        forbidden_dir_names=(),
+    )
     members = []
     elf = {}
     with zipfile.ZipFile(archive_path) as archive:
         infos = archive.infolist()
-        require([info.orig_filename for info in infos] == sorted(ALLOWED_FILES),
+        require([info.orig_filename for info in infos] == expected_order,
                 "The ZIP has duplicate, missing, unexpected, or out-of-order package members")
         require(not archive.comment, "Unexpected ZIP archive comment")
         for info in infos:

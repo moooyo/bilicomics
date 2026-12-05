@@ -73,6 +73,8 @@ LEGACY_ALLOWED_FILES = frozenset({
     "bilicomics/data/device-allowlist",
     "bilicomics/data/device-profile",
     "notices/Cargo.lock",
+    "notices/kindle-dev-kit/LICENSE",
+    "notices/kindle-dev-kit/THIRD_PARTY_NOTICES.md",
     "notices/backend/LICENSE-MIT",
     "notices/backend/LICENSE-APACHE",
     "notices/backend/UPSTREAM_REVISION",

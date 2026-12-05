@@ -38,9 +38,12 @@ cargo zigbuild --locked --offline --release --target armv7-unknown-linux-musleab
     cat artifacts/verification/kindle-build.log; exit 1;
 }
 zig cc -target arm-linux-musleabihf -Os -static -Wall -Wextra -Werror \
-    -o "$RELEASE/bilicomics-launcher" packaging/kindle/bilicomics_launcher.c
+    -I third_party/kindle-dev-kit/c/hot_pages \
+    -o "$RELEASE/bilicomics-launcher" \
+    packaging/kindle/bilicomics_launcher.c \
+    third_party/kindle-dev-kit/c/hot_pages/kindle_hot_pages.c
 mkdir -p "$STAGING/bilicomics/app" "$STAGING/bilicomics/assets/fonts" "$STAGING/bilicomics/assets/demo/covers" "$STAGING/bilicomics/assets/demo/pages" "$STAGING/bilicomics/data" "$STAGING/documents"
-mkdir -p "$STAGING/notices/backend" "$STAGING/notices/fonts" "$STAGING/notices/pinyin" "$STAGING/notices/protocol"
+mkdir -p "$STAGING/notices/kindle-dev-kit" "$STAGING/notices/backend" "$STAGING/notices/fonts" "$STAGING/notices/pinyin" "$STAGING/notices/protocol"
 mkdir -p "$STAGING/notices/jpeg"
 mkdir -p "$STAGING/notices/image-triangle"
 mkdir -p "$STAGING/notices/spatial-dither"
@@ -65,6 +68,7 @@ printf '%s\n' pw5 > "$STAGING/bilicomics/data/device-profile"
 cp packaging/kindle/README.md "$STAGING/README.md"
 cp THIRD_PARTY_NOTICES.md "$STAGING/THIRD_PARTY_NOTICES.md"
 cp Cargo.lock "$STAGING/notices/Cargo.lock"
+cp third_party/kindle-dev-kit/LICENSE third_party/kindle-dev-kit/THIRD_PARTY_NOTICES.md "$STAGING/notices/kindle-dev-kit/"
 cp vendor/slint-backend-kindle/LICENSE-MIT vendor/slint-backend-kindle/LICENSE-APACHE \
     vendor/slint-backend-kindle/UPSTREAM_REVISION vendor/slint-backend-kindle/PATCHES.md "$STAGING/notices/backend/"
 cp assets/fonts/OFL.txt assets/fonts/NotoSansCJK-LICENSE.txt assets/fonts/NotoSerifCJK-LICENSE.txt assets/fonts/NOTICES.txt "$STAGING/notices/fonts/"
@@ -92,43 +96,48 @@ cp docs/research/aidoku-startup-sequence-20261117/LICENSE.AIDOKU \
 cp docs/research/aidoku-native-library-entry-20261117/LICENSE.AIDOKU \
     docs/research/aidoku-native-library-entry-20261117/README.md \
     docs/research/aidoku-native-library-entry-20261117/UPSTREAM_FILES.json "$STAGING/notices/aidoku-native-library-entry/"
+find "$STAGING" -type f -exec chmod 644 {} +
 chmod 755 "$STAGING/bilicomics/app/bilicomics" "$STAGING/bilicomics/app/bilicomics-launcher" "$STAGING/bilicomics/app/kindle-launcher-helper" "$STAGING/bilicomics/launch.sh" \
     "$STAGING/documents/bilicomics.sh"
 PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGING" "$ARCHIVE" "$MODE" <<'PY'
 import json
 import pathlib
 import sys
-import zipfile
 
 sys.path.insert(0, "scripts/verification")
-from verify_package import ALLOWED_FILES, FIXED_TIMESTAMP
+sys.path.insert(0, "third_party/kindle-dev-kit/tools")
+from byte_verified_zip import build_deterministic_zip
+from verify_package import ALLOWED_FILES, EXECUTABLE_FILES, FIXED_TIMESTAMP
 
 root = pathlib.Path(sys.argv[1])
 output = pathlib.Path(sys.argv[2])
 write_manifest = sys.argv[3] == "manifest"
+
+for relative in ("bilicomics/launch.sh", "documents/bilicomics.sh"):
+    path = root / relative
+    data = path.read_bytes().replace(b"\r\n", b"\n")
+    if not data.startswith(b"#!/bin/sh\n") or not data.endswith(b"\n") or b"\r" in data or b"\0" in data:
+        raise RuntimeError(f"Invalid POSIX shell package input: {relative}")
+    path.write_bytes(data)
+
+members = build_deterministic_zip(
+    root,
+    output,
+    executable_paths=EXECUTABLE_FILES,
+    executable_suffixes=(),
+    allowed_paths=set(ALLOWED_FILES),
+    forbidden_dir_names=(),
+    date_time=FIXED_TIMESTAMP,
+)
 if write_manifest:
     import hashlib
     manifest = []
-
-with zipfile.ZipFile(output, "w" if write_manifest else "x", zipfile.ZIP_DEFLATED) as archive:
-    for relative in sorted(ALLOWED_FILES):
-        path = root / relative
-        if not path.is_file() or path.is_symlink():
-            raise RuntimeError(f"Missing or unsafe package input: {relative}")
-        path.resolve().relative_to(root.resolve())
-        data = path.read_bytes()
-        if relative in ("bilicomics/launch.sh", "documents/bilicomics.sh"):
-            data = data.replace(b"\r\n", b"\n")
-            if not data.startswith(b"#!/bin/sh\n") or not data.endswith(b"\n") or b"\r" in data or b"\0" in data:
-                raise RuntimeError(f"Invalid POSIX shell package input: {relative}")
-        info = zipfile.ZipInfo(relative, date_time=FIXED_TIMESTAMP)
-        info.compress_type = zipfile.ZIP_DEFLATED
-        info.external_attr = (path.stat().st_mode & 0xFFFF) << 16
-        archive.writestr(info, data)
-        if write_manifest:
-            manifest.append({"path": relative, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-if write_manifest:
-    output.with_suffix(".manifest.json").write_text(json.dumps({"development_candidate": True, "device_verified": False, "files": manifest}, indent=2) + "\n")
+    for relative in members:
+        data = (root / relative).read_bytes()
+        manifest.append({"path": relative, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    output.with_suffix(".manifest.json").write_text(
+        json.dumps({"development_candidate": True, "device_verified": False, "files": manifest}, indent=2) + "\n"
+    )
 PY
 if [ "$MODE" = byte-verified ]; then
     python3 -B scripts/verification/verify_dev_payload.py --archive "$ARCHIVE" \

@@ -19,14 +19,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "kindle_hot_pages.h"
 
 #define LOCK_DIR_DEFAULT "/tmp/bilicomics-launcher.lock"
 #define MAX_PAUSED_WM 32
@@ -175,13 +175,6 @@ static bool write_all(int fd, const void *buf, size_t len) {
 static bool is_regular_no_symlink(const char *path) {
     struct stat st;
     return lstat(path, &st) == 0 && S_ISREG(st.st_mode);
-}
-
-/* Match POSIX `[ -x ]` stat-bit check so Kindle's `fuse.fsp` (`/mnt/us`) does
- * not falsely fail preflight when `access(..., X_OK)` returns EACCES. */
-static bool is_executable_file(const char *path) {
-    struct stat st;
-    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111) != 0;
 }
 
 static bool is_dir_no_symlink(const char *path) {
@@ -514,10 +507,10 @@ static void run_preflight(struct launcher *st) {
     strcpy(st->lock_dir, lock_env);
 
     char exe_path[PATH_MAX], helper_path[PATH_MAX], profile_path[PATH_MAX], allow_path[PATH_MAX];
-    if (!join_path(exe_path, st->app_dir, "bilicomics") || !is_executable_file(exe_path)) {
+    if (!join_path(exe_path, st->app_dir, "bilicomics") || !kindle_hp_is_fuse_executable(exe_path)) {
         fail_msg("The application executable is missing.");
     }
-    if (!join_path(helper_path, st->app_dir, "kindle-launcher-helper") || !is_executable_file(helper_path)) {
+    if (!join_path(helper_path, st->app_dir, "kindle-launcher-helper") || !kindle_hp_is_fuse_executable(helper_path)) {
         fail_msg("The launcher helper executable is missing.");
     }
     if (!join_path(profile_path, st->data_dir, "device-profile") ||
@@ -869,45 +862,17 @@ static bool launch_observer(struct launcher *st) {
     return true;
 }
 
-#define HOT_HEADER_BYTES 36U
-#define HOT_RUN_BYTES 12U
-#define HOT_MAX_RUNS 4096U
-#define HOT_MAX_BYTES (12ULL * 1024ULL * 1024ULL)
 #define HOT_FALLBACK_BYTES (4ULL * 1024ULL * 1024ULL)
 #define HOT_SQLITE_BYTES (4ULL * 1024ULL * 1024ULL)
-#define HOT_MERGE_GAP (32ULL * 1024ULL)
-#define HOT_PREAD_CHUNK (512U * 1024U)
-#define IOPRIO_WHO_PROCESS 1L
-#define IOPRIO_PRIO_RT0 (1L << 13)
-#define IOPRIO_PRIO_BE4 ((2L << 13) | 4L)
-
-struct hot_range {
-    uint64_t off;
-    uint64_t len;
-};
-
-static uint32_t rd_le32(const unsigned char *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static uint64_t rd_le64(const unsigned char *p) {
-    return (uint64_t)rd_le32(p) | ((uint64_t)rd_le32(p + 4) << 32);
-}
-
-static void set_ioprio_pid(pid_t pid, long prio) {
-#ifdef SYS_ioprio_set
-    (void)syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, (long)pid, prio);
-#else
-    (void)pid; (void)prio;
-#endif
-}
+#define HOT_HELPER_BYTES (4ULL * 1024ULL * 1024ULL)
 
 static bool stamp_matches_file(const char *src, const char *dst) {
-    struct stat a, b;
-    if (stat(src, &a) != 0 || !S_ISREG(a.st_mode)) return false;
-    if (lstat(dst, &b) != 0 || !S_ISREG(b.st_mode)) return false;
-    return a.st_size == b.st_size && a.st_mtim.tv_sec == b.st_mtim.tv_sec &&
-           a.st_mtim.tv_nsec == b.st_mtim.tv_nsec;
+    struct stat lst;
+    struct kindle_hp_stamp a, b;
+    if (lstat(dst, &lst) != 0 || !S_ISREG(lst.st_mode)) return false;
+    return kindle_hp_stat_file(src, &a) &&
+           kindle_hp_stat_file(dst, &b) &&
+           kindle_hp_stamp_matches(&a, &b, true);
 }
 
 static bool cache_mirror_is_current(const struct launcher *st) {
@@ -934,204 +899,71 @@ static bool cache_mirror_is_current(const struct launcher *st) {
     return true;
 }
 
-/* Return true if at least one page in [off, off+len) is NOT resident in page cache. */
-static bool range_has_cold_pages(int fd, uint64_t file_len, uint64_t off, uint64_t len, long page_sz) {
-    if (off >= file_len || len == 0 || page_sz <= 0) return false;
-    uint64_t end = off + len;
-    if (end > file_len) end = file_len;
-    uint64_t mask = ~((uint64_t)page_sz - 1ULL);
-    uint64_t mstart = off & mask;
-    size_t mlen = (size_t)(end - mstart);
-    void *ptr = mmap(NULL, mlen, PROT_READ, MAP_PRIVATE, fd, (off_t)mstart);
-    if (ptr == MAP_FAILED) return true;
-    size_t npages = (mlen + (size_t)page_sz - 1U) / (size_t)page_sz;
-    unsigned char *vec = (unsigned char *)malloc(npages);
-    if (!vec) {
-        munmap(ptr, mlen);
-        return true;
-    }
-    bool cold = true;
-    if (mincore(ptr, mlen, vec) == 0) {
-        cold = false;
-        for (size_t i = 0; i < npages; i++) {
-            if ((vec[i] & 1U) == 0) {
-                cold = true;
-                break;
-            }
-        }
-    }
-    free(vec);
-    munmap(ptr, mlen);
-    return cold;
-}
-
-static void pread_file_range(int fd, uint64_t off, uint64_t len, unsigned char *buf, size_t cap) {
-    uint64_t pos = off, rem = len;
-    while (rem > 0) {
-        size_t chunk = rem > (uint64_t)cap ? cap : (size_t)rem;
-        ssize_t n = pread(fd, buf, chunk, (off_t)pos);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (n == 0) break;
-        pos += (uint64_t)n;
-        rem -= (uint64_t)n;
-    }
-}
-
-static size_t load_and_merge_hot_pages(const char *hot_path, const struct stat *exe_st,
-                                       struct hot_range *out, size_t out_cap) {
-    int fd = open(hot_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return 0;
-    struct stat hst;
-    if (fstat(fd, &hst) != 0 || !S_ISREG(hst.st_mode) ||
-        hst.st_size < (off_t)HOT_HEADER_BYTES ||
-        hst.st_size > (off_t)(HOT_HEADER_BYTES + HOT_MAX_RUNS * HOT_RUN_BYTES)) {
-        close(fd);
-        return 0;
-    }
-    size_t flen = (size_t)hst.st_size;
-    unsigned char *raw = (unsigned char *)malloc(flen);
-    if (!raw) { close(fd); return 0; }
-    size_t got = 0;
-    while (got < flen) {
-        ssize_t r = read(fd, raw + got, flen - got);
-        if (r <= 0) {
-            if (r < 0 && errno == EINTR) continue;
-            free(raw); close(fd); return 0;
-        }
-        got += (size_t)r;
-    }
-    close(fd);
-
-    if (memcmp(raw, "BHOT0001", 8) != 0) { free(raw); return 0; }
-    uint64_t fsize = rd_le64(raw + 8);
-    int64_t m_sec = (int64_t)rd_le64(raw + 16);
-    int64_t m_nsec = (int64_t)rd_le64(raw + 24);
-    uint32_t count = rd_le32(raw + 32);
-    if (fsize != (uint64_t)exe_st->st_size ||
-        m_sec != (int64_t)exe_st->st_mtim.tv_sec ||
-        m_nsec != (int64_t)exe_st->st_mtim.tv_nsec ||
-        count == 0 || count > HOT_MAX_RUNS ||
-        flen != HOT_HEADER_BYTES + (size_t)count * HOT_RUN_BYTES) {
-        free(raw);
-        return 0;
-    }
-
-    /* Decode runs and dynamically coalesce <= 32 KiB gaps up to 12 MiB total. */
-    size_t merged = 0;
-    uint64_t budget = HOT_MAX_BYTES;
-    const unsigned char *p = raw + HOT_HEADER_BYTES;
-    for (uint32_t i = 0; i < count && budget > 0; i++, p += HOT_RUN_BYTES) {
-        uint64_t roff = rd_le64(p);
-        uint64_t rlen = (uint64_t)rd_le32(p + 8);
-        if (rlen == 0 || roff >= fsize) continue;
-        if (roff + rlen > fsize) rlen = fsize - roff;
-        if (merged > 0) {
-            uint64_t last_end = out[merged - 1].off + out[merged - 1].len;
-            if (roff >= out[merged - 1].off && roff <= last_end + HOT_MERGE_GAP) {
-                uint64_t new_end = roff + rlen;
-                if (new_end > last_end) {
-                    uint64_t delta = new_end - last_end;
-                    if (delta > budget) delta = budget;
-                    out[merged - 1].len += delta;
-                    budget -= delta;
-                }
-                continue;
-            }
-        }
-        if (merged >= out_cap) break;
-        if (rlen > budget) rlen = budget;
-        out[merged].off = roff;
-        out[merged].len = rlen;
-        merged++;
-        budget -= rlen;
-    }
-    free(raw);
-    return merged;
-}
-
 static void run_native_prefetch_child(const struct launcher *st) {
-    long page_sz = sysconf(_SC_PAGESIZE);
-    if (page_sz <= 0) page_sz = 4096;
+    /* Stay in Best-Effort (BE/4) so nice -5 helper (--serve-logs / --relay-power-events)
+     * and foreground bilicomics (both CFQ BE/2) always preempt background readahead
+     * while idle eMMC windows still run full 512 KiB sequential bursts. */
+    kindle_hp_set_ioprio(KINDLE_HP_IOPRIO_BE4);
 
-    char db_path[PATH_MAX], exe_path[PATH_MAX], hot_path[PATH_MAX];
-    bool have_db = join_path(db_path, st->data_dir, "state.sqlite3");
-    bool have_exe = join_path(exe_path, st->cache_dir, "bilicomics") &&
-                    join_path(hot_path, st->cache_dir, "hot-pages.v1");
-
-    int db_fd = -1;
-    uint64_t db_read_len = 0;
-    bool db_cold = false;
-    if (have_db) {
-        db_fd = open(db_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (db_fd >= 0) {
-            struct stat dst;
-            if (fstat(db_fd, &dst) == 0 && S_ISREG(dst.st_mode) && dst.st_size > 0) {
-                db_read_len = (uint64_t)dst.st_size;
-                if (db_read_len > HOT_SQLITE_BYTES) db_read_len = HOT_SQLITE_BYTES;
-                db_cold = range_has_cold_pages(db_fd, (uint64_t)dst.st_size, 0, db_read_len, page_sz);
-            }
-        }
+    /* 1. Warm the helper binary first so --serve-logs and --relay-power-events
+     *    stop faulting randomly on cold start. */
+    if (st->helper_bin[0]) {
+        (void)kindle_hp_prefetch_prefix(
+            st->helper_bin, HOT_HELPER_BYTES, KINDLE_HP_DEFAULT_CHUNK_BYTES, true);
     }
 
-    int exe_fd = -1;
-    struct stat est;
-    struct hot_range *ranges = NULL;
-    size_t n_ranges = 0;
-    bool exe_cold = false;
-    if (have_exe) {
-        exe_fd = open(exe_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (exe_fd >= 0 && fstat(exe_fd, &est) == 0 && S_ISREG(est.st_mode) && est.st_size > 0) {
-            ranges = (struct hot_range *)malloc(HOT_MAX_RUNS * sizeof(struct hot_range));
-            if (ranges) {
-                n_ranges = load_and_merge_hot_pages(hot_path, &est, ranges, HOT_MAX_RUNS);
-                if (n_ranges == 0) {
-                    ranges[0].off = 0;
-                    ranges[0].len = (uint64_t)est.st_size < HOT_FALLBACK_BYTES
-                                        ? (uint64_t)est.st_size : HOT_FALLBACK_BYTES;
-                    n_ranges = 1;
+    /* 2. Warm SQLite state database so shelf metadata reads hit RAM. */
+    char db_path[PATH_MAX];
+    if (join_path(db_path, st->data_dir, "state.sqlite3")) {
+        (void)kindle_hp_prefetch_prefix(
+            db_path, HOT_SQLITE_BYTES, KINDLE_HP_DEFAULT_CHUNK_BYTES, true);
+    }
+
+    /* 3. Warm recorded KHOT0001 hot pages (or 4 MiB prefix fallback) of bilicomics. */
+    char exe_path[PATH_MAX], hot_path[PATH_MAX];
+    if (join_path(exe_path, st->cache_dir, "bilicomics") &&
+        join_path(hot_path, st->cache_dir, "hot-pages.v1")) {
+        struct kindle_hp_stamp exe_stamp;
+        if (kindle_hp_stat_file(exe_path, &exe_stamp) && exe_stamp.size > 0) {
+            struct kindle_hp_run *runs = (struct kindle_hp_run *)malloc(
+                KINDLE_HP_MAX_RUNS * sizeof(struct kindle_hp_run));
+            struct kindle_hp_run *cold = (struct kindle_hp_run *)malloc(
+                KINDLE_HP_MAX_RUNS * sizeof(struct kindle_hp_run));
+            if (runs && cold) {
+                size_t n_runs = 0;
+                if (kindle_hp_load_file(hot_path, &exe_stamp, true, NULL,
+                                        runs, KINDLE_HP_MAX_RUNS, &n_runs) &&
+                    n_runs > 0) {
+                    n_runs = kindle_hp_coalesce_runs(
+                        runs, n_runs,
+                        KINDLE_HP_DEFAULT_COALESCE_GAP,
+                        KINDLE_HP_DEFAULT_MAX_BYTES);
+                } else {
+                    uint64_t fb = exe_stamp.size < HOT_FALLBACK_BYTES
+                                      ? exe_stamp.size
+                                      : HOT_FALLBACK_BYTES;
+                    runs[0].offset = 0;
+                    runs[0].len = (uint32_t)fb;
+                    n_runs = (fb > 0) ? 1U : 0U;
                 }
-                for (size_t i = 0; i < n_ranges; i++) {
-                    if (range_has_cold_pages(exe_fd, (uint64_t)est.st_size,
-                                             ranges[i].off, ranges[i].len, page_sz)) {
-                        exe_cold = true;
-                        break;
+                if (n_runs > 0) {
+                    size_t n_cold = kindle_hp_filter_non_resident(
+                        exe_path, runs, n_runs, cold, KINDLE_HP_MAX_RUNS);
+                    if (n_cold > 0) {
+                        n_cold = kindle_hp_coalesce_runs(
+                            cold, n_cold,
+                            KINDLE_HP_DEFAULT_COALESCE_GAP,
+                            KINDLE_HP_DEFAULT_MAX_BYTES);
+                        (void)kindle_hp_pread_runs(
+                            exe_path, cold, n_cold,
+                            KINDLE_HP_DEFAULT_CHUNK_BYTES);
                     }
                 }
             }
+            free(cold);
+            free(runs);
         }
     }
-
-    if (!db_cold && !exe_cold) {
-        if (db_fd >= 0) close(db_fd);
-        if (exe_fd >= 0) close(exe_fd);
-        free(ranges);
-        _exit(0);
-    }
-
-    /* Use RT/0 sequential 512 KiB bursts while the launcher sets up the display;
-     * parent demotes us to BE/4 immediately before execing `bilicomics`. */
-    set_ioprio_pid(0, IOPRIO_PRIO_RT0);
-    unsigned char *buf = (unsigned char *)malloc(HOT_PREAD_CHUNK);
-    if (buf) {
-        if (db_cold && db_fd >= 0 && db_read_len > 0) {
-            pread_file_range(db_fd, 0, db_read_len, buf, HOT_PREAD_CHUNK);
-        }
-        if (exe_cold && exe_fd >= 0 && ranges) {
-            for (size_t i = 0; i < n_ranges; i++) {
-                if (range_has_cold_pages(exe_fd, (uint64_t)est.st_size,
-                                         ranges[i].off, ranges[i].len, page_sz)) {
-                    pread_file_range(exe_fd, ranges[i].off, ranges[i].len, buf, HOT_PREAD_CHUNK);
-                }
-            }
-        }
-        free(buf);
-    }
-    if (db_fd >= 0) close(db_fd);
-    if (exe_fd >= 0) close(exe_fd);
-    free(ranges);
     _exit(0);
 }
 
@@ -1344,12 +1176,6 @@ static bool launch_application(struct launcher *st) {
             strcpy(exec_bin, expected_exe);
             using_cache = true;
         }
-    }
-
-    /* Demote any still-running background prefetcher from RT/0 to BE/4 right
-     * before execing `bilicomics` so it never starves foreground demand faults. */
-    if (st->cache_warm_pid > 0) {
-        set_ioprio_pid(st->cache_warm_pid, IOPRIO_PRIO_BE4);
     }
 
     pid_t pid = fork();
@@ -1767,8 +1593,8 @@ static int run_detached(struct launcher *st) {
     }
 
     resolve_cache_and_helper(st);
-    launch_cache_warmer(st);
     if (!launch_observer(st) || !launch_log_sinks(st)) cleanup_all(st, 1);
+    launch_cache_warmer(st);
     if (!wait_logs_and_observer(st, true)) {
         fprintf(stderr, "bilicomics: Startup logging or power event subscription did not complete.\n");
         cleanup_all(st, 1);

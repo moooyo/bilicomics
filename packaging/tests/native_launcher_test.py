@@ -12,6 +12,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER_SRC = ROOT / "packaging" / "kindle" / "bilicomics_launcher.c"
+HOT_PAGES_DIR = ROOT / "third_party" / "kindle-dev-kit" / "c" / "hot_pages"
+HOT_PAGES_SRC = HOT_PAGES_DIR / "kindle_hot_pages.c"
 
 FAKE_HELPER = r'''#!/usr/bin/env python3
 import os, select, signal, sys, time
@@ -140,7 +142,12 @@ class NativeLauncherTests(unittest.TestCase):
         if not cc:
             raise RuntimeError("No C compiler available")
         subprocess.run(
-            [cc, "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(cls.binary), str(LAUNCHER_SRC)],
+            [
+                cc, "-O2", "-Wall", "-Wextra", "-Werror",
+                "-I", str(HOT_PAGES_DIR),
+                "-o", str(cls.binary),
+                str(LAUNCHER_SRC), str(HOT_PAGES_SRC),
+            ],
             check=True,
         )
 
