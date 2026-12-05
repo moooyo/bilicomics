@@ -624,9 +624,6 @@ fn run(arguments: Arguments) -> Result<()> {
         lifecycle
             .set_output_inverted(mode.inverted())
             .context("Configure native startup output compensation")?;
-        if !arguments.demo && arguments.capture_startup.is_none() {
-            lifecycle.enable_fast_initial_startup_du();
-        }
         platform.set_refresh_sink(Arc::new(platform::KindleRefreshSink::new(
             backend.refresh_handle(),
         )))?;
@@ -954,6 +951,139 @@ fn run(arguments: Arguments) -> Result<()> {
     let mut last_checkpoint_trace = None::<serde_json::Value>;
     let mut performance_first_driver = true;
     let mut performance_gate = None::<&'static str>;
+
+    // Direct-Shelf fast path: on ordinary native Kindle launches, background
+    // primary-font mmap and SQLite metadata preparation are already running.
+    // Wait up to a brief 150 ms budget before showing the window; if both
+    // finish and the launch targets Shelf, attach and commit Shelf immediately
+    // so the very first frame drawn is the real Shelf (skipping the loading
+    // screen draw and its EPDC update wait). Any slower startup falls straight
+    // through to the existing visible loading screen with buffered progress.
+    if overlap_startup_preparation
+        && !arguments.demo
+        && arguments.capture_startup.is_none()
+        && startup_delay == 0
+        && arguments.prepared_handoff_trace.is_none()
+    {
+        let direct_deadline = Instant::now() + Duration::from_millis(150);
+        while failed_at.is_none() && (!fonts_registered || prepared.is_none()) {
+            let Some(remaining) = direct_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match startup_receiver.recv_timeout(remaining) {
+                Ok(StartupEvent::Font(value, moment)) => {
+                    if let Err(error) = fonts.accept(value) {
+                        failures.borrow_mut().push(format!("Prepare fonts failed: {error:#}"));
+                        ui.global::<ShellModel>().set_startup_error(true);
+                        failed_at = Some(Instant::now());
+                        break;
+                    }
+                    record_startup_stage(startup_trace.as_deref(), "font_decoded", moment, None);
+                    while !fonts_registered && fonts.can_register_next() && failed_at.is_none() {
+                        let phase = startup_profile::span("font_registration");
+                        let registration = fonts.register_next();
+                        startup_profile::finish(phase, if registration.is_ok() { "ok" } else { "error" });
+                        match registration {
+                            Ok(done) => {
+                                fonts_registered = done;
+                                record_startup_stage(startup_trace.as_deref(), "font_registered",
+                                    trace_moment(), Some(fonts.registered_count()));
+                                if done {
+                                    let phase = startup_profile::span("font_finish");
+                                    let finished = fonts.finish(&ui);
+                                    startup_profile::finish(phase, if finished.is_ok() { "ok" } else { "error" });
+                                    if let Err(error) = finished {
+                                        failures.borrow_mut().push(format!("Register fonts failed: {error:#}"));
+                                        ui.global::<ShellModel>().set_startup_error(true);
+                                        failed_at = Some(Instant::now());
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                failures.borrow_mut().push(format!("Register fonts failed: {error:#}"));
+                                ui.global::<ShellModel>().set_startup_error(true);
+                                failed_at = Some(Instant::now());
+                            }
+                        }
+                    }
+                }
+                Ok(StartupEvent::State(value, moment)) => {
+                    startup_profile::mark("state_received");
+                    prepared = Some(value);
+                    record_startup_stage(startup_trace.as_deref(), "state_prepared", moment, None);
+                }
+                Ok(StartupEvent::Stage(stage, moment)) => {
+                    record_startup_stage(startup_trace.as_deref(), stage, moment, None);
+                }
+                Ok(StartupEvent::Failed(error)) => {
+                    cancelled.store(true, Ordering::Release);
+                    prepared = None;
+                    fonts = Fonts::default();
+                    failures.borrow_mut().push(format!("Application preparation failed: {error}"));
+                    ui.global::<ShellModel>().set_startup_error(true);
+                    failed_at = Some(Instant::now());
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if failed_at.is_none()
+            && fonts_registered
+            && prepared.as_ref().is_some_and(PreparedApp::starts_on_shelf)
+        {
+            if let Some(prepared_app) = prepared.take() {
+                let phase = startup_profile::span("app_attach");
+                let attachment = App::attach_prepared(&ui, prepared_app, platform.clone(), handle.clone());
+                startup_profile::finish(phase, if attachment.is_ok() { "ok" } else { "error" });
+                match attachment {
+                    Ok(application) => {
+                        let job_wake = wake.clone();
+                        application.borrow().set_runtime_wakeup(Arc::new(move || job_wake.request()));
+                        *control.application.borrow_mut() = Some(application.clone());
+                        startup_profile::mark("app_attached");
+                        record_startup_stage(startup_trace.as_deref(), "application_attached", trace_moment(), None);
+                        match application.borrow_mut().advance_startup_to_completion() {
+                            Ok(true) => {
+                                ui.global::<ShellModel>().set_booting(false);
+                                startup_ui_turn.yield_now();
+                                #[cfg(all(feature = "kindle", target_os = "linux"))]
+                                { shelf_startup = true; }
+                                startup_profile::mark("ui_ready");
+                                bilicomics::performance::startup("ui_ready", &serde_json::json!({"direct_shelf": true}));
+                                ready_at = Some(Instant::now());
+                                let _ = platform.request_refresh(RefreshReason::EnterScreen);
+                                handle.spawn(async {
+                                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                                    bilicomics::app_cache::record_hot_pages_async();
+                                });
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                failures.borrow_mut().push(format!("Initialize application views failed: {error:#}"));
+                                ui.global::<ShellModel>().set_startup_error(true);
+                                failed_at = Some(Instant::now());
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        failures.borrow_mut().push(format!("Attach application failed: {error:#}"));
+                        ui.global::<ShellModel>().set_startup_error(true);
+                        failed_at = Some(Instant::now());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "kindle", target_os = "linux"))]
+    if let Some(backend) = native_backend.as_ref()
+        && !arguments.demo
+        && arguments.capture_startup.is_none()
+        && ui.global::<ShellModel>().get_booting()
+    {
+        backend.lifecycle_handle().enable_fast_initial_startup_du();
+    }
+
     let driver = Rc::new(RefCell::new(move |source: &'static str| {
             // A pending cover must reach its checked full-frame completion
             // before the suspended gate skips ordinary application work.
@@ -1187,6 +1317,10 @@ fn run(arguments: Arguments) -> Result<()> {
                         record_performance_gate(&mut performance_gate, "ready");
                         bilicomics::performance::startup("ui_ready", &());
                         ready_at = Some(Instant::now());
+                        handle.spawn(async {
+                            tokio::time::sleep(Duration::from_millis(1200)).await;
+                            bilicomics::app_cache::record_hot_pages_async();
+                        });
                         let _ = tick_platform.request_refresh(RefreshReason::EnterScreen);
                         #[cfg(all(feature = "kindle", target_os = "linux"))]
                         if let Some(backend) = native_backend.as_ref()

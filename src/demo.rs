@@ -355,6 +355,12 @@ fn resolve_demo_root() -> Result<PathBuf> {
             return Ok(dir);
         }
     }
+    if let Some(home_dir) = std::env::var_os("BILICOMICS_HOME").filter(|v| !v.is_empty()) {
+        let staged = PathBuf::from(home_dir).join("assets").join("demo");
+        if staged.join("catalog.json").is_file() {
+            return Ok(staged);
+        }
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(app_dir) = exe.parent()
         && let Some(home_dir) = app_dir.parent()

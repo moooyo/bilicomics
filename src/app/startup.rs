@@ -25,6 +25,16 @@ pub struct PreparedApp {
     resume_comic: Option<String>,
 }
 
+impl PreparedApp {
+    pub fn starts_on_shelf(&self) -> bool {
+        startup_screen(
+            &self.options.initial_screen,
+            &self.preferences,
+            self.resume_comic.is_some(),
+        ) == "shelf"
+    }
+}
+
 /// Background-owned metadata with startup cover pixel preparation still pending.
 pub struct PreparedAppMetadata {
     prepared: PreparedApp,

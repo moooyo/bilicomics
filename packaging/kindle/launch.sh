@@ -219,6 +219,8 @@ mkdir "$LOCK_DIR" 2>/dev/null || fail 'Another launcher owns the display lock.'
 printf '%s\n' "$$" >"$LOCK_DIR/pid"
 
 APP_RUNNER_PID=''
+CACHE_WARM_PID=''
+APP_CACHE_DIR=''
 APP_GENERATION=1
 APP_PHASE=none
 APP_STATUS=0
@@ -900,6 +902,15 @@ run_application() {
         fi
     }
     trap stop_runner HUP INT TERM
+    if [ -n "$APP_CACHE_DIR" ] && [ -f "$LOCK_DIR/app-cache-exe" ] && [ ! -L "$LOCK_DIR/app-cache-exe" ]; then
+        IFS= read -r cached_exec <"$LOCK_DIR/app-cache-exe" 2>/dev/null || cached_exec=''
+        if [ "$cached_exec" = "$APP_CACHE_DIR/bilicomics" ] && [ -x "$cached_exec" ] && [ ! -L "$cached_exec" ]; then
+            APP_DIR=$APP_CACHE_DIR
+            BILICOMICS_APP_CACHE_DIR=$APP_CACHE_DIR
+            BILICOMICS_FONT_CACHE_DIR=$APP_CACHE_DIR/fonts
+            export BILICOMICS_APP_CACHE_DIR BILICOMICS_FONT_CACHE_DIR
+        fi
+    fi
     BILICOMICS_LIFECYCLE_DIR=$LOCK_DIR BILICOMICS_LAUNCH_GENERATION=$APP_GENERATION BILICOMICS_LAUNCH_TOKEN=$LAUNCH_TOKEN "$APP_DIR/bilicomics" --kindle --device "$PROFILE" --data-dir "$DATA_DIR" >&6 2>&1 3>&- 4>&- 5>&- 6>&- &
     runner_child=$!
     printf '%s\n' "$runner_child" >"$LOCK_DIR/application-pid.pending"
@@ -1378,6 +1389,11 @@ cleanup() {
     printf '%s:%s\n' "$APP_GENERATION" "$LAUNCH_TOKEN" >"$LOCK_DIR/log-stopping" 2>/dev/null || :
     stop_native_notice
     stop_native_read
+    if [ -n "$CACHE_WARM_PID" ]; then
+        kill -KILL "$CACHE_WARM_PID" 2>/dev/null || :
+        wait "$CACHE_WARM_PID" 2>/dev/null || :
+        CACHE_WARM_PID=''
+    fi
     stop_wake_probe
     stop_lifecycle_waiter
     stop_observer
@@ -1390,7 +1406,7 @@ cleanup() {
         exec 4>&-
     fi
     stop_logging
-    rm -f "$LOCK_DIR/power-events" "$LOCK_DIR/power-control" "$LOCK_DIR/application-exit" "$LOCK_DIR/application-exit.pending" "$LOCK_DIR/lifecycle-ready" "$LOCK_DIR/lifecycle-ready.pending" "$LOCK_DIR/lifecycle-request" "$LOCK_DIR/lifecycle-request.pending" "$LOCK_DIR/lifecycle-ack" "$LOCK_DIR/lifecycle-ack.pending" "$LOCK_DIR/sleep-cover-request" "$LOCK_DIR/sleep-cover-request.pending" "$LOCK_DIR/sleep-cover-ready" "$LOCK_DIR/sleep-cover-ready.pending" "$LOCK_DIR/native-epdc-mode" "$LOCK_DIR/native-epdc-mode.pending" "$LOCK_DIR/resume-native-epdc-mode" "$LOCK_DIR/resume-native-epdc-mode.pending" "$LOCK_DIR/native-portrait-orientation" "$LOCK_DIR/native-portrait-orientation.pending" "$LOCK_DIR/resume-native-portrait-orientation" "$LOCK_DIR/resume-native-portrait-orientation.pending" "$LOCK_DIR/native-output-capability" "$LOCK_DIR/native-output-capability.pending" "$LOCK_DIR/native-read-output" "$LOCK_DIR/pid" "$LOCK_DIR/nonce" "$LOCK_DIR/generation"
+    rm -f "$LOCK_DIR/power-events" "$LOCK_DIR/power-control" "$LOCK_DIR/application-exit" "$LOCK_DIR/application-exit.pending" "$LOCK_DIR/lifecycle-ready" "$LOCK_DIR/lifecycle-ready.pending" "$LOCK_DIR/lifecycle-request" "$LOCK_DIR/lifecycle-request.pending" "$LOCK_DIR/lifecycle-ack" "$LOCK_DIR/lifecycle-ack.pending" "$LOCK_DIR/sleep-cover-request" "$LOCK_DIR/sleep-cover-request.pending" "$LOCK_DIR/sleep-cover-ready" "$LOCK_DIR/sleep-cover-ready.pending" "$LOCK_DIR/native-epdc-mode" "$LOCK_DIR/native-epdc-mode.pending" "$LOCK_DIR/resume-native-epdc-mode" "$LOCK_DIR/resume-native-epdc-mode.pending" "$LOCK_DIR/native-portrait-orientation" "$LOCK_DIR/native-portrait-orientation.pending" "$LOCK_DIR/resume-native-portrait-orientation" "$LOCK_DIR/resume-native-portrait-orientation.pending" "$LOCK_DIR/native-output-capability" "$LOCK_DIR/native-output-capability.pending" "$LOCK_DIR/native-read-output" "$LOCK_DIR/app-cache-exe" "$LOCK_DIR/pid" "$LOCK_DIR/nonce" "$LOCK_DIR/generation"
     rmdir "$LOCK_DIR" 2>/dev/null || :
     exit "$saved_status"
 }
@@ -1416,6 +1432,15 @@ exec 3<>"$LOCK_DIR/power-events"
 EVENT_FD_OPEN=1
 exec 4<>"$LOCK_DIR/power-control"
 CONTROL_FD_OPEN=1
+if [ -n "${BILICOMICS_APP_CACHE_DIR:-}" ]; then
+    APP_CACHE_DIR=$BILICOMICS_APP_CACHE_DIR
+elif [ "$BILICOMICS_HOME" = /mnt/us/bilicomics ] && [ -d /var/local ] && [ -w /var/local ]; then
+    APP_CACHE_DIR=/var/local/bilicomics-app-cache
+fi
+if [ -n "$APP_CACHE_DIR" ]; then
+    "$APP_DIR/kindle-launcher-helper" --warm-app-cache "$BILICOMICS_HOME" "$DATA_DIR" "$APP_CACHE_DIR" >"$LOCK_DIR/app-cache-exe" 2>/dev/null 3>&- 4>&- &
+    CACHE_WARM_PID=$!
+fi
 launch_observer
 observer_started=0
 if await_observer_owned; then observer_started=1; fi
@@ -1521,6 +1546,10 @@ while IFS= read -r power_event <&3; do
                 stop_native_notice
                 [ "$SLEEP_REQUESTED" -eq 0 ] || fail 'Power state changed before native display takeover.'
                 take_display
+                if [ -n "$CACHE_WARM_PID" ]; then
+                    wait "$CACHE_WARM_PID" 2>/dev/null || :
+                    CACHE_WARM_PID=''
+                fi
                 APP_PHASE=running
                 run_application &
                 APP_RUNNER_PID=$!

@@ -1,4 +1,5 @@
 pub mod app;
+pub mod app_cache;
 pub mod domain;
 pub mod demo;
 pub mod downloads;
