@@ -12,6 +12,7 @@ use slint::{ComponentHandle, fontique_010::fontique};
 use crate::ui::{AppWindow, Theme};
 
 pub const STARTUP_FONT_FAMILY: &str = "BiliComics Startup";
+pub const STARTUP_SANS_FAMILY: &str = "BiliComics Startup Sans";
 const PRIMARY_FONT_COUNT: usize = 2;
 
 struct BundledFont {
@@ -22,6 +23,38 @@ struct BundledFont {
 }
 
 include!(concat!(env!("OUT_DIR"), "/bundled_fonts_meta.rs"));
+include!(concat!(env!("OUT_DIR"), "/startup_font_coverage.rs"));
+
+macro_rules! startup_hot_bytes {
+    ($path:expr) => {{
+        #[cfg_attr(target_os = "linux", unsafe(link_section = ".rodata.startup_hot"))]
+        static DATA: [u8; include_bytes!($path).len()] = *include_bytes!($path);
+        DATA.as_slice()
+    }};
+}
+
+static STARTUP_SANS_REGULAR_BYTES: &[u8] =
+    startup_hot_bytes!(concat!(env!("OUT_DIR"), "/fonts/StartupSansSC-Regular.otf"));
+static STARTUP_SANS_BOLD_BYTES: &[u8] =
+    startup_hot_bytes!(concat!(env!("OUT_DIR"), "/fonts/StartupSansSC-Bold.otf"));
+
+fn ranges_cover_char(ranges: &[(u32, u32)], ch: char) -> bool {
+    if ch.is_control() || ch.is_whitespace() {
+        return true;
+    }
+    let cp = ch as u32;
+    ranges
+        .binary_search_by(|&(start, end)| {
+            if cp < start {
+                std::cmp::Ordering::Greater
+            } else if cp > end {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
 
 #[cfg(unix)]
 struct MappedFont {
@@ -197,6 +230,69 @@ impl Fonts {
         ensure!(family == STARTUP_FONT_FAMILY, "The startup font family does not match its provenance");
         ui.global::<Theme>().set_ui_font(family.clone().into());
         ui.global::<Theme>().set_serif_font(family.into());
+        Ok(())
+    }
+
+    /// Return true when every visible Shelf character is covered by the embedded
+    /// frequency-reordered startup subset faces (guaranteeing zero missing glyphs).
+    pub fn startup_subsets_cover_texts<'a>(
+        regular_texts: impl IntoIterator<Item = &'a str>,
+        bold_texts: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        regular_texts
+            .into_iter()
+            .all(|text| text.chars().all(|ch| ranges_cover_char(STARTUP_SANS_REGULAR_RANGES, ch)))
+            && bold_texts.into_iter().all(|text| {
+                text.chars().all(|ch| {
+                    ranges_cover_char(STARTUP_SANS_BOLD_RANGES, ch)
+                        && ranges_cover_char(STARTUP_SANS_REGULAR_RANGES, ch)
+                })
+            })
+    }
+
+    /// Register the compact `.rodata.startup_hot` frequency-reordered CJK startup
+    /// subsets directly from memory without touching the 42 MiB external Noto files.
+    pub fn register_startup_subsets(ui: &AppWindow) -> Result<()> {
+        let regular_family = register_family(Arc::new(STARTUP_SANS_REGULAR_BYTES))?;
+        let bold_family = register_family(Arc::new(STARTUP_SANS_BOLD_BYTES))?;
+        ensure!(
+            regular_family == STARTUP_SANS_FAMILY && bold_family == STARTUP_SANS_FAMILY,
+            "Startup subset font family mismatch"
+        );
+        ui.global::<Theme>().set_ui_font(STARTUP_SANS_FAMILY.into());
+        ui.global::<Theme>().set_serif_font(STARTUP_SANS_FAMILY.into());
+        Ok(())
+    }
+
+    /// Map all five full external Noto faces on a background worker after Frame #1 submits.
+    pub fn prepare_all_external_faces() -> Result<Vec<PreparedFont>> {
+        let mut all = Vec::with_capacity(BUNDLED_FONTS.len());
+        for (index, font) in BUNDLED_FONTS.iter().enumerate() {
+            let path = resolve_font_path(font.file_name)?;
+            let mapped = MappedFont::open(&path, font.decoded_bytes)?;
+            all.push(PreparedFont { index, bytes: Arc::new(mapped) });
+        }
+        Ok(all)
+    }
+
+    /// Register previously mapped full Noto faces on the UI thread and switch
+    /// `Theme` families away from the compact startup subsets.
+    pub fn finish_deferred_full_fonts(ui: &AppWindow, faces: Vec<PreparedFont>) -> Result<()> {
+        let mut sans = None;
+        let mut serif = None;
+        for face in faces {
+            let family = register_family(face.bytes)?;
+            if face.index == 0 {
+                sans = Some(family.clone());
+            }
+            if (face.index == 3 || face.index == 4) && serif.is_none() {
+                serif = Some(family);
+            }
+        }
+        let sans = sans.context("Missing deferred Sans font")?;
+        let serif = serif.unwrap_or_else(|| sans.clone());
+        ui.global::<Theme>().set_ui_font(sans.into());
+        ui.global::<Theme>().set_serif_font(serif.into());
         Ok(())
     }
 
@@ -478,5 +574,17 @@ mod tests {
         let secondary = Fonts::prepare_secondary_faces().unwrap();
         let secondary_indices: Vec<usize> = secondary.iter().map(|face| face.index).collect();
         assert_eq!(secondary_indices, vec![1, 3, 4]);
+    }
+
+    #[test]
+    fn startup_subsets_cover_shelf_ui_and_reject_uncovered_codepoints() {
+        assert!(STARTUP_SANS_REGULAR_BYTES.starts_with(b"OTTO"));
+        assert!(STARTUP_SANS_BOLD_BYTES.starts_with(b"OTTO"));
+        assert!(Fonts::startup_subsets_cover_texts(
+            ["全部", "在读", "已读", "未登录", "最近阅读 · 第12话", "123/456"],
+            ["书架", "发现", "账号", "哔哩哔哩漫画", "去登录"],
+        ));
+        assert!(!Fonts::startup_subsets_cover_texts(["\u{1F600}"], []));
+        assert!(!Fonts::startup_subsets_cover_texts([], ["\u{20000}"]));
     }
 }

@@ -33,6 +33,20 @@ impl PreparedApp {
             self.resume_comic.is_some(),
         ) == "shelf"
     }
+
+    /// Collect visible Shelf text slices so the startup font coverage gate can
+    /// verify every glyph is present in the compact `.rodata.startup_hot` subsets.
+    pub fn shelf_visible_texts(&self) -> (Vec<&str>, Vec<&str>) {
+        let mut regular = Vec::new();
+        let mut bold = Vec::new();
+        for comic in self.catalog.comics.iter().take(12) {
+            bold.push(comic.title.as_str());
+            regular.push(comic.title.as_str());
+            regular.push(comic.author.as_str());
+            regular.push(comic.latest_episode_title.as_str());
+        }
+        (regular, bold)
+    }
 }
 
 /// Background-owned metadata with startup cover pixel preparation still pending.

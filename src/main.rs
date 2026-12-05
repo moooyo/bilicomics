@@ -939,6 +939,13 @@ fn run(arguments: Arguments) -> Result<()> {
     let mut fonts = if primary_fonts_only { Fonts::primary_only() } else { Fonts::default() };
     let mut prepared = None::<PreparedApp>;
     let mut fonts_registered = false;
+    let mut deferred_full_fonts = false;
+    let mut fallback_font_worker_started = !primary_fonts_only;
+    let fallback_font_handle = handle.clone();
+    let fallback_font_cancelled = cancelled.clone();
+    let fallback_font_sender = startup_workers.sender.clone();
+    let fallback_font_wake = wake.clone();
+    let fallback_font_trace = startup_trace.is_some();
     let mut ready_at = None::<Instant>;
     let mut failed_at = None::<Instant>;
     let mut next_action = 0;
@@ -967,7 +974,7 @@ fn run(arguments: Arguments) -> Result<()> {
     {
         const DIRECT_SHELF_WAIT_BUDGET: Duration = Duration::from_millis(350);
         let direct_deadline = Instant::now() + DIRECT_SHELF_WAIT_BUDGET;
-        while failed_at.is_none() && (!fonts_registered || prepared.is_none()) {
+        while failed_at.is_none() && (prepared.is_none() || (!primary_fonts_only && !fonts_registered)) {
             let Some(remaining) = direct_deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
@@ -1029,6 +1036,41 @@ fn run(arguments: Arguments) -> Result<()> {
             }
         }
         if failed_at.is_none()
+            && primary_fonts_only
+            && !fonts_registered
+            && let Some(ref prepared_app) = prepared
+        {
+            let (regular_texts, bold_texts) = prepared_app.shelf_visible_texts();
+            if prepared_app.starts_on_shelf()
+                && Fonts::startup_subsets_cover_texts(regular_texts, bold_texts)
+            {
+                let phase = startup_profile::span("font_startup_subsets");
+                let registered = Fonts::register_startup_subsets(&ui);
+                startup_profile::finish(phase, if registered.is_ok() { "ok" } else { "error" });
+                match registered {
+                    Ok(()) => {
+                        fonts_registered = true;
+                        deferred_full_fonts = true;
+                    }
+                    Err(error) => {
+                        failures.borrow_mut().push(format!("Register startup subset fonts failed: {error:#}"));
+                        ui.global::<ShellModel>().set_startup_error(true);
+                        failed_at = Some(Instant::now());
+                    }
+                }
+            } else if !fallback_font_worker_started {
+                fallback_font_worker_started = true;
+                start_startup_font_worker(
+                    &fallback_font_handle,
+                    fallback_font_cancelled.clone(),
+                    fallback_font_sender.clone(),
+                    fallback_font_wake.clone(),
+                    fallback_font_trace,
+                    true,
+                );
+            }
+        }
+        if failed_at.is_none()
             && fonts_registered
             && prepared.as_ref().is_some_and(PreparedApp::starts_on_shelf)
         {
@@ -1054,6 +1096,10 @@ fn run(arguments: Arguments) -> Result<()> {
                                 ready_at = Some(Instant::now());
                                 bilicomics::log_sinks::restore_normal_priority();
                                 let _ = platform.request_refresh(RefreshReason::EnterScreen);
+                                if deferred_full_fonts {
+                                    deferred_full_fonts = false;
+                                    schedule_deferred_full_fonts(&handle, ui.as_weak());
+                                }
                                 handle.spawn(async {
                                     tokio::time::sleep(Duration::from_millis(1200)).await;
                                     bilicomics::app_cache::record_hot_pages_async();
@@ -1204,6 +1250,40 @@ fn run(arguments: Arguments) -> Result<()> {
                         }
                     }
                 }
+                if !fonts_registered && primary_fonts_only && let Some(ref prepared_app) = prepared {
+                    let (regular_texts, bold_texts) = prepared_app.shelf_visible_texts();
+                    if prepared_app.starts_on_shelf()
+                        && Fonts::startup_subsets_cover_texts(regular_texts, bold_texts)
+                    {
+                        let phase = startup_profile::span("font_startup_subsets");
+                        let registered = Fonts::register_startup_subsets(&ui);
+                        startup_profile::finish(phase, if registered.is_ok() { "ok" } else { "error" });
+                        match registered {
+                            Ok(()) => {
+                                fonts_registered = true;
+                                deferred_full_fonts = true;
+                            }
+                            Err(error) => {
+                                tick_failures
+                                    .borrow_mut()
+                                    .push(format!("Register startup subset fonts failed: {error:#}"));
+                                shell.set_startup_error(true);
+                                failed_at = Some(Instant::now());
+                                return;
+                            }
+                        }
+                    } else if !fallback_font_worker_started {
+                        fallback_font_worker_started = true;
+                        start_startup_font_worker(
+                            &fallback_font_handle,
+                            fallback_font_cancelled.clone(),
+                            fallback_font_sender.clone(),
+                            fallback_font_wake.clone(),
+                            fallback_font_trace,
+                            true,
+                        );
+                    }
+                }
                 if !fonts_registered {
                     record_performance_gate(&mut performance_gate, "fonts");
                     while !fonts_registered && fonts.can_register_next() && failed_at.is_none() {
@@ -1320,6 +1400,10 @@ fn run(arguments: Arguments) -> Result<()> {
                         bilicomics::performance::startup("ui_ready", &());
                         ready_at = Some(Instant::now());
                         bilicomics::log_sinks::restore_normal_priority();
+                        if deferred_full_fonts {
+                            deferred_full_fonts = false;
+                            schedule_deferred_full_fonts(&handle, ui.as_weak());
+                        }
                         handle.spawn(async {
                             tokio::time::sleep(Duration::from_millis(1200)).await;
                             bilicomics::app_cache::record_hot_pages_async();
@@ -1561,6 +1645,22 @@ fn update_startup_activity(ui: &AppWindow, platform: &Platform, frame: &mut i32,
     bilicomics::performance::startup("startup_activity_pulse", &());
 }
 
+fn schedule_deferred_full_fonts(handle: &tokio::runtime::Handle, ui_weak: slint::Weak<AppWindow>) {
+    let bg_handle = handle.clone();
+    handle.spawn(async move {
+        // Let Shelf Frame #1 finish rendering and submit to the EPDC before
+        // mapping and registering the 42 MiB external Noto font bundle.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        if let Ok(Ok(faces)) = bg_handle.spawn_blocking(Fonts::prepare_all_external_faces).await {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    let _ = Fonts::finish_deferred_full_fonts(&ui, faces);
+                }
+            });
+        }
+    });
+}
+
 fn start_startup_font_worker(
     handle: &tokio::runtime::Handle,
     cancelled: Arc<AtomicBool>,
@@ -1663,7 +1763,11 @@ fn start_overlapped_startup_workers(
     primary_fonts_only: bool,
 ) {
     let is_demo = options.demo;
-    start_startup_font_worker(handle, cancelled.clone(), sender.clone(), wake.clone(), trace_enabled, primary_fonts_only);
+    // Ordinary native launches use compact `.rodata.startup_hot` subset fonts
+    // for Frame #1 and defer the 42 MiB external Noto bundle until after submit.
+    if !primary_fonts_only {
+        start_startup_font_worker(handle, cancelled.clone(), sender.clone(), wake.clone(), trace_enabled, false);
+    }
     let metadata_sender = sender.clone();
     let metadata_wake = wake.clone();
     let metadata_cancelled = cancelled.clone();

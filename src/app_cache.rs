@@ -21,7 +21,6 @@ const MAX_HOT_RUNS: usize = 4096;
 const MAX_HOT_BYTES: u64 = 12 * 1024 * 1024;
 const FALLBACK_WARM_BYTES: u64 = 4 * 1024 * 1024;
 const SQLITE_WARM_BYTES: u64 = 4 * 1024 * 1024;
-const FONT_WARM_BYTES: u64 = 1024 * 1024;
 const PREAD_CHUNK_BYTES: usize = 512 * 1024;
 const MERGE_GAP_BYTES: u64 = 32 * 1024;
 const MIN_CACHE_FREE_BYTES: u64 = 64 * 1024 * 1024;
@@ -458,14 +457,7 @@ pub fn prepare_and_warm_cache(
             side_cold.push((db_path, cold));
         }
     }
-    for font in primary_cached_fonts.into_iter().take(2) {
-        if let Some(prefix) = file_prefix_range(&font, FONT_WARM_BYTES) {
-            let cold = non_resident_ranges(&font, &[prefix]);
-            if !cold.is_empty() {
-                side_cold.push((font, cold));
-            }
-        }
-    }
+    let _ = primary_cached_fonts;
 
     if exe_cold.is_empty() && side_cold.is_empty() {
         return Ok(cached_exe);
