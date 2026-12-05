@@ -1,14 +1,14 @@
 use std::{
-    cell::Cell,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    sync::Mutex,
 };
 
 #[derive(Default)]
 pub(crate) struct PreparedHandoff {
-    state: Cell<State>,
+    state: Mutex<State>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -38,8 +38,9 @@ impl PreparedHandoff {
     }
 
     pub(crate) fn observe(&self, prepared: Option<u64>, source: &'static str, clock: impl FnOnce() -> Option<u64>) {
-        if !matches!(self.state.get(), State::Waiting) { return; }
-        self.state.set(State::Invalid);
+        let Ok(mut state) = self.state.lock() else { return; };
+        if !matches!(*state, State::Waiting) { return; }
+        *state = State::Invalid;
         let Some(prepared_monotonic_ns) = prepared.filter(|value| *value > 0) else { return; };
         let Some(received_monotonic_ns) = clock().filter(|value| *value >= prepared_monotonic_ns) else { return; };
         let receive_source = match source {
@@ -47,19 +48,21 @@ impl PreparedHandoff {
             "runtime_wakeup" => "runtime_wakeup",
             _ => return,
         };
-        self.state.set(State::Received(Sample { prepared_monotonic_ns, received_monotonic_ns, receive_source }));
+        *state = State::Received(Sample { prepared_monotonic_ns, received_monotonic_ns, receive_source });
     }
 
     pub(crate) fn qualify_shelf(&self, rendered_monotonic_ns: Option<u64>) {
-        if let State::Received(sample) = self.state.get()
+        let Ok(mut state) = self.state.lock() else { return; };
+        if let State::Received(sample) = *state
             && rendered_monotonic_ns.is_some_and(|rendered| rendered >= sample.received_monotonic_ns)
         {
-            self.state.set(State::Shelf(sample));
+            *state = State::Shelf(sample);
         }
     }
 
     pub(crate) fn write(&self, path: &Path) -> io::Result<()> {
-        let State::Shelf(sample) = self.state.get() else { return Ok(()); };
+        let state = *self.state.lock().map_err(|_| io::Error::other("Prepared handoff lock poisoned"))?;
+        let State::Shelf(sample) = state else { return Ok(()); };
         let run_id = run_id_from_path(path)?;
         let mut boot_id = String::new();
         File::open("/proc/sys/kernel/random/boot_id")?.take(38).read_to_string(&mut boot_id)?;
@@ -115,7 +118,7 @@ mod tests {
         handoff.qualify_shelf(Some(379));
         assert!(handoff.write(Path::new("not-an-output-path")).is_ok());
         handoff.qualify_shelf(Some(400));
-        let State::Shelf(sample) = handoff.state.get() else { panic!("missing qualified sample"); };
+        let State::Shelf(sample) = *handoff.state.lock().unwrap() else { panic!("missing qualified sample"); };
         assert_eq!(sample, Sample { prepared_monotonic_ns: 100, received_monotonic_ns: 380,
             receive_source: "runtime_wakeup" });
     }
@@ -130,7 +133,7 @@ mod tests {
             handoff.observe(producer, source, || consumer);
             handoff.observe(Some(20), "maintenance_timer", || panic!("invalid first State was replaced"));
             handoff.qualify_shelf(Some(30));
-            assert!(matches!(handoff.state.get(), State::Invalid));
+            assert!(matches!(*handoff.state.lock().unwrap(), State::Invalid));
             assert!(handoff.write(Path::new("not-an-output-path")).is_ok());
         }
     }
@@ -144,7 +147,7 @@ mod tests {
         let handoff = PreparedHandoff::new(&path, &Path::new("different-directory").join(format!("{run}.jsonl"))).unwrap();
         handoff.observe(Some(10), "maintenance_timer", || Some(10));
         handoff.qualify_shelf(Some(15));
-        let State::Shelf(sample) = handoff.state.get() else { panic!("missing qualified sample"); };
+        let State::Shelf(sample) = *handoff.state.lock().unwrap() else { panic!("missing qualified sample"); };
         let record = sample.json_line(run_id_from_path(&path).unwrap(), validated_boot_id(&boot_file).unwrap(), 123);
         assert_eq!(record, concat!(
             "{\"schema\":\"kindle-prepared-handoff-v1\",\"run_id\":\"bili-shelf-0123456789abcdef0123456789abcdef\",",

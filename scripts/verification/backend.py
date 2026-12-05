@@ -53,7 +53,7 @@ def main():
     inputs = build_input_manifest(source)
     (output / "source-inputs.sha256").write_text(inputs)
     crate = output / "backend-crate"
-    shutil.copytree(source / "vendor/slint-backend-kindle", crate,
+    shutil.copytree(source / "third_party/kindle-dev-kit/crates/slint-backend-kindle", crate,
                     ignore=shutil.ignore_patterns("target", "Cargo.lock", "__pycache__"))
     logs = output / "logs"
     logs.mkdir()

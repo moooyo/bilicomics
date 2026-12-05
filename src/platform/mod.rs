@@ -15,7 +15,7 @@ mod native_capture;
 pub use profile::DeviceProfile;
 pub use refresh::{ReaderRefreshScene, RefreshKind, RefreshPlan, RefreshReason, RefreshRect, RefreshScheduler};
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -154,8 +154,7 @@ pub struct Platform {
     direct_reader_sink: Mutex<Option<Arc<dyn DirectReaderFrameSink>>>,
     reader_hardware_y4: AtomicBool,
     reader_refresh_scene: AtomicU8,
-    #[cfg(all(feature = "kindle", target_os = "linux"))]
-    performance_trace: Mutex<Option<slint_backend_kindle::PerformanceTraceHandle>>,
+    reader_performance_operation: Arc<AtomicU64>,
     started: Instant,
 }
 
@@ -191,8 +190,7 @@ impl Platform {
             direct_reader_sink: Mutex::new(None),
             reader_hardware_y4: AtomicBool::new(false),
             reader_refresh_scene: AtomicU8::new(ReaderRefreshScene::Normal as u8),
-            #[cfg(all(feature = "kindle", target_os = "linux"))]
-            performance_trace: Mutex::new(None),
+            reader_performance_operation: Arc::new(AtomicU64::new(0)),
             started: Instant::now(),
         }
     }
@@ -329,32 +327,18 @@ impl Platform {
             .is_some_and(|sink| sink.set_hardware_y4(enabled))
     }
 
-    /// Connect opt-in diagnostics without changing refresh or lifecycle policy.
-    #[cfg(all(feature = "kindle", target_os = "linux"))]
-    pub fn set_kindle_performance_trace(&self, trace: slint_backend_kindle::PerformanceTraceHandle)
-        -> Result<(), PlatformError>
-    {
-        if !crate::performance::enabled() { return Ok(()); }
-        let previous = self.performance_trace.lock()
-            .map_err(|_| PlatformError::Operation("performance trace lock was poisoned".into()))?
-            .replace(trace.clone());
-        if let Some(previous) = previous { previous.clear_callback(); }
-        native::configure_performance_trace(&trace);
-        Ok(())
+    /// Shared atomic holding the currently active reader performance operation ID
+    /// (`0` = none) so `FrameObserver` correlates native frames without locking.
+    pub fn reader_performance_operation_slot(&self) -> Arc<AtomicU64> {
+        self.reader_performance_operation.clone()
     }
 
     /// Mark the actual UI image; this does not queue a native refresh.
     /// Desktop renderers have no native framebuffer submission to correlate.
     pub fn set_reader_performance_operation(&self, operation_id: Option<u64>) {
         if !crate::performance::enabled() { return; }
-        #[cfg(all(feature = "kindle", target_os = "linux"))]
-        if let Ok(trace) = self.performance_trace.lock() {
-            if let Some(trace) = trace.as_ref() {
-                trace.set_reader_operation_id(operation_id);
-            }
-        }
-        #[cfg(not(all(feature = "kindle", target_os = "linux")))]
-        let _ = operation_id;
+        self.reader_performance_operation
+            .store(operation_id.unwrap_or(0), Ordering::Release);
     }
 
     pub fn submit_refresh(&self, plan: RefreshPlan) -> Result<(), PlatformError> {

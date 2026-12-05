@@ -351,8 +351,8 @@ impl App {
     }
 
     #[cfg(all(feature = "kindle", target_os = "linux"))]
-    pub fn shelf_render_scene(ui: &AppWindow) -> slint_backend_kindle::ShelfRenderScene {
-        use slint_backend_kindle::{ShelfRenderScene, ShelfState};
+    pub fn shelf_render_scene(ui: &AppWindow) -> crate::performance::native_trace::ShelfRenderScene {
+        use crate::performance::native_trace::{ShelfRenderScene, ShelfState};
         let shell = ui.global::<ShellModel>();
         if shell.get_startup_error() || shell.get_suspended() { return ShelfRenderScene::Other; }
         if shell.get_booting() { return ShelfRenderScene::Booting; }
@@ -923,7 +923,7 @@ mod tests {
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     #[test]
     fn shelf_render_scene_accepts_projected_ready_empty_and_signed_out_but_no_overlay() -> Result<()> {
-        use slint_backend_kindle::{ShelfRenderScene, ShelfState};
+        use crate::performance::native_trace::{ShelfRenderScene, ShelfState};
         with_final_attachment(|app, ui| {
             let shell = ui.global::<ShellModel>();
             let catalog = ui.global::<CatalogModel>();

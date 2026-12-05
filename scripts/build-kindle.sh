@@ -69,8 +69,10 @@ cp packaging/kindle/README.md "$STAGING/README.md"
 cp THIRD_PARTY_NOTICES.md "$STAGING/THIRD_PARTY_NOTICES.md"
 cp Cargo.lock "$STAGING/notices/Cargo.lock"
 cp third_party/kindle-dev-kit/LICENSE third_party/kindle-dev-kit/THIRD_PARTY_NOTICES.md "$STAGING/notices/kindle-dev-kit/"
-cp vendor/slint-backend-kindle/LICENSE-MIT vendor/slint-backend-kindle/LICENSE-APACHE \
-    vendor/slint-backend-kindle/UPSTREAM_REVISION vendor/slint-backend-kindle/PATCHES.md "$STAGING/notices/backend/"
+cp third_party/kindle-dev-kit/crates/slint-backend-kindle/LICENSE-MIT \
+    third_party/kindle-dev-kit/crates/slint-backend-kindle/LICENSE-APACHE \
+    third_party/kindle-dev-kit/crates/slint-backend-kindle/UPSTREAM_REVISION \
+    third_party/kindle-dev-kit/crates/slint-backend-kindle/PATCHES.md "$STAGING/notices/backend/"
 cp assets/fonts/OFL.txt assets/fonts/NotoSansCJK-LICENSE.txt assets/fonts/NotoSerifCJK-LICENSE.txt assets/fonts/NOTICES.txt "$STAGING/notices/fonts/"
 cp assets/fonts/startup-manifest.json "$STAGING/notices/fonts/startup-manifest.json"
 cp assets/pinyin/LICENSE-AOSP.txt assets/pinyin/README.md "$STAGING/notices/pinyin/"

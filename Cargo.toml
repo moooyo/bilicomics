@@ -47,7 +47,7 @@ gif = "=0.14.2"
 zune-jpeg = { path = "vendor/zune-jpeg" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-slint-backend-kindle = { path = "vendor/slint-backend-kindle", optional = true }
+slint-backend-kindle = { path = "third_party/kindle-dev-kit/crates/slint-backend-kindle", optional = true }
 
 [build-dependencies]
 cc = "1"

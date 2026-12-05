@@ -203,7 +203,7 @@ impl DisplayPower {
                 };
                 Ok((observation.rotation, NativeResumeFramebuffer {
                     rotation: observation.rotation,
-                    output_inverted: observation.output_inverted,
+                    output_inverted: Some(observation.inverted_gray8()),
                     holding_direction,
                 }))
             }
@@ -241,10 +241,15 @@ impl DisplayPower {
                     }
                 };
                 let staged = if framebuffer_scanout {
+                    let observed = handle.probe_native_framebuffer()?;
+                    anyhow::ensure!(
+                        observed.rotation == raw_rotation,
+                        "Native framebuffer rotation changed before portrait calibration"
+                    );
                     handle.set_native_framebuffer_portrait_calibration(
                         orientation(holding_direction),
                         orientation(scanout_direction),
-                        raw_rotation,
+                        observed,
                     )
                 } else {
                     handle.set_native_portrait_orientation(orientation(scanout_direction))
@@ -324,7 +329,7 @@ impl StartupWorkers {
     fn wait_for_initial_send(
         &self,
         lifetime: &mut StartupLifetime,
-        receiver: mpsc::Receiver<slint_backend_kindle::FirstFrameNotice>,
+        receiver: mpsc::Receiver<bilicomics::performance::native_trace::FirstFrameNotice>,
     ) -> std::io::Result<()> {
         let handle = self.handle.clone();
         let workers = self.clone();
@@ -563,34 +568,36 @@ fn run(arguments: Arguments) -> Result<()> {
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     if arguments.capture.is_none() {
         if let Some(backend) = native_backend.as_ref() {
-            struct KindleDirectReaderSink(slint_backend_kindle::DirectReaderFrameHandle);
+            struct KindleDirectReaderSink {
+                handle: slint_backend_kindle::DirectReaderFrameHandle,
+                state: std::sync::Mutex<(u64, Option<(u32, u32, usize)>)>,
+            }
             impl bilicomics::platform::DirectReaderFrameSink for KindleDirectReaderSink {
                 fn set_direct_reader_frame(&self, frame: Option<bilicomics::platform::DirectReaderFrame>) {
-                    self.0.set(frame.map(|frame| slint_backend_kindle::DirectGrayFrame {
+                    let next_key = frame.as_ref().map(|f| (f.width, f.height, Arc::as_ptr(&f.luma) as usize));
+                    let generation = {
+                        let mut guard = self.state.lock().expect("direct reader sink lock poisoned");
+                        if guard.1 != next_key {
+                            guard.0 = guard.0.wrapping_add(1);
+                            guard.1 = next_key;
+                        }
+                        guard.0
+                    };
+                    self.handle.set(frame.map(|frame| slint_backend_kindle::DirectGrayFrame {
+                        pixels: frame.luma,
                         width: frame.width,
                         height: frame.height,
-                        luma: frame.luma,
+                        paper: 255,
+                        generation,
                     }));
                 }
             }
-            platform.set_direct_reader_frame_sink(Arc::new(KindleDirectReaderSink(
-                backend.direct_reader_frame_handle(),
-            )))?;
+            platform.set_direct_reader_frame_sink(Arc::new(KindleDirectReaderSink {
+                handle: backend.direct_reader_frame_handle(),
+                state: std::sync::Mutex::new((0, None)),
+            }))?;
         }
     }
-    #[cfg(all(feature = "kindle", target_os = "linux"))]
-    if bilicomics::performance::enabled() {
-        if let Some(backend) = native_backend.as_ref() {
-            let trace = backend.performance_trace_handle();
-            platform.set_kindle_performance_trace(trace.clone())?;
-        }
-    }
-    #[cfg(all(feature = "kindle", target_os = "linux"))]
-    let phase_frame_trace = native_backend.as_ref().filter(|_| arguments.startup_phases.is_some()).map(|backend| {
-        let trace = backend.performance_trace_handle();
-        trace.set_callback(Arc::new(startup_profile::native_frame));
-        trace
-    });
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     let startup_native_mode = if let Some(backend) = native_backend.as_ref() {
         let lifecycle = backend.lifecycle_handle();
@@ -603,7 +610,7 @@ fn run(arguments: Arguments) -> Result<()> {
                 Ok((framebuffer.rotation, framebuffer))
             })
             .context("Match the pre-takeover portrait calibration to the current framebuffer")?;
-        let framebuffer_mode = observed.framebuffer.output_inverted;
+        let framebuffer_mode = Some(observed.framebuffer.inverted_gray8());
         context
             .publish_framebuffer_capability(framebuffer_mode.is_some())
             .context("Publish the native output observation capability")?;
@@ -618,9 +625,6 @@ fn run(arguments: Arguments) -> Result<()> {
         DisplayPower::Kindle(lifecycle.clone())
             .set_native_portrait_direction(observed.direction, observed.framebuffer.rotation, framebuffer_portrait)
             .context("Stage the trusted native startup portrait direction")?;
-        lifecycle
-            .set_resume_trace_path(arguments.lifecycle_trace.clone())
-            .context("Configure optional native resume timing")?;
         lifecycle
             .set_output_inverted(mode.inverted())
             .context("Configure native startup output compensation")?;
@@ -663,15 +667,26 @@ fn run(arguments: Arguments) -> Result<()> {
         .zip(arguments.shelf_render_trace.as_deref())
         .filter(|_| bilicomics::performance::shelf_render_enabled())
         .and_then(|(sidecar, shelf_trace)| match prepared_handoff::PreparedHandoff::new(sidecar, shelf_trace) {
-            Ok(handoff) => Some(Rc::new(handoff)),
+            Ok(handoff) => Some(Arc::new(handoff)),
             Err(error) => {
                 eprintln!("bilicomics: prepared handoff diagnostics unavailable: {:?}", error.kind());
                 None
             }
         });
     #[cfg(all(feature = "kindle", target_os = "linux"))]
-    if let Some(backend) = native_backend.as_ref() && bilicomics::performance::shelf_render_enabled() {
-        shelf_render_trace::install(&backend.lifecycle_handle(), &ui, handoff.clone());
+    let first_frame_signal = bilicomics::performance::native_trace::FirstFrameSignalHandle::default();
+    #[cfg(all(feature = "kindle", target_os = "linux"))]
+    let shared_shelf_scene = bilicomics::performance::native_trace::SharedShelfScene::default();
+    #[cfg(all(feature = "kindle", target_os = "linux"))]
+    if let Some(backend) = native_backend.as_ref() {
+        shelf_render_trace::install_unified_observer(
+            backend,
+            first_frame_signal.clone(),
+            shared_shelf_scene.clone(),
+            handoff.clone(),
+            platform.reader_performance_operation_slot(),
+            arguments.startup_phases.is_some(),
+        );
     }
     Fonts::register_bootstrap(&ui)?;
     startup_profile::finish(window_setup, "ok");
@@ -866,6 +881,8 @@ fn run(arguments: Arguments) -> Result<()> {
     let tick_failures = failures.clone();
     let tick_cancelled = cancelled.clone();
     let tick_platform = platform.clone();
+    #[cfg(all(feature = "kindle", target_os = "linux"))]
+    let tick_shelf_scene = shared_shelf_scene.clone();
     let startup_capture = arguments.capture_startup.clone();
     let startup_delay = arguments.startup_delay_ms.unwrap_or_default();
     let startup_trace = arguments.lifecycle_trace.clone();
@@ -894,8 +911,7 @@ fn run(arguments: Arguments) -> Result<()> {
         primary_fonts_only,
     };
     #[cfg(all(feature = "kindle", target_os = "linux"))]
-    if let Some(backend) = native_backend.as_ref() {
-        let first_frame_signal = backend.first_frame_signal_handle();
+    if native_backend.is_some() {
         let retire_signal = first_frame_signal.clone();
         startup_lifetime.set_retirement(move || retire_signal.retire());
         if overlap_startup_preparation {
@@ -1088,6 +1104,8 @@ fn run(arguments: Arguments) -> Result<()> {
                         match application.borrow_mut().advance_startup_to_completion() {
                             Ok(true) => {
                                 ui.global::<ShellModel>().set_booting(false);
+                                #[cfg(all(feature = "kindle", target_os = "linux"))]
+                                shared_shelf_scene.set(App::shelf_render_scene(&ui));
                                 startup_ui_turn.yield_now();
                                 #[cfg(all(feature = "kindle", target_os = "linux"))]
                                 { shelf_startup = true; }
@@ -1396,6 +1414,8 @@ fn run(arguments: Arguments) -> Result<()> {
                 match startup_result {
                     Ok(true) => {
                         shell.set_booting(false);
+                        #[cfg(all(feature = "kindle", target_os = "linux"))]
+                        tick_shelf_scene.set(App::shelf_render_scene(&ui));
                         startup_profile::mark("ui_ready");
                         record_performance_gate(&mut performance_gate, "ready");
                         bilicomics::performance::startup("ui_ready", &());
@@ -1415,9 +1435,9 @@ fn run(arguments: Arguments) -> Result<()> {
                             && shelf_startup && App::plain_shelf_is_visible(&ui)
                             && !arguments.serial_shelf_render
                         {
-                            let window = ui.as_weak();
+                            let plain_shelf_visible = Arc::new(AtomicBool::new(App::plain_shelf_is_visible(&ui)));
                             backend.lifecycle_handle().allow_initial_render_ahead_if(move ||
-                                window.upgrade().is_some_and(|ui| App::plain_shelf_is_visible(&ui)));
+                                plain_shelf_visible.load(Ordering::Acquire));
                         }
                         if let Some(path) = startup_trace.as_deref() {
                             if let Err(error) = append_ready_trace(
@@ -1568,6 +1588,8 @@ fn run(arguments: Arguments) -> Result<()> {
         }
     });
 
+    #[cfg(all(feature = "kindle", target_os = "linux"))]
+    shared_shelf_scene.set(App::shelf_render_scene(&ui));
     ui.show()?;
     if !arguments.kindle {
         ui.window()
@@ -1578,8 +1600,6 @@ fn run(arguments: Arguments) -> Result<()> {
     startup_profile::mark_at("window_shown", shown.monotonic_ns);
     record_startup_stage(arguments.lifecycle_trace.as_deref(), "window_shown", shown, None);
     let loop_result = slint::run_event_loop();
-    #[cfg(all(feature = "kindle", target_os = "linux"))]
-    if let Some(trace) = phase_frame_trace { trace.clear_callback(); }
     wake.stop();
     timer.stop();
     ui.on_runtime_wakeup(|| {});
@@ -2378,7 +2398,7 @@ mod trace_tests {
         let mut lifetime = StartupLifetime::new(cancelled, covers.clone());
         workers.wait_for_initial_send(&mut lifetime, first_frame_receiver).unwrap();
         assert!(!workers.admission.started());
-        notice.send(slint_backend_kindle::FirstFrameNotice::default()).unwrap();
+        notice.send(bilicomics::performance::native_trace::FirstFrameNotice::default()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 match receiver.try_recv() {
