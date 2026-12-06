@@ -97,7 +97,10 @@ cargo zigbuild --locked --offline --profile "$CARGO_PROFILE" --target "$TARGET" 
     third_party/kindle-dev-kit/c/native_query/kindle_native_query.c \
     third_party/kindle-dev-kit/c/native_query/kindle_startup_snapshot.c \
     third_party/kindle-dev-kit/c/hot_pages/kindle_hot_pages.c \
-    third_party/kindle-dev-kit/c/launcher/kindle_launcher.c
+    third_party/kindle-dev-kit/c/launcher/kindle_launcher.c \
+    third_party/kindle-dev-kit/c/launcher/kindle_display_ctl.c \
+    third_party/kindle-dev-kit/c/launcher/kindle_cover_sleep.c \
+    third_party/kindle-dev-kit/c/launcher/kindle_supervisor.c
 mkdir -p "$STAGING/bilicomics/app" "$STAGING/bilicomics/assets/fonts" "$STAGING/bilicomics/assets/demo/covers" "$STAGING/bilicomics/assets/demo/pages" "$STAGING/bilicomics/data" "$STAGING/documents"
 mkdir -p "$STAGING/notices/kindle-dev-kit" "$STAGING/notices/backend" "$STAGING/notices/fonts" "$STAGING/notices/pinyin" "$STAGING/notices/protocol"
 mkdir -p "$STAGING/notices/jpeg"

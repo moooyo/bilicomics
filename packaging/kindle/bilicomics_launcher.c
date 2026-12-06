@@ -26,10 +26,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "kindle_cover_sleep.h"
 #include "kindle_dbus.h"
+#include "kindle_display_ctl.h"
 #include "kindle_hot_pages.h"
 #include "kindle_launcher.h"
 #include "kindle_startup_snapshot.h"
+#include "kindle_supervisor.h"
 
 #define LOCK_DIR_DEFAULT "/tmp/bilicomics-launcher.lock"
 #define MAX_PAUSED_WM KINDLE_LAUNCHER_MAX_PAUSED_WM
@@ -75,11 +78,7 @@ struct launcher {
     int app_status;
     bool app_exited;
 
-    bool display_owned;
-    bool statusbar_stopped;
-    bool statusbar_quiesced;
-    struct wm_entry paused_wm[MAX_PAUSED_WM];
-    size_t paused_wm_count;
+    struct kindle_display_ctl disp;
 
     bool cover_sleep_supported;
     bool sleep_cover_active;
@@ -173,18 +172,7 @@ static bool read_first_line(const char *path, char *buf, size_t cap) {
 }
 
 static bool write_file_atomic(const char *dir, const char *name, const char *content) {
-    char pending[PATH_MAX], target[PATH_MAX];
-    if (snprintf(pending, sizeof(pending), "%s/%s.pending", dir, name) >= (int)sizeof(pending)) return false;
-    if (snprintf(target, sizeof(target), "%s/%s", dir, name) >= (int)sizeof(target)) return false;
-    int fd = open(pending, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return false;
-    bool ok = write_all(fd, content, strlen(content));
-    if (close(fd) != 0) ok = false;
-    if (!ok || rename(pending, target) != 0) {
-        unlink(pending);
-        return false;
-    }
-    return true;
+    return kindle_write_record_atomic(dir, name, content);
 }
 
 static bool write_file_direct(const char *dir, const char *name, const char *content) {
@@ -223,13 +211,7 @@ static void launch_trace(const struct launcher *st, const char *event) {
     struct stat sb;
     if (lstat(path, &sb) == 0 && !S_ISREG(sb.st_mode)) return;
     char upbuf[64] = {0};
-    int ufd = open("/proc/uptime", O_RDONLY | O_CLOEXEC);
-    if (ufd < 0) return;
-    ssize_t n = read(ufd, upbuf, sizeof(upbuf) - 1);
-    close(ufd);
-    if (n <= 0) return;
-    char *sp = strchr(upbuf, ' ');
-    if (sp) *sp = '\0';
+    if (!kindle_read_uptime_str(upbuf, sizeof(upbuf))) return;
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     char line[384];
@@ -251,132 +233,12 @@ static bool mkdir_p_0700(const char *path) {
     return kindle_mkdir_p(path, 0700) && is_dir_no_symlink(path);
 }
 
-static bool find_in_path(const char *cmd, char out[PATH_MAX]) {
-    if (strchr(cmd, '/')) {
-        if (access(cmd, X_OK) == 0 && strlen(cmd) < PATH_MAX) {
-            strcpy(out, cmd);
-            return true;
-        }
-        return false;
-    }
-    const char *path_env = getenv("PATH");
-    if (!path_env || !*path_env) path_env = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-    const char *p = path_env;
-    while (*p) {
-        const char *colon = strchr(p, ':');
-        size_t len = colon ? (size_t)(colon - p) : strlen(p);
-        if (len > 0 && len + 1 + strlen(cmd) < PATH_MAX) {
-            memcpy(out, p, len);
-            out[len] = '/';
-            strcpy(out + len + 1, cmd);
-            if (access(out, X_OK) == 0) return true;
-        }
-        if (!colon) break;
-        p = colon + 1;
-    }
-    return false;
-}
-
 static bool run_cmd_capture(const char *exe, char *const argv[], char *out_buf, size_t out_cap,
                             uint64_t timeout_ms, int *exit_code_out) {
-    int pipefd[2];
-    if (pipe2(pipefd, O_CLOEXEC) != 0) return false;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return false;
-    }
-    if (pid == 0) {
-        setsid();
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, 0);
-            dup2(devnull, 2);
-            if (devnull > 2) close(devnull);
-        }
-        dup2(pipefd[1], 1);
-        close(pipefd[0]);
-        close(pipefd[1]);
-        execv(exe, argv);
-        _exit(127);
-    }
-    close(pipefd[1]);
-    int flags = fcntl(pipefd[0], F_GETFL, 0);
-    if (flags >= 0) fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
-
-    size_t used = 0;
-    if (out_buf && out_cap > 0) out_buf[0] = '\0';
-    uint64_t deadline = mono_ms() + timeout_ms;
-    bool eof = false;
-    int status = -1;
-    bool reaped = false;
-    while (!reaped) {
-        uint64_t now = mono_ms();
-        if (now >= deadline) {
-            kill(-pid, SIGKILL);
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
-            reaped = true;
-            close(pipefd[0]);
-            return false;
-        }
-        if (!eof) {
-            struct pollfd pfd = { pipefd[0], POLLIN, 0 };
-            int wait_ms = (int)(deadline - now);
-            if (wait_ms > 50) wait_ms = 50;
-            int pr = poll(&pfd, 1, wait_ms);
-            if (pr > 0) {
-                char tmp[256];
-                for (;;) {
-                    ssize_t r = read(pipefd[0], tmp, sizeof(tmp));
-                    if (r > 0) {
-                        if (out_buf && used + 1 < out_cap) {
-                            size_t take = (size_t)r;
-                            if (take > out_cap - 1 - used) take = out_cap - 1 - used;
-                            memcpy(out_buf + used, tmp, take);
-                            used += take;
-                            out_buf[used] = '\0';
-                        }
-                    } else if (r == 0) {
-                        eof = true;
-                        break;
-                    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                        break;
-                    } else if (errno == EINTR) {
-                        continue;
-                    } else {
-                        eof = true;
-                        break;
-                    }
-                }
-            }
-        } else {
-            sleep_us(5000);
-        }
-        pid_t wr = waitpid(pid, &status, WNOHANG);
-        if (wr == pid) reaped = true;
-    }
-    /* Drain any trailing bytes before closing. */
-    if (!eof) {
-        char tmp[256];
-        ssize_t r;
-        while ((r = read(pipefd[0], tmp, sizeof(tmp))) > 0) {
-            if (out_buf && used + 1 < out_cap) {
-                size_t take = (size_t)r;
-                if (take > out_cap - 1 - used) take = out_cap - 1 - used;
-                memcpy(out_buf + used, tmp, take);
-                used += take;
-                out_buf[used] = '\0';
-            }
-        }
-    }
-    close(pipefd[0]);
-    kill(-pid, SIGKILL);
-    if (exit_code_out) {
-        *exit_code_out = WIFEXITED(status) ? WEXITSTATUS(status) : 128;
-    }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    int code = -1;
+    bool ok = kindle_run_cmd_capture(exe, argv, out_buf, out_cap, (unsigned)timeout_ms, &code);
+    if (exit_code_out) *exit_code_out = ok ? code : 128;
+    return ok && code == 0;
 }
 
 static bool parse_firmware_version(char out[64]) {
@@ -453,27 +315,7 @@ static void run_preflight(struct launcher *st) {
 }
 
 static bool generate_launch_token(char out[33]) {
-    unsigned char raw[16];
-    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    size_t got = 0;
-    while (got < sizeof(raw)) {
-        ssize_t r = read(fd, raw + got, sizeof(raw) - got);
-        if (r <= 0) {
-            if (r < 0 && errno == EINTR) continue;
-            close(fd);
-            return false;
-        }
-        got += (size_t)r;
-    }
-    close(fd);
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < 16; i++) {
-        out[i * 2] = hex[raw[i] >> 4];
-        out[i * 2 + 1] = hex[raw[i] & 0x0f];
-    }
-    out[32] = '\0';
-    return true;
+    return kindle_generate_nonce_hex32(out);
 }
 
 static void resolve_cache_and_helper(struct launcher *st) {
@@ -652,86 +494,29 @@ static bool publish_native_portrait(const struct launcher *st, bool is_resume) {
 }
 
 static void pause_window_manager(struct launcher *st) {
-    DIR *proc = opendir("/proc");
-    if (!proc) return;
-    struct dirent *ent;
-    while ((ent = readdir(proc)) != NULL && st->paused_wm_count < MAX_PAUSED_WM) {
-        if (!isdigit((unsigned char)ent->d_name[0])) continue;
-        char *end = NULL;
-        long pid_l = strtol(ent->d_name, &end, 10);
-        if (!end || *end != '\0' || pid_l <= 1) continue;
-        char comm_path[64], comm[64];
-        snprintf(comm_path, sizeof(comm_path), "/proc/%ld/comm", pid_l);
-        if (!read_first_line(comm_path, comm, sizeof(comm)) || strcmp(comm, "awesome") != 0) continue;
-        struct proc_info info;
-        if (!read_proc_stat((pid_t)pid_l, &info)) continue;
-        if (info.state == 'T' || info.state == 't') continue;
-        if (kill((pid_t)pid_l, SIGSTOP) == 0) {
-            struct proc_info after;
-            uint64_t birth = (read_proc_stat((pid_t)pid_l, &after) && after.birth == info.birth) ? info.birth : 0;
-            st->paused_wm[st->paused_wm_count].pid = (pid_t)pid_l;
-            st->paused_wm[st->paused_wm_count].birth = birth;
-            st->paused_wm_count++;
-            launch_trace(st, "awesome_paused");
-        }
+    size_t before = st->disp.wm_list.count;
+    (void)kindle_display_pause_wm_comm(&st->disp, "awesome", false);
+    if (st->disp.wm_list.count > before) {
+        launch_trace(st, "awesome_paused");
     }
-    closedir(proc);
 }
 
 static void take_display(struct launcher *st, bool framebuffer_first) {
-    if (st->display_owned) return;
-    st->display_owned = true;
+    if (st->disp.display_owned) return;
+    st->disp.display_owned = true;
     launch_trace(st, "native_take_begin");
     if (framebuffer_first) pause_window_manager(st);
-
-    char status_bin[PATH_MAX], stop_bin[PATH_MAX], start_bin[PATH_MAX];
-    if (find_in_path("status", status_bin) && find_in_path("stop", stop_bin) && find_in_path("start", start_bin)) {
-        char out[256];
-        char *st_argv[] = { status_bin, "statusbar", NULL };
-        if (run_cmd_capture(status_bin, st_argv, out, sizeof(out), BOUNDED_CMD_TIMEOUT_MS, NULL)) {
-            if (strstr(out, "start/running")) {
-                char stop_out[256];
-                char *sp_argv[] = { stop_bin, "statusbar", NULL };
-                if (run_cmd_capture(stop_bin, sp_argv, stop_out, sizeof(stop_out), BOUNDED_CMD_TIMEOUT_MS, NULL)) {
-                    st->statusbar_stopped = true;
-                    if (strstr(stop_out, "stop/waiting")) {
-                        st->statusbar_quiesced = true;
-                    } else if (run_cmd_capture(status_bin, st_argv, out, sizeof(out), BOUNDED_CMD_TIMEOUT_MS, NULL) &&
-                               strstr(out, "stop/waiting")) {
-                        st->statusbar_quiesced = true;
-                    }
-                }
-            } else if (strstr(out, "stop/waiting")) {
-                st->statusbar_quiesced = true;
-            }
-        }
-    }
-
+    (void)kindle_display_statusbar_quiesce(&st->disp, NULL, BOUNDED_CMD_TIMEOUT_MS, false, true);
     if (!framebuffer_first) pause_window_manager(st);
     launch_trace(st, "native_take_done");
 }
 
 static void release_display(struct launcher *st) {
-    if (!st->display_owned) return;
-    for (size_t i = 0; i < st->paused_wm_count; i++) {
-        kill(st->paused_wm[i].pid, SIGCONT);
-    }
-    st->paused_wm_count = 0;
-    if (st->statusbar_stopped) {
-        char start_bin[PATH_MAX];
-        if (find_in_path("start", start_bin)) {
-            char *argv[] = { start_bin, "statusbar", NULL };
-            (void)run_cmd_capture(start_bin, argv, NULL, 0, BOUNDED_CMD_TIMEOUT_MS, NULL);
-        }
-    }
-    st->statusbar_stopped = false;
-    st->statusbar_quiesced = false;
-    char xrefresh_bin[PATH_MAX];
-    if (find_in_path("xrefresh", xrefresh_bin)) {
-        char *argv[] = { xrefresh_bin, NULL };
-        (void)run_cmd_capture(xrefresh_bin, argv, NULL, 0, BOUNDED_CMD_TIMEOUT_MS, NULL);
-    }
-    st->display_owned = false;
+    if (!st->disp.display_owned) return;
+    (void)kindle_display_resume_wm(&st->disp);
+    (void)kindle_display_statusbar_restore(&st->disp, BOUNDED_CMD_TIMEOUT_MS);
+    (void)kindle_display_xrefresh(NULL, BOUNDED_CMD_TIMEOUT_MS);
+    st->disp.display_owned = false;
     launch_trace(st, "native_released");
 }
 
@@ -817,29 +602,20 @@ static bool launch_observer(struct launcher *st) {
 #define HOT_SQLITE_BYTES (4ULL * 1024ULL * 1024ULL)
 #define HOT_HELPER_BYTES (4ULL * 1024ULL * 1024ULL)
 
-static bool stamp_matches_file(const char *src, const char *dst) {
-    struct stat lst;
-    struct kindle_hp_stamp a, b;
-    if (lstat(dst, &lst) != 0 || !S_ISREG(lst.st_mode)) return false;
-    return kindle_hp_stat_file(src, &a) &&
-           kindle_hp_stat_file(dst, &b) &&
-           kindle_hp_stamp_matches(&a, &b, true);
-}
-
 static bool cache_mirror_is_current(const struct launcher *st) {
-    char src[PATH_MAX], dst[PATH_MAX];
-    if (!join_path(src, st->app_dir, "bilicomics") ||
-        !join_path(dst, st->cache_dir, "bilicomics") ||
-        !stamp_matches_file(src, dst) || access(dst, X_OK) != 0) {
+    char src_app[PATH_MAX], src_launcher[PATH_MAX], src_helper[PATH_MAX];
+    if (!join_path(src_app, st->app_dir, "bilicomics") ||
+        !join_path(src_launcher, st->app_dir, "bilicomics-launcher") ||
+        !join_path(src_helper, st->app_dir, "kindle-launcher-helper")) {
         return false;
     }
-    const char *aux[] = { "bilicomics-launcher", "kindle-launcher-helper" };
-    for (size_t i = 0; i < 2; i++) {
-        if (join_path(src, st->app_dir, aux[i]) && is_regular_no_symlink(src)) {
-            if (!join_path(dst, st->cache_dir, aux[i]) || !stamp_matches_file(src, dst)) {
-                return false;
-            }
-        }
+    struct kindle_sup_mirror_file files[3] = {
+        { .src_path = src_app, .dst_leaf = "bilicomics", .mode = 0755, .required = true },
+        { .src_path = src_launcher, .dst_leaf = "bilicomics-launcher", .mode = 0755, .required = false },
+        { .src_path = src_helper, .dst_leaf = "kindle-launcher-helper", .mode = 0755, .required = false },
+    };
+    if (!kindle_sup_cache_is_current(st->cache_dir, files, 3)) {
+        return false;
     }
     char src_fonts[PATH_MAX], dst_fonts[PATH_MAX];
     if (join_path(src_fonts, st->home_dir, "assets/fonts") && is_dir_no_symlink(src_fonts)) {
@@ -850,72 +626,31 @@ static bool cache_mirror_is_current(const struct launcher *st) {
     return true;
 }
 
-static void run_native_prefetch_child(const struct launcher *st) {
-    /* Stay in Best-Effort (BE/4) so nice -5 helper (--serve-logs / --relay-power-events)
-     * and foreground bilicomics (both CFQ BE/2) always preempt background readahead
-     * while idle eMMC windows still run full 512 KiB sequential bursts. */
-    kindle_hp_set_ioprio(KINDLE_HP_IOPRIO_BE4);
+static pid_t spawn_native_prefetch_child(const struct launcher *st) {
+    char db_path[PATH_MAX], exe_path[PATH_MAX], hot_path[PATH_MAX];
+    struct kindle_sup_prefetch_plan plan;
+    memset(&plan, 0, sizeof(plan));
+    plan.ioprio = KINDLE_HP_IOPRIO_BE4;
+    plan.filter_non_resident = true;
+    plan.fallback_prefix_bytes = HOT_FALLBACK_BYTES;
 
-    /* 1. Warm the helper binary first so --serve-logs and --relay-power-events
-     *    stop faulting randomly on cold start. */
     if (st->helper_bin[0]) {
-        (void)kindle_hp_prefetch_prefix(
-            st->helper_bin, HOT_HELPER_BYTES, KINDLE_HP_DEFAULT_CHUNK_BYTES, true);
+        plan.prefixes[plan.prefix_count++] = (struct kindle_sup_prefix_item){
+            .path = st->helper_bin, .max_bytes = HOT_HELPER_BYTES, .use_mincore = true
+        };
     }
-
-    /* 2. Warm SQLite state database so shelf metadata reads hit RAM. */
-    char db_path[PATH_MAX];
     if (join_path(db_path, st->data_dir, "state.sqlite3")) {
-        (void)kindle_hp_prefetch_prefix(
-            db_path, HOT_SQLITE_BYTES, KINDLE_HP_DEFAULT_CHUNK_BYTES, true);
+        plan.prefixes[plan.prefix_count++] = (struct kindle_sup_prefix_item){
+            .path = db_path, .max_bytes = HOT_SQLITE_BYTES, .use_mincore = true
+        };
     }
-
-    /* 3. Warm recorded KHOT0001 hot pages (or 4 MiB prefix fallback) of bilicomics. */
-    char exe_path[PATH_MAX], hot_path[PATH_MAX];
-    if (join_path(exe_path, st->cache_dir, "bilicomics") &&
-        join_path(hot_path, st->cache_dir, "hot-pages.v1")) {
-        struct kindle_hp_stamp exe_stamp;
-        if (kindle_hp_stat_file(exe_path, &exe_stamp) && exe_stamp.size > 0) {
-            struct kindle_hp_run *runs = (struct kindle_hp_run *)malloc(
-                KINDLE_HP_MAX_RUNS * sizeof(struct kindle_hp_run));
-            struct kindle_hp_run *cold = (struct kindle_hp_run *)malloc(
-                KINDLE_HP_MAX_RUNS * sizeof(struct kindle_hp_run));
-            if (runs && cold) {
-                size_t n_runs = 0;
-                if (kindle_hp_load_file(hot_path, &exe_stamp, true, NULL,
-                                        runs, KINDLE_HP_MAX_RUNS, &n_runs) &&
-                    n_runs > 0) {
-                    n_runs = kindle_hp_coalesce_runs(
-                        runs, n_runs,
-                        KINDLE_HP_DEFAULT_COALESCE_GAP,
-                        KINDLE_HP_DEFAULT_MAX_BYTES);
-                } else {
-                    uint64_t fb = exe_stamp.size < HOT_FALLBACK_BYTES
-                                      ? exe_stamp.size
-                                      : HOT_FALLBACK_BYTES;
-                    runs[0].offset = 0;
-                    runs[0].len = (uint32_t)fb;
-                    n_runs = (fb > 0) ? 1U : 0U;
-                }
-                if (n_runs > 0) {
-                    size_t n_cold = kindle_hp_filter_non_resident(
-                        exe_path, runs, n_runs, cold, KINDLE_HP_MAX_RUNS);
-                    if (n_cold > 0) {
-                        n_cold = kindle_hp_coalesce_runs(
-                            cold, n_cold,
-                            KINDLE_HP_DEFAULT_COALESCE_GAP,
-                            KINDLE_HP_DEFAULT_MAX_BYTES);
-                        (void)kindle_hp_pread_runs(
-                            exe_path, cold, n_cold,
-                            KINDLE_HP_DEFAULT_CHUNK_BYTES);
-                    }
-                }
-            }
-            free(cold);
-            free(runs);
-        }
+    if (join_path(exe_path, st->cache_dir, "bilicomics")) {
+        plan.exe_path = exe_path;
     }
-    _exit(0);
+    if (join_path(hot_path, st->cache_dir, "hot-pages.v1")) {
+        plan.hot_pages_path = hot_path;
+    }
+    return kindle_sup_prefetch_spawn(&plan);
 }
 
 static void launch_cache_warmer(struct launcher *st) {
@@ -924,21 +659,16 @@ static void launch_cache_warmer(struct launcher *st) {
     if (!join_path(ready_path, st->lock_dir, "app-cache-exe")) return;
 
     /* Fast path: when ext3 mirror is already up-to-date, publish readiness
-     * immediately in-process and run sequential cold-page prefetch directly in
-     * C without cold-loading the 486 KiB Rust helper binary. */
+     * immediately in-process and run sequential cold-page prefetch via shared
+     * `kindle_sup_prefetch_spawn` without cold-loading the Rust helper binary. */
     if (cache_mirror_is_current(st)) {
         char cached_exe[PATH_MAX], line[PATH_MAX + 2];
         if (join_path(cached_exe, st->cache_dir, "bilicomics") &&
             snprintf(line, sizeof(line), "%s\n", cached_exe) < (int)sizeof(line)) {
             write_file_atomic(st->lock_dir, "app-cache-exe", line);
         }
-        pid_t pid = fork();
-        if (pid == 0) {
-            (void)setpriority(PRIO_PROCESS, 0, 0);
-            run_native_prefetch_child(st);
-        } else if (pid > 0) {
-            st->cache_warm_pid = pid;
-        }
+        pid_t pid = spawn_native_prefetch_child(st);
+        if (pid > 0) st->cache_warm_pid = pid;
         return;
     }
 
@@ -1187,19 +917,7 @@ static void cache_fb_capability(struct launcher *st) {
 }
 
 static bool cover_sleep_can_own_display(const struct launcher *st) {
-    if (!st->cover_sleep_supported || !st->display_owned ||
-        !st->statusbar_quiesced || st->paused_wm_count == 0) {
-        return false;
-    }
-    struct stat sb;
-    if (lstat(PASSCODE_MARKER, &sb) == 0) return false;
-    for (size_t i = 0; i < st->paused_wm_count; i++) {
-        struct proc_info info;
-        if (st->paused_wm[i].birth == 0 || !read_proc_stat(st->paused_wm[i].pid, &info)) return false;
-        if (info.birth != st->paused_wm[i].birth) return false;
-        if (info.state != 'T' && info.state != 't') return false;
-    }
-    return true;
+    return kindle_cover_sleep_can_own_display(st->cover_sleep_supported, &st->disp, PASSCODE_MARKER);
 }
 
 static bool sleep_cover_records_match(const struct launcher *st) {
@@ -1214,28 +932,8 @@ static bool sleep_cover_records_match(const struct launcher *st) {
 }
 
 static bool cover_wake_power_active(void) {
-    const char *test_sock = getenv("BILICOMICS_TEST_DBUS_SOCKET");
-    const char *sock = (test_sock && *test_sock) ? test_sock : KINDLE_DBUS_DEFAULT_SOCKET;
-    uint64_t deadline = kindle_dbus_monotonic_ms() + BOUNDED_CMD_TIMEOUT_MS;
-    struct kindle_dbus_client dbus;
-    memset(&dbus, 0, sizeof(dbus));
-    dbus.fd = -1;
-    if (kindle_dbus_connect(&dbus, sock, deadline)) {
-        char state[64];
-        size_t len = 0;
-        bool ok = kindle_dbus_lipc_get_string(&dbus, "com.lab126.powerd", "state",
-                                              true, deadline, state, sizeof(state), &len);
-        kindle_dbus_close(&dbus);
-        if (ok) return strcmp(state, "active") == 0;
-    }
-
-    char lipc_bin[PATH_MAX], out[128];
-    if (!find_in_path("lipc-get-prop", lipc_bin)) return false;
-    char *argv[] = { lipc_bin, "-s", "com.lab126.powerd", "state", NULL };
-    if (!run_cmd_capture(lipc_bin, argv, out, sizeof(out), BOUNDED_CMD_TIMEOUT_MS, NULL)) return false;
-    char *nl = strchr(out, '\n');
-    if (nl) *nl = '\0';
-    return strcmp(out, "active") == 0;
+    return kindle_cover_wake_power_is_active(
+        getenv("BILICOMICS_TEST_DBUS_SOCKET"), BOUNDED_CMD_TIMEOUT_MS, true);
 }
 
 static void start_lifecycle_request(struct launcher *st, const char *action) {
@@ -1273,7 +971,7 @@ static void start_lifecycle_request(struct launcher *st, const char *action) {
 
 static void schedule_wake_probe(struct launcher *st, uint64_t delay_ms) {
     if (strcmp(st->app_phase, "sleeping") != 0 || !st->wake_pending || st->native_mode_pending) return;
-    if (st->display_owned && !st->sleep_cover_active) return;
+    if (st->disp.display_owned && !st->sleep_cover_active) return;
     st->wake_probe_seq++;
     st->wake_timer_active = true;
     st->wake_timer_deadline_ms = mono_ms() + delay_ms;
@@ -1306,7 +1004,7 @@ static void send_native_mode_barrier(struct launcher *st) {
 
 static void try_resume_application(struct launcher *st) {
     if (strcmp(st->app_phase, "sleeping") != 0 || !st->wake_pending || st->native_mode_pending) return;
-    if (st->sleep_cover_active && st->display_owned) {
+    if (st->sleep_cover_active && st->disp.display_owned) {
         if (!cover_sleep_can_own_display(st) || !fb_capability_current(st) || !sleep_cover_records_match(st)) {
             st->sleep_cover_active = false;
             st->wake_confirmed = false;
@@ -1330,7 +1028,7 @@ static void try_resume_application(struct launcher *st) {
             return;
         }
     }
-    if (st->display_owned) return;
+    if (st->disp.display_owned) return;
     if (st->wake_dismiss_generation != st->sleep_generation && !st->wake_fallback_allowed) {
         if (!st->wake_timer_active) schedule_wake_probe(st, 2000ULL);
         return;
@@ -1737,11 +1435,11 @@ static int run_detached(struct launcher *st) {
                                      (unsigned long long)st->native_mode_seq);
                             if (strcmp(start, expected) == 0 && st->native_mode_pending &&
                                 strcmp(st->app_phase, "sleeping") == 0 && st->wake_pending &&
-                                (!st->display_owned || st->sleep_cover_active)) {
+                                (!st->disp.display_owned || st->sleep_cover_active)) {
                                 st->native_mode_pending = false;
                                 bool fb_mode = (strcmp(st->native_resume_pres, "framebuffer") == 0);
                                 if (st->wake_confirmed) {
-                                    if (!st->display_owned) take_display(st, fb_mode);
+                                    if (!st->disp.display_owned) take_display(st, fb_mode);
                                     st->sleep_requested = false;
                                     strcpy(st->app_phase, "resuming");
                                     start_lifecycle_request(st, "resume");

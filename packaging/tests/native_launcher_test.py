@@ -25,6 +25,9 @@ HOT_PAGES_DIR = ROOT / "third_party" / "kindle-dev-kit" / "c" / "hot_pages"
 HOT_PAGES_SRC = HOT_PAGES_DIR / "kindle_hot_pages.c"
 LAUNCHER_LIB_DIR = ROOT / "third_party" / "kindle-dev-kit" / "c" / "launcher"
 LAUNCHER_LIB_SRC = LAUNCHER_LIB_DIR / "kindle_launcher.c"
+DISPLAY_CTL_SRC = LAUNCHER_LIB_DIR / "kindle_display_ctl.c"
+COVER_SLEEP_SRC = LAUNCHER_LIB_DIR / "kindle_cover_sleep.c"
+SUPERVISOR_SRC = LAUNCHER_LIB_DIR / "kindle_supervisor.c"
 
 FAKE_HELPER = r'''#!/usr/bin/env python3
 import os, select, signal, sys, time
@@ -171,6 +174,7 @@ class NativeLauncherTests(unittest.TestCase):
                 str(LAUNCHER_SRC), str(DBUS_SRC), str(EVDEV_SRC),
                 str(NATIVE_QUERY_SRC), str(SNAPSHOT_SRC),
                 str(HOT_PAGES_SRC), str(LAUNCHER_LIB_SRC),
+                str(DISPLAY_CTL_SRC), str(COVER_SLEEP_SRC), str(SUPERVISOR_SRC),
             ],
             check=True,
         )
