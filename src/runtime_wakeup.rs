@@ -1,42 +1,13 @@
 use std::{
     cell::Cell,
     rc::Rc,
-    sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 use bilicomics::ui::AppWindow;
+use kindle_hw::wake_gate::WakeGate;
 use serde::Serialize;
-
-/// A bounded notification token, independent from the number of completed jobs.
-#[derive(Default)]
-struct WakeGate {
-    queued: AtomicBool,
-    stopped: AtomicBool,
-}
-
-impl WakeGate {
-    fn request(&self) -> bool {
-        if self.stopped.load(Ordering::Acquire) || self.queued.swap(true, Ordering::AcqRel) {
-            return false;
-        }
-        if self.stopped.load(Ordering::Acquire) {
-            self.queued.store(false, Ordering::Release);
-            return false;
-        }
-        true
-    }
-
-    fn begin_dispatch(&self) -> bool {
-        self.queued.store(false, Ordering::Release);
-        !self.stopped.load(Ordering::Acquire)
-    }
-
-    fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
-        self.queued.store(false, Ordering::Release);
-    }
-}
 
 /// Owns only a weak window reference; workers never retain the application UI.
 #[derive(Clone)]
@@ -61,7 +32,7 @@ impl RuntimeWake {
             }
         }).is_err() {
             // A closed event loop is not a reason to retain a notification slot.
-            self.gate.queued.store(false, Ordering::Release);
+            self.gate.post_failed();
         }
     }
 
@@ -167,7 +138,7 @@ mod tests {
         gate.stop();
         assert!(!gate.begin_dispatch());
         assert!(!gate.request());
-        assert!(!gate.queued.load(Ordering::Acquire));
+        assert!(!gate.is_pending());
     }
 
     #[test]
