@@ -9,13 +9,20 @@ case "$#:${1-}" in
     *) printf 'Usage: %s ROOT [--byte-verified]\n' "$0" >&2; exit 64 ;;
 esac
 if [ -f /root/.cargo/env ]; then . /root/.cargo/env; fi
+# shellcheck source=third_party/kindle-dev-kit/sh/kindle-cross-build-lib.sh
+. "$ROOT/app/third_party/kindle-dev-kit/sh/kindle-cross-build-lib.sh"
+TARGET="$KINDLE_RUST_TARGET"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-12}"
+CARGO_BUILD_JOBS=$(kindle_cargo_build_jobs)
+export CARGO_BUILD_JOBS
+kindle_require_cmd cargo 'Rust Cargo is required'
+kindle_require_cmd python3 'Python 3 is required'
+ZIG_BIN=$(kindle_find_zig)
 cd "$ROOT/app"
 VERSION=$(python3 -c 'import pathlib,tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"])')
 case "$VERSION" in *[!A-Za-z0-9._-]*|'') printf '%s\n' 'Invalid package version.' >&2; exit 1 ;; esac
 STAGING="$ROOT/kindle-package"
-RELEASE="$CARGO_TARGET_DIR/armv7-unknown-linux-musleabihf/release"
+RELEASE="$CARGO_TARGET_DIR/$TARGET/release"
 ARCHIVE="$ROOT/app/artifacts/verification/bilicomics-kindle-$VERSION-dev.zip"
 BYTE_RECEIPT="${ARCHIVE%.zip}.byte-verification.json"
 mkdir -p artifacts/verification
@@ -29,15 +36,19 @@ if [ "$MODE" = byte-verified ]; then
     done
     mkdir "$STAGING"
 fi
-ORDER_SCRIPT="$ROOT/app/packaging/kindle/startup-text-order.ld"
-if [ -f "$ORDER_SCRIPT" ]; then
+ORDER_PROFILE="$ROOT/app/packaging/kindle/linker-profile.json"
+ORDER_SCRIPT="$CARGO_TARGET_DIR/startup-text-order.ld"
+if [ -f "$ORDER_PROFILE" ]; then
+    python3 "$ROOT/app/third_party/kindle-dev-kit/linker/generate_linker_script.py" \
+        --profile "$ORDER_PROFILE" \
+        --output "$ORDER_SCRIPT"
     export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-feature=+neon -C link-arg=-Wl,-T,$ORDER_SCRIPT"
 fi
-cargo zigbuild --locked --offline --release --target armv7-unknown-linux-musleabihf \
+cargo zigbuild --locked --offline --release --target "$TARGET" \
     --no-default-features --features kindle --bins > artifacts/verification/kindle-build.log 2>&1 || {
     cat artifacts/verification/kindle-build.log; exit 1;
 }
-zig cc -target arm-linux-musleabihf -Os -static -Wall -Wextra -Werror \
+"$ZIG_BIN" cc -target arm-linux-musleabihf -Os -static -Wall -Wextra -Werror \
     -I third_party/kindle-dev-kit/c/hot_pages \
     -I third_party/kindle-dev-kit/c/launcher \
     -o "$RELEASE/bilicomics-launcher" \
@@ -52,9 +63,9 @@ mkdir -p "$STAGING/notices/spatial-dither"
 mkdir -p "$STAGING/notices/aidoku-startup"
 mkdir -p "$STAGING/notices/aidoku-startup-sequence"
 mkdir -p "$STAGING/notices/aidoku-native-library-entry"
-cp "$RELEASE/bilicomics" "$STAGING/bilicomics/app/bilicomics"
-cp "$RELEASE/bilicomics-launcher" "$STAGING/bilicomics/app/bilicomics-launcher"
-cp "$RELEASE/kindle-launcher-helper" "$STAGING/bilicomics/app/kindle-launcher-helper"
+kindle_stage_binary "$RELEASE/bilicomics" "$STAGING/bilicomics/app/bilicomics"
+kindle_stage_binary "$RELEASE/bilicomics-launcher" "$STAGING/bilicomics/app/bilicomics-launcher"
+kindle_stage_binary "$RELEASE/kindle-launcher-helper" "$STAGING/bilicomics/app/kindle-launcher-helper"
 cp packaging/kindle/launch.sh "$STAGING/bilicomics/launch.sh"
 install -m 644 packaging/kindle/bilicomics-library-cover.png "$STAGING/bilicomics/assets/bilicomics-library-cover.png"
 for font in NotoSansSC-Regular.otf NotoSansSC-Medium.otf NotoSansSC-Bold.otf NotoSerifSC-Regular.otf NotoSerifSC-Bold.otf; do
