@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
-import { ActionButton, IconButton, Icon, BookCover, NavigationButton } from "widgets.slint";
+import { ActionButton, IconButton, Icon, BookCover, NavigationButton, WaitingIndicator } from "widgets.slint";
 import { TouchKeyboard } from "keyboard.slint";
 
 export struct ComicItem {
@@ -562,7 +562,6 @@ component CatalogNotice inherits Rectangle {
     property <length> bottom-padding: Theme.scribe ? 80px : 60px;
     property <length> title-height: Theme.scribe ? 44px : 32px;
     property <length> action-top: root.title-height + (Theme.scribe ? 24px : 20px);
-    property <length> wait-width: Theme.scribe ? 40px : 28px;
     property <length> wait-height: Theme.scribe ? 18px : 14px;
     Rectangle {
         x: root.edge; y: max(0px, (parent.height - root.bottom-padding - self.height) / 2);
@@ -572,13 +571,10 @@ component CatalogNotice inherits Rectangle {
             x: 0px; y: 0px; width: parent.width; height: root.title-height;
             text: root.title; font-size: root.heading-size; font-weight: 700; horizontal-alignment: center;
         }
-        if root.waiting: Rectangle {
+        if root.waiting: WaitingIndicator {
             x: (parent.width - self.width) / 2; y: root.action-top;
-            width: 4 * root.wait-width + 30px; height: root.wait-height;
-            for index in 4: Rectangle {
-                x: index * (root.wait-width + 10px); y: 0px; width: root.wait-width; height: parent.height;
-                border-width: 2px; border-color: Theme.ink; background: index == 1 ? Theme.ink : Theme.paper;
-            }
+            frame: 1;
+            gap: 10px;
         }
         if !root.waiting: HorizontalLayout {
             x: (parent.width - self.width) / 2; y: root.action-top;

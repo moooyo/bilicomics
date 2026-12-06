@@ -1,7 +1,7 @@
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import { KindleDashedRule, KindleDashedOutline } from "@kindle-ui/base/index.slint";
-import { KindleBottomNav, KindlePageBar, KindleSwipeArea } from "@kindle-ui/shell/index.slint";
+import { KindleBottomNav, KindlePageBar, KindleSwipeArea, KindleWaitingIndicator } from "@kindle-ui/shell/index.slint";
 
 export component Icon inherits Image {
     in property <string> kind;
@@ -134,20 +134,12 @@ export component ActionButton inherits Rectangle {
     }
 }
 
-export component WaitingIndicator inherits Rectangle {
+export component WaitingIndicator inherits KindleWaitingIndicator {
     in property <int> frame: -1;
-    in property <length> cell-width: Theme.scribe ? 40px : 28px;
-    in property <length> cell-height: Theme.scribe ? 18px : 14px;
-    in property <length> gap: Theme.scribe ? 10px : 8px;
-    width: 4 * root.cell-width + 3 * root.gap;
-    height: root.cell-height;
-    for index in 4: Rectangle {
-        x: index * (root.cell-width + root.gap);
-        y: 0px;
-        width: root.cell-width; height: root.cell-height;
-        border-width: 2px; border-color: Theme.ink;
-        background: index == root.frame ? Theme.ink : Theme.paper;
-    }
+    step: root.frame;
+    cell-width: Theme.scribe ? 40px : 28px;
+    cell-height: Theme.scribe ? 18px : 14px;
+    gap: Theme.scribe ? 10px : 8px;
 }
 
 export component ChoiceTile inherits Rectangle {

@@ -2,16 +2,17 @@
 
 use std::{
     cell::RefCell,
-    fs::{self, OpenOptions},
-    io::Write,
-    path::{Path, PathBuf},
-    sync::{Arc, atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering}},
+    fs,
+    path::PathBuf,
+    sync::{Arc, atomic::{AtomicBool, AtomicI32, Ordering}},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 
 #[cfg(any(not(unix), test))]
 use std::io::Read;
+#[cfg(test)]
+use std::{io::Write, path::Path};
 
 use crate::native_presentation::{NativePresentationContext, PrivateDirectory, single_record};
 
@@ -136,7 +137,6 @@ thread_local! { static BINDING: RefCell<Option<Binding>> = const { RefCell::new(
 
 static SIGNAL_WRITE: AtomicI32 = AtomicI32::new(-1);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
-static NEXT_FILE: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Clone)]
 struct LaunchContext {
@@ -226,9 +226,9 @@ impl LaunchContext {
         ensure!(!ack.deferred, "A pending power transition cannot be acknowledged");
         ensure!(self.request(request.event).as_ref() == Some(request), "The lifecycle request changed before acknowledgement");
         if ack.checkpoint_saved && ack.sleep_cover_presented && self.cover_requested(request)? {
-            atomic_marker(&self.directory, "sleep-cover-ready", &format!("{}\n", request.line()))?;
+            self.records.write_atomic("sleep-cover-ready", &format!("{}\n", request.line()))?;
         }
-        atomic_marker(&self.directory, "lifecycle-ack", &format!("{}:{}\n", request.line(),
+        self.records.write_atomic("lifecycle-ack", &format!("{}:{}\n", request.line(),
             if ack.checkpoint_saved { "ok" } else { "checkpoint-error" }))
     }
 
@@ -241,24 +241,9 @@ impl LaunchContext {
     }
 }
 
+#[cfg(test)]
 fn atomic_marker(directory: &Path, name: &str, content: &str) -> Result<()> {
-    let target = directory.join(name);
-    let temporary = directory.join(format!(".{name}.{}.{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
-    let result = (|| -> Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)] {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        file.write_all(content.as_bytes())?;
-        drop(file);
-        fs::rename(&temporary, &target)?;
-        Ok(())
-    })();
-    if result.is_err() { let _ = fs::remove_file(&temporary); }
-    result
+    PrivateDirectory::open(directory)?.write_atomic(name, content)
 }
 
 fn dispatch(event: PowerEvent) { dispatch_request(event, None); }
@@ -375,7 +360,7 @@ impl SignalBridge {
 
     fn publish_ready(&self) -> Result<()> {
         if let Some(context) = &self.context {
-            atomic_marker(&context.directory, "lifecycle-ready", &format!("{}\n", context.header()))?;
+            context.records.write_atomic("lifecycle-ready", &format!("{}\n", context.header()))?;
         }
         Ok(())
     }
@@ -587,6 +572,11 @@ mod tests {
     }
 
     fn context(directory: &Path) -> LaunchContext {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         LaunchContext::new(directory.to_owned(), "0123456789abcdef0123456789abcdef".into(), 1).unwrap()
     }
 

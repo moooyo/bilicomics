@@ -3,9 +3,7 @@
 //! The snapshot is output compensation, not a request to change the system theme.
 
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -13,11 +11,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use kindle_hw::powerd::PrivateRecordDir;
 
 const MAX_MARKER_BYTES: usize = 1024;
 const CAPABILITY_RECORD: &str = "native-output-capability";
 const PORTRAIT_RECORD: &str = "native-portrait-orientation";
 const RESUME_PORTRAIT_RECORD: &str = "resume-native-portrait-orientation";
+#[cfg(all(test, target_os = "linux"))]
 const CAPABILITY_PENDING: &str = "native-output-capability.pending";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -386,43 +386,19 @@ pub(crate) fn single_record(value: &str) -> Result<&str> {
     Ok(value)
 }
 
-/// Launcher lifecycle directory for bounded IPC marker reads and writes.
+/// Launcher lifecycle directory for bounded IPC marker reads and writes,
+/// backed by `kindle_hw::powerd::PrivateRecordDir`.
 pub(crate) struct PrivateDirectory {
-    path: PathBuf,
+    inner: PrivateRecordDir,
 }
 
 impl PrivateDirectory {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        ensure!(
-            path.is_absolute(),
-            "The lifecycle directory must be absolute"
-        );
-        ensure!(
-            fs::metadata(path)
-                .context("Inspect lifecycle directory")?
-                .is_dir(),
-            "The lifecycle directory must be a directory"
-        );
-        Ok(Self {
-            path: path.to_owned(),
-        })
+        let inner = PrivateRecordDir::open(path).context("Inspect lifecycle directory")?;
+        Ok(Self { inner })
     }
 
     pub(crate) fn read_optional(&self, name: &str) -> Result<Option<String>> {
-        match self.read(name) {
-            Ok(value) => Ok(Some(value)),
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    pub(crate) fn read(&self, name: &str) -> Result<String> {
         ensure!(
             !name.is_empty()
                 && name
@@ -430,48 +406,41 @@ impl PrivateDirectory {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
             "Invalid lifecycle marker name"
         );
-        let file = File::open(self.path.join(name))?;
-        let mut bytes = Vec::new();
-        file.take((MAX_MARKER_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= MAX_MARKER_BYTES,
-            "The lifecycle marker exceeded its size bound"
-        );
-        Ok(String::from_utf8(bytes)?)
+        let value = self.inner.read_bounded_fd(name)?;
+        if let Some(ref text) = value {
+            ensure!(
+                text.len() <= MAX_MARKER_BYTES,
+                "The lifecycle marker exceeded its size bound"
+            );
+        }
+        Ok(value)
     }
 
-    fn publish_capability(&self, content: &str) -> Result<()> {
+    pub(crate) fn read(&self, name: &str) -> Result<String> {
+        self.read_optional(name)?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound).into())
+    }
+
+    pub(crate) fn write_atomic(&self, name: &str, content: &str) -> Result<()> {
         ensure!(
             content.len() <= MAX_MARKER_BYTES,
             "The private marker is too large"
         );
-        let pending = self.path.join(CAPABILITY_PENDING);
-        let target = self.path.join(CAPABILITY_RECORD);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&pending)?;
-        let result = (|| -> Result<()> {
-            file.write_all(content.as_bytes())?;
-            drop(file);
-            fs::rename(&pending, &target).context("Publish the private output capability")?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&pending);
-        }
-        result
+        self.inner.write_atomic(name, content).map_err(Into::into)
+    }
+
+    fn publish_capability(&self, content: &str) -> Result<()> {
+        self.write_atomic(CAPABILITY_RECORD, content)
+            .context("Publish the private output capability")
     }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use std::fs::{self, File};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
 
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
@@ -485,7 +454,7 @@ mod tests {
         fn new() -> Self {
             let temporary = tempfile::tempdir().unwrap();
             let lock = temporary.path().join("lock");
-            fs::create_dir(&lock).unwrap();
+            fs::DirBuilder::new().mode(0o700).create(&lock).unwrap();
             let mut context = NativePresentationContext::new(
                 Arc::new(PrivateDirectory::open(&lock).unwrap()),
                 7,
@@ -508,8 +477,21 @@ mod tests {
             result
         }
 
+        fn raw(&self, name: &str, content: &str) {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(self.lock.join(name))
+                .unwrap();
+            file.write_all(content.as_bytes()).unwrap();
+        }
+
         fn record(&self, name: &str, value: &str) {
-            fs::write(self.lock.join(name), format!("{value}\n")).unwrap();
+            self.raw(name, &format!("{value}\n"));
         }
 
         fn resume(&self, sequence: u64, mode: &str) {
@@ -700,7 +682,7 @@ mod tests {
             format!("8:{NONCE}:U:3\n"),
             "7:ffffffffffffffffffffffffffffffff:U:3\n".into(),
         ] {
-            fs::write(fixture.lock.join(PORTRAIT_RECORD), &raw).unwrap();
+            fixture.raw(PORTRAIT_RECORD, &raw);
             assert!(
                 fixture
                     .context
@@ -722,7 +704,7 @@ mod tests {
             format!("7:{NONCE}:08:CALIBRATED\n"),
             format!("8:{NONCE}:8:CALIBRATED\n"),
         ] {
-            fs::write(fixture.lock.join(RESUME_PORTRAIT_RECORD), &raw).unwrap();
+            fixture.raw(RESUME_PORTRAIT_RECORD, &raw);
             assert!(
                 fixture
                     .context
@@ -958,7 +940,7 @@ mod tests {
             format!("7:{NONCE}:303:framebuffer8\r\n"),
             format!("7:{NONCE}:303:framebuffer8\n\n"),
         ] {
-            fs::write(fixture.lock.join(CAPABILITY_RECORD), &capability).unwrap();
+            fixture.raw(CAPABILITY_RECORD, &capability);
             assert!(
                 fixture.context.resume_presentation_request().is_err(),
                 "{capability:?}"
@@ -972,7 +954,7 @@ mod tests {
             format!("7:{NONCE}:8:framebuffer\n"),
             format!("7:{NONCE}:8:FRAMEBUFFER:extra\n"),
         ] {
-            fs::write(fixture.lock.join("resume-native-epdc-mode"), &record).unwrap();
+            fixture.raw("resume-native-epdc-mode", &record);
             assert!(
                 fixture.context.resume_presentation_request().is_err(),
                 "{record:?}"

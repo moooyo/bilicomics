@@ -2,6 +2,9 @@ use super::{
     DeviceControl, DeviceProfile, PlatformCapabilities, PlatformError,
     validate_native_launch_approval,
 };
+use kindle_hw::powerd_props::{
+    POWERD_SERVICE, PowerdLipcTransport, PowerdPropError, PowerdProps,
+};
 use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -37,28 +40,46 @@ impl NativeControl {
         })
     }
 
-    fn get_integer(&self, property: &str) -> Result<u8, PlatformError> {
+    fn powerd(&self) -> PowerdProps<&Self> {
+        PowerdProps::new(self)
+    }
+}
+
+impl PowerdLipcTransport for &NativeControl {
+    type Error = PlatformError;
+
+    fn get_powerd_raw(&self, property: &str) -> Result<String, Self::Error> {
         let program = self
             .get_property
             .as_deref()
             .ok_or(PlatformError::Unsupported("lipc"))?;
-        let output = run_command(program, &["com.lab126.powerd", property])?;
-        output
-            .trim()
-            .parse::<u8>()
-            .map_err(|_| PlatformError::Operation("powerd returned a nonnumeric value".into()))
+        run_command(program, &[POWERD_SERVICE, property])
     }
 
-    fn set_integer(&self, property: &str, value: u8) -> Result<(), PlatformError> {
+    fn set_powerd_int(&self, property: &str, value: i32) -> Result<(), Self::Error> {
         let program = self
             .set_property
             .as_deref()
             .ok_or(PlatformError::Unsupported("lipc"))?;
         run_command(
             program,
-            &["-i", "com.lab126.powerd", property, &value.to_string()],
+            &["-i", POWERD_SERVICE, property, &value.to_string()],
         )?;
         Ok(())
+    }
+}
+
+fn map_powerd_error(error: PowerdPropError<PlatformError>) -> PlatformError {
+    match error {
+        PowerdPropError::Transport(inner) => inner,
+        PowerdPropError::NonNumeric { .. } => {
+            PlatformError::Operation("powerd returned a nonnumeric value".into())
+        }
+        PowerdPropError::OutOfRange { property, .. } => PlatformError::InvalidValue(match property {
+            kindle_hw::powerd_props::PROP_FL_INTENSITY => "brightness must be between 0 and 24",
+            kindle_hw::powerd_props::PROP_AMBER_LEVEL => "warmth must be between 0 and 24",
+            _ => "battery percentage must be in 0..=100",
+        }),
     }
 }
 
@@ -81,39 +102,25 @@ impl DeviceControl for NativeControl {
     }
 
     fn brightness(&self) -> Result<u8, PlatformError> {
-        self.get_integer("flIntensity")
+        self.powerd().brightness().map_err(map_powerd_error)
     }
 
     fn set_brightness(&self, value: u8) -> Result<(), PlatformError> {
-        if value > 24 {
-            return Err(PlatformError::InvalidValue(
-                "brightness must be between 0 and 24",
-            ));
-        }
-        self.set_integer("flIntensity", value)
+        self.powerd()
+            .set_brightness(value)
+            .map_err(map_powerd_error)
     }
 
     fn warmth(&self) -> Result<u8, PlatformError> {
-        self.get_integer("currentAmberLevel")
+        self.powerd().warmth().map_err(map_powerd_error)
     }
 
     fn set_warmth(&self, value: u8) -> Result<(), PlatformError> {
-        if value > 24 {
-            return Err(PlatformError::InvalidValue(
-                "warmth must be between 0 and 24",
-            ));
-        }
-        self.set_integer("currentAmberLevel", value)
+        self.powerd().set_warmth(value).map_err(map_powerd_error)
     }
 
     fn battery_percentage(&self) -> Result<u8, PlatformError> {
-        let value = self.get_integer("battLevel")?;
-        if value > 100 {
-            return Err(PlatformError::InvalidValue(
-                "battery percentage must be in 0..=100",
-            ));
-        }
-        Ok(value)
+        self.powerd().battery_percentage().map_err(map_powerd_error)
     }
 
     fn set_inverted(&self, _: bool) -> Result<(), PlatformError> {
@@ -121,7 +128,7 @@ impl DeviceControl for NativeControl {
     }
 
     fn reset_idle_timer(&self) -> Result<(), PlatformError> {
-        self.set_integer("touchScreenSaverTimeout", 1)
+        self.powerd().reset_idle_timer().map_err(map_powerd_error)
     }
 }
 
