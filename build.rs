@@ -99,7 +99,7 @@ fn prepare_bundled_fonts(output: &std::path::Path) {
 }
 
 fn prepare_pinyin_dictionary(output: &std::path::Path) {
-    let source = "assets/pinyin/dictionary.tsv";
+    let source = "third_party/kindle-dev-kit/assets/pinyin/dictionary.tsv";
     println!("cargo:rerun-if-changed={source}");
     let raw = fs::read(source).expect("Read bundled pinyin dictionary");
     let mut encoder = flate2::GzBuilder::new()

@@ -41,7 +41,9 @@ def main() -> None:
         | collect_codepoints_from_files(ROOT, ("assets/i18n/*.json", "ui/**/*.slint", "src/**/*.rs"))
         | set(map(ord, FRAME1_UI_CHARS))
     )
-    freq_ranks = collect_pinyin_frequency_ranks(ROOT / "assets/pinyin/dictionary.tsv")
+    freq_ranks = collect_pinyin_frequency_ranks(
+        ROOT / "third_party/kindle-dev-kit/assets/pinyin/dictionary.tsv"
+    )
     kana = collect_kana()
     freq_ordered = [cp for cp, _ in sorted(freq_ranks.items(), key=lambda kv: (kv[1], kv[0]))]
     regular_points = ui | kana | set(freq_ordered[:TOP_REGULAR_CJK_COUNT])

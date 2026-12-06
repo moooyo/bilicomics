@@ -13,7 +13,7 @@ This file records principal reused sources and assets. It does not select this p
 | wasm3 | `vendor/bili-protocol/wasm3/` | MIT; original LICENSE retained |
 | cJSON | `vendor/bili-protocol/cjson/` | MIT; original LICENSE retained |
 | Mbed TLS subset | `vendor/bili-protocol/legacy_v5/vendor/mbedtls/` | Apache-2.0 option; original LICENSE, manifests, and patches retained |
-| Pinyin dictionary | `assets/pinyin/` | AOSP-derived; original Apache-2.0 attribution and license retained |
+| Pinyin dictionary | `third_party/kindle-dev-kit/assets/pinyin/`, `assets/pinyin/` | AOSP-derived canonical `dictionary.tsv` and generator from `kindle-dev-kit`; original Apache-2.0 attribution and notice retained in `assets/pinyin/` |
 | Noto Sans and Serif CJK SC | `assets/fonts/` | SIL Open Font License 1.1; original copyright and notices retained |
 | Fictional preview artwork | `assets/demo/` | Exported from the user-supplied design snapshot; see `docs/DESIGN_SOURCE.md` |
 | Rust dependencies, including Slint | `Cargo.toml`, `Cargo.lock` | Individual package licenses and distribution model require review before public release |
