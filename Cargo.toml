@@ -161,6 +161,11 @@ inherits = "release"
 lto = "thin"
 codegen-units = 1
 
+# Skip heavy LLVM optimization on the generated Slint UI glue crate during day-to-day
+# iteration while keeping hot software-rendering/imaging crates at `opt-level = 3`.
+[profile.release-fast.package.bilicomics-ui]
+opt-level = 0
+
 [profile.dev]
 debug = 0
 incremental = true
