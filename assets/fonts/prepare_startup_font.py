@@ -169,8 +169,12 @@ def prepare(source_path: Path, strings_path: Path, output_path: Path,
     strings = strings_path.read_bytes()
     codepoints, labels, charset_hash = collect_characters(strings)
     notices = {}
+    kit_font_licenses = license_dir.parents[1] / "third_party/kindle-dev-kit/assets/fonts"
     for filename in LICENSE_FILES:
-        notice = (license_dir / filename).read_bytes()
+        notice_path = license_dir / filename
+        if not notice_path.is_file():
+            notice_path = kit_font_licenses / filename
+        notice = notice_path.read_bytes()
         notices[filename] = {"sha256": sha256(notice), "bytes": len(notice)}
 
     original = TTFont(io.BytesIO(source), recalcTimestamp=False)

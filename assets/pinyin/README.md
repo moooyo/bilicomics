@@ -18,7 +18,9 @@ choosing their component characters rather than a whole-phrase candidate.
 - Source file: [`jni/data/rawdict_utf16_65105_freq.txt`](https://android.googlesource.com/platform/packages/inputmethods/PinyinIME/+/49aebad1c1cfbbcaa9288ffed5161e79e57c3679/jni/data/rawdict_utf16_65105_freq.txt).
 - Copyright: 2009, The Android Open Source Project.
 - License: Apache License, Version 2.0. The complete upstream NOTICE, including
-  its license text, is retained verbatim in `LICENSE-AOSP.txt`.
+  its license text, is retained verbatim in
+  `third_party/kindle-dev-kit/assets/pinyin/LICENSE-AOSP.txt` (bundled alongside
+  this file in `notices/pinyin/LICENSE-AOSP.txt`).
 
 The dictionary license applies to this bundled data. It does not choose the
 application's project license.

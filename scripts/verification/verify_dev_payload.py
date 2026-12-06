@@ -64,6 +64,12 @@ SOURCE_FILES = {
     "notices/protocol/mbedtls-LICENSE": "vendor/bili-protocol/legacy_v5/vendor/mbedtls/LICENSE",
     "notices/jpeg/0001-strict-entropy-completeness.patch":
         "vendor/zune-jpeg/patches/0001-strict-entropy-completeness.patch",
+    "notices/pinyin/LICENSE-AOSP.txt":
+        "third_party/kindle-dev-kit/assets/pinyin/LICENSE-AOSP.txt",
+    "notices/fonts/NotoSansCJK-LICENSE.txt":
+        "third_party/kindle-dev-kit/assets/fonts/NotoSansCJK-LICENSE.txt",
+    "notices/fonts/NotoSerifCJK-LICENSE.txt":
+        "third_party/kindle-dev-kit/assets/fonts/NotoSerifCJK-LICENSE.txt",
 }
 NOTICE_DIRS = {
     "kindle-dev-kit": "third_party/kindle-dev-kit",

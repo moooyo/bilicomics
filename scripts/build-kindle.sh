@@ -75,9 +75,11 @@ cp third_party/kindle-dev-kit/crates/slint-backend-kindle/LICENSE-MIT \
     third_party/kindle-dev-kit/crates/slint-backend-kindle/LICENSE-APACHE \
     third_party/kindle-dev-kit/crates/slint-backend-kindle/UPSTREAM_REVISION \
     third_party/kindle-dev-kit/crates/slint-backend-kindle/PATCHES.md "$STAGING/notices/backend/"
-cp assets/fonts/OFL.txt assets/fonts/NotoSansCJK-LICENSE.txt assets/fonts/NotoSerifCJK-LICENSE.txt assets/fonts/NOTICES.txt "$STAGING/notices/fonts/"
+cp assets/fonts/OFL.txt assets/fonts/NOTICES.txt \
+    third_party/kindle-dev-kit/assets/fonts/NotoSansCJK-LICENSE.txt \
+    third_party/kindle-dev-kit/assets/fonts/NotoSerifCJK-LICENSE.txt "$STAGING/notices/fonts/"
 cp assets/fonts/startup-manifest.json "$STAGING/notices/fonts/startup-manifest.json"
-cp assets/pinyin/LICENSE-AOSP.txt assets/pinyin/README.md "$STAGING/notices/pinyin/"
+cp third_party/kindle-dev-kit/assets/pinyin/LICENSE-AOSP.txt assets/pinyin/README.md "$STAGING/notices/pinyin/"
 cp vendor/bili-protocol/README.md "$STAGING/notices/protocol/README.md"
 cp vendor/bili-protocol/wasm3/LICENSE "$STAGING/notices/protocol/wasm3-LICENSE"
 cp vendor/bili-protocol/cjson/LICENSE "$STAGING/notices/protocol/cjson-LICENSE"

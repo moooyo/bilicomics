@@ -35,5 +35,6 @@ BiliComics retains its existing five-face set and public font-loading API. The
 font tests compare every generated payload byte with its canonical gzip source,
 verify static pointer sharing, and cover interrupted or rejected delivery.
 
-Original font licenses and copyright notices remain in `OFL.txt`,
-`NotoSansCJK-LICENSE.txt`, `NotoSerifCJK-LICENSE.txt`, and `NOTICES.txt`.
+Original font licenses and copyright notices remain in `OFL.txt`, `NOTICES.txt`,
+and the shared `third_party/kindle-dev-kit/assets/fonts/NotoSansCJK-LICENSE.txt`
+and `NotoSerifCJK-LICENSE.txt` (all bundled under `notices/fonts/`).
