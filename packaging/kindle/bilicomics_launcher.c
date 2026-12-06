@@ -26,8 +26,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "kindle_dbus.h"
 #include "kindle_hot_pages.h"
 #include "kindle_launcher.h"
+#include "kindle_startup_snapshot.h"
 
 #define LOCK_DIR_DEFAULT "/tmp/bilicomics-launcher.lock"
 #define MAX_PAUSED_WM KINDLE_LAUNCHER_MAX_PAUSED_WM
@@ -531,6 +533,61 @@ static bool parse_native_capture_line(const char *line, char mode[16], char dir[
         return true;
     }
     return false;
+}
+
+static bool capture_native_display_in_process(struct launcher *st, bool *not_active_out) {
+    *not_active_out = false;
+    const char *test_sock = getenv("BILICOMICS_TEST_DBUS_SOCKET");
+    const char *sock = (test_sock && *test_sock) ? test_sock : KINDLE_DBUS_DEFAULT_SOCKET;
+    uint64_t deadline = kindle_dbus_monotonic_ms() + BOUNDED_CMD_TIMEOUT_MS;
+
+    struct kindle_dbus_client dbus;
+    memset(&dbus, 0, sizeof(dbus));
+    dbus.fd = -1;
+    if (!kindle_dbus_connect(&dbus, sock, deadline)) {
+        return false;
+    }
+
+    const char *dev_input = getenv("BILICOMICS_TEST_DEV_INPUT");
+    const char *sysfs_input = getenv("BILICOMICS_TEST_SYSFS_INPUT");
+    const char *mock_evdev = getenv("BILICOMICS_TEST_MOCK_EVDEV");
+    const char *fb_rot_env = getenv("BILICOMICS_TEST_FB_ROTATE");
+
+    struct kindle_startup_snapshot_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.profile = st->profile;
+    opts.with_cover_sleep = false;
+    opts.with_native_theme = true;
+    opts.skip_wm_scan = true;
+    opts.verify_epdc_stable = true;
+    opts.dev_input_root = (dev_input && *dev_input) ? dev_input : NULL;
+    opts.sysfs_input_root = (sysfs_input && *sysfs_input) ? sysfs_input : NULL;
+    opts.allow_mock_evdev = (mock_evdev && strcmp(mock_evdev, "1") == 0);
+    opts.fb_rotate_override = (fb_rot_env && *fb_rot_env) ? atoi(fb_rot_env) : -1;
+
+    struct kindle_startup_snapshot_result snap;
+    bool ok = kindle_startup_snapshot_run(&dbus, &opts, deadline, &snap);
+    kindle_dbus_close(&dbus);
+    if (!ok) {
+        return false;
+    }
+    if (snap.power_active == 0) {
+        st->native_epdc_mode[0] = '\0';
+        st->native_portrait_dir[0] = '\0';
+        st->native_portrait_rot[0] = '\0';
+        *not_active_out = true;
+        return true;
+    }
+    if (snap.power_active != 1 || !snap.epdc[0] || !snap.portrait[0]) {
+        return false;
+    }
+    char line[64];
+    int n = snprintf(line, sizeof(line), "ready:%s:%s", snap.epdc, snap.portrait);
+    if (n <= 0 || n >= (int)sizeof(line)) {
+        return false;
+    }
+    return parse_native_capture_line(line, st->native_epdc_mode, st->native_portrait_dir,
+                                     st->native_portrait_rot, not_active_out);
 }
 
 static bool capture_native_display_fallback(struct launcher *st, bool *not_active_out) {
@@ -1157,6 +1214,21 @@ static bool sleep_cover_records_match(const struct launcher *st) {
 }
 
 static bool cover_wake_power_active(void) {
+    const char *test_sock = getenv("BILICOMICS_TEST_DBUS_SOCKET");
+    const char *sock = (test_sock && *test_sock) ? test_sock : KINDLE_DBUS_DEFAULT_SOCKET;
+    uint64_t deadline = kindle_dbus_monotonic_ms() + BOUNDED_CMD_TIMEOUT_MS;
+    struct kindle_dbus_client dbus;
+    memset(&dbus, 0, sizeof(dbus));
+    dbus.fd = -1;
+    if (kindle_dbus_connect(&dbus, sock, deadline)) {
+        char state[64];
+        size_t len = 0;
+        bool ok = kindle_dbus_lipc_get_string(&dbus, "com.lab126.powerd", "state",
+                                              true, deadline, state, sizeof(state), &len);
+        kindle_dbus_close(&dbus);
+        if (ok) return strcmp(state, "active") == 0;
+    }
+
     char lipc_bin[PATH_MAX], out[128];
     if (!find_in_path("lipc-get-prop", lipc_bin)) return false;
     char *argv[] = { lipc_bin, "-s", "com.lab126.powerd", "state", NULL };
@@ -1278,7 +1350,8 @@ static void try_resume_application(struct launcher *st) {
     strcpy(st->native_resume_pres, "observed");
     launch_trace(st, "wake_sample_begin");
     bool not_active = false;
-    bool ok = capture_native_display_fallback(st, &not_active);
+    bool ok = capture_native_display_in_process(st, &not_active);
+    if (!ok) ok = capture_native_display_fallback(st, &not_active);
     if (ok && not_active) {
         launch_trace(st, "wake_sample_inactive");
         st->native_mode_pending = false;
@@ -1496,8 +1569,17 @@ static int run_detached(struct launcher *st) {
 
     launch_trace(st, "startup_sample_begin");
     bool not_active = false;
-    bool cap_ok = consume_observer_startup_capture(st, &not_active);
-    if (!cap_ok) cap_ok = capture_native_display_fallback(st, &not_active);
+    bool cap_ok = capture_native_display_in_process(st, &not_active);
+    if (cap_ok) {
+        char stale_cap[PATH_MAX];
+        int sn = snprintf(stale_cap, sizeof(stale_cap), "%s/observer-startup-capture.%llu.%s.%d",
+                          st->lock_dir, (unsigned long long)st->app_generation,
+                          st->launch_token, (int)st->observer_pid);
+        if (sn > 0 && sn < (int)sizeof(stale_cap)) unlink(stale_cap);
+    } else {
+        cap_ok = consume_observer_startup_capture(st, &not_active);
+        if (!cap_ok) cap_ok = capture_native_display_fallback(st, &not_active);
+    }
     if (!cap_ok || not_active || !st->native_epdc_mode[0]) {
         fprintf(stderr, "bilicomics: The native display mode could not be read before startup.\n");
         cleanup_all(st, 1);

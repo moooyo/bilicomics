@@ -49,10 +49,16 @@ cargo zigbuild --locked --offline --release --target "$TARGET" \
     cat artifacts/verification/kindle-build.log; exit 1;
 }
 "$ZIG_BIN" cc -target arm-linux-musleabihf -Os -static -Wall -Wextra -Werror \
+    -I third_party/kindle-dev-kit/c/dbus_lipc \
+    -I third_party/kindle-dev-kit/c/native_query \
     -I third_party/kindle-dev-kit/c/hot_pages \
     -I third_party/kindle-dev-kit/c/launcher \
     -o "$RELEASE/bilicomics-launcher" \
     packaging/kindle/bilicomics_launcher.c \
+    third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c \
+    third_party/kindle-dev-kit/c/native_query/kindle_evdev_probe.c \
+    third_party/kindle-dev-kit/c/native_query/kindle_native_query.c \
+    third_party/kindle-dev-kit/c/native_query/kindle_startup_snapshot.c \
     third_party/kindle-dev-kit/c/hot_pages/kindle_hot_pages.c \
     third_party/kindle-dev-kit/c/launcher/kindle_launcher.c
 mkdir -p "$STAGING/bilicomics/app" "$STAGING/bilicomics/assets/fonts" "$STAGING/bilicomics/assets/demo/covers" "$STAGING/bilicomics/assets/demo/pages" "$STAGING/bilicomics/data" "$STAGING/documents"
