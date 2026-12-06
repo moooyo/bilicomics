@@ -151,11 +151,13 @@ opt-level = 3
 
 # Parallel ThinLTO profile for fast day-to-day UI/feature iteration
 # (`cargo build --profile release-fast`, outputs under `target/<triple>/release-fast/`).
+# Keeping `codegen-units = 1` avoids the ~20% `.text` bloat and hot-kernel regressions of
+# `codegen-units = 16` while still parallelizing ThinLTO across dependency crates.
 # Keep `--release` (fat LTO, codegen-units = 1) for cold-start benchmarks and official bundles.
 [profile.release-fast]
 inherits = "release"
 lto = "thin"
-codegen-units = 16
+codegen-units = 1
 
 [profile.dev]
 debug = 0
