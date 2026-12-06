@@ -2502,9 +2502,7 @@ dependencies = [
 
 [[package]]
 name = "image-webp"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
+version = "0.2.5"
 dependencies = [
  "byteorder-lite",
  "quick-error",
@@ -2739,6 +2737,9 @@ dependencies = [
 [[package]]
 name = "kindle-imaging"
 version = "0.1.0"
+dependencies = [
+ "image-webp",
+]
 
 [[package]]
 name = "kindle-ime"
@@ -3758,8 +3759,6 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "png"
 version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
 dependencies = [
  "bitflags 2.13.2",
  "crc32fast",

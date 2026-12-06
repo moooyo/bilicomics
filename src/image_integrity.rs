@@ -261,7 +261,7 @@ pub(crate) fn decode_local_image_cancellable_profiled(
             }
             ImageFormat::WebP => {
                 if is_cancelled() { return Ok(None); }
-                let decoder = profile::measure(&mut timing, "integrity_validation", || {
+                let (width, height, decoder) = profile::measure(&mut timing, "integrity_validation", || {
                     validate_webp(encoded)?;
                     let mut reader = ImageReader::with_format(Cursor::new(encoded), ImageFormat::WebP);
                     reader.limits(decode_limits());
@@ -271,11 +271,34 @@ pub(crate) fn decode_local_image_cancellable_profiled(
                     if decoder.total_bytes() > MAX_DECODE_ALLOCATION {
                         return Err(Fault::resource("image_decode_allocation_limit"));
                     }
-                    Ok(decoder)
+                    Ok((width, height, decoder))
                 }, Result::is_ok)?;
                 if is_cancelled() { return Ok(None); }
-                profile::measure(&mut timing, "decode",
-                    || DynamicImage::from_decoder(decoder).map_err(decoder_fault), Result::is_ok)?
+                profile::measure(&mut timing, "decode", || {
+                    match kindle_imaging::decode_webp_direct_luma(
+                        encoded,
+                        width as usize,
+                        height as usize,
+                        MAX_DECODE_ALLOCATION as usize,
+                    ) {
+                        Ok(Some((w, h, pixels))) if w == width && h == height => {
+                            let gray = image::GrayImage::from_raw(w, h, pixels)
+                                .ok_or_else(|| Fault::corrupt("image_decode_failed"))?;
+                            Ok(DynamicImage::ImageLuma8(gray))
+                        }
+                        Ok(Some(_)) => Err(Fault::corrupt("image_geometry_changed")),
+                        Ok(None) => DynamicImage::from_decoder(decoder).map_err(decoder_fault),
+                        Err(kindle_imaging::WebpDecodeError::DimensionLimit) => {
+                            Err(Fault::resource("image_pixel_limit"))
+                        }
+                        Err(kindle_imaging::WebpDecodeError::AllocationLimit) => {
+                            Err(Fault::resource("image_decode_allocation_limit"))
+                        }
+                        Err(kindle_imaging::WebpDecodeError::Decode(_)) => {
+                            Err(Fault::corrupt("image_decode_failed"))
+                        }
+                    }
+                }, Result::is_ok)?
             }
             _ => unreachable!(),
         };
