@@ -1693,6 +1693,8 @@ fn prepare_gray_source(proof: &ValidatedImage,
         // A grayscale source already has exactly the required opaque pixels.
         image::DynamicImage::ImageLuma8(grayscale) => grayscale,
         image::DynamicImage::ImageRgb8(rgb) => rgb8_to_gray(&rgb, is_cancelled)?,
+        image::DynamicImage::ImageRgba8(rgba) => rgba8_to_gray(&rgba, is_cancelled)?,
+        image::DynamicImage::ImageLumaA8(luma_a) => luma_a8_to_gray(&luma_a, is_cancelled)?,
         decoded => {
             let (width, height) = decoded.dimensions();
             let mut grayscale = GrayImage::new(width, height);
@@ -1721,6 +1723,34 @@ fn rgb8_to_gray(source: &image::RgbImage, is_cancelled: &dyn Fn() -> bool) -> Op
         .zip(output.chunks_exact_mut(width)).enumerate() {
         if row % 32 == 0 && is_cancelled() { return None; }
         kindle_imaging::rgb8_row_to_gray(output, input);
+    }
+    Some(grayscale)
+}
+
+fn rgba8_to_gray(source: &image::RgbaImage, is_cancelled: &dyn Fn() -> bool) -> Option<GrayImage> {
+    let (width, height) = source.dimensions();
+    let mut grayscale = GrayImage::new(width, height);
+    if width == 0 || height == 0 { return Some(grayscale); }
+    let width = width as usize;
+    let output: &mut [u8] = grayscale.as_mut();
+    for (row, (input, output)) in source.as_raw().chunks_exact(width * 4)
+        .zip(output.chunks_exact_mut(width)).enumerate() {
+        if row % 32 == 0 && is_cancelled() { return None; }
+        kindle_imaging::rgba8_row_to_gray(output, input);
+    }
+    Some(grayscale)
+}
+
+fn luma_a8_to_gray(source: &image::GrayAlphaImage, is_cancelled: &dyn Fn() -> bool) -> Option<GrayImage> {
+    let (width, height) = source.dimensions();
+    let mut grayscale = GrayImage::new(width, height);
+    if width == 0 || height == 0 { return Some(grayscale); }
+    let width = width as usize;
+    let output: &mut [u8] = grayscale.as_mut();
+    for (row, (input, output)) in source.as_raw().chunks_exact(width * 2)
+        .zip(output.chunks_exact_mut(width)).enumerate() {
+        if row % 32 == 0 && is_cancelled() { return None; }
+        kindle_imaging::luma_a8_row_to_gray(output, input);
     }
     Some(grayscale)
 }

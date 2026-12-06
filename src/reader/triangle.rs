@@ -723,8 +723,8 @@ fn write_horizontal_row(row: &[u16], plan: &HorizontalPlan, output: &mut [u8]) {
     }
 }
 
-/// Fixed 8-lane chunked vertical kernels enable LLVM to emit ARMv7 NEON
-/// `vmovl.u8` + `vmull.u16` + `vmlal.u16` + `vrshrn.i32` in pure safe Rust.
+/// Vertical Q15-to-Q7 row accumulation backed by `kindle-dev-kit/c/imaging_neon`
+/// on Kindle builds, with an 8-lane chunked pure-Rust fallback for desktop tests.
 fn write_vertical_span(source: &[u8], source_stride: usize, source_start: usize,
     weights: &[u16], row: &mut [u16], first_x: usize, end_x: usize)
 {
@@ -732,6 +732,44 @@ fn write_vertical_span(source: &[u8], source_stride: usize, source_start: usize,
     let source_start = source_start + row_offset * source_stride;
     let dst = &mut row[first_x..end_x];
     let len = end_x - first_x;
+    #[cfg(feature = "kindle")]
+    {
+        if len == 0 {
+            return;
+        }
+        if weights.is_empty() {
+            dst.fill(0);
+            return;
+        }
+        let start = source_start + first_x;
+        let needed = start + (weights.len() - 1) * source_stride + len;
+        assert!(needed <= source.len());
+        unsafe extern "C" {
+            fn kindle_neon_vert_q15_to_q7_strided(
+                out: *mut u16,
+                src: *const u8,
+                width: usize,
+                stride: usize,
+                weights: *const u16,
+                taps: usize,
+            );
+        }
+        // SAFETY: `needed <= source.len()` guarantees `weights.len()` strided rows
+        // of `len` bytes starting at `source.as_ptr().add(start)`, and `dst` has
+        // length `len`.
+        unsafe {
+            kindle_neon_vert_q15_to_q7_strided(
+                dst.as_mut_ptr(),
+                source.as_ptr().add(start),
+                len,
+                source_stride,
+                weights.as_ptr(),
+                weights.len(),
+            );
+        }
+        return;
+    }
+    #[cfg(not(feature = "kindle"))]
     match weights {
         [w0] => {
             let w0 = u32::from(*w0);
