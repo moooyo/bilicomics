@@ -288,6 +288,7 @@ enum StartupEvent {
     Font(PreparedFont, TraceMoment),
     State(PreparedApp, TraceMoment),
     Stage(&'static str, TraceMoment),
+    SkipDirectShelf,
     Failed(String),
 }
 
@@ -305,6 +306,7 @@ struct StartupWorkers {
     trace_path: Option<PathBuf>,
     covers: Option<CoverPreparationGate>,
     primary_fonts_only: bool,
+    direct_demo_shelf: bool,
 }
 
 impl StartupWorkers {
@@ -316,7 +318,8 @@ impl StartupWorkers {
             if let Some(covers) = self.covers.as_ref() {
                 start_overlapped_startup_workers(&self.handle, self.options.clone(), self.native,
                     self.delay_ms, self.cancelled.clone(), self.sender.clone(), self.wake.clone(),
-                    self.trace_path.is_some(), covers.clone(), self.primary_fonts_only);
+                    self.trace_path.is_some(), covers.clone(), self.primary_fonts_only,
+                    self.direct_demo_shelf);
             } else {
                 start_startup_workers(&self.handle, self.options.clone(),
                     self.delay_ms, self.cancelled.clone(), self.sender.clone(), self.wake.clone(),
@@ -573,6 +576,11 @@ fn run(arguments: Arguments) -> Result<()> {
             .render_handle()
             .preallocate_scene((vw as usize).saturating_mul(vh as usize), true);
     }
+    let early_direct_shelf_demo = arguments.demo
+        && arguments.capture_startup.is_none()
+        && arguments.startup_delay_ms.is_none()
+        && arguments.lifecycle_trace.is_none()
+        && arguments.prepared_handoff_trace.is_none();
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     if arguments.capture.is_none() {
         if let Some(backend) = native_backend.as_ref() {
@@ -905,7 +913,10 @@ fn run(arguments: Arguments) -> Result<()> {
         #[cfg(not(all(feature = "kindle", target_os = "linux")))]
         { false }
     };
-    let primary_fonts_only = overlap_startup_preparation && !arguments.demo && arguments.capture_startup.is_none();
+    let direct_demo_shelf = overlap_startup_preparation && early_direct_shelf_demo;
+    let primary_fonts_only = overlap_startup_preparation
+        && (!arguments.demo || direct_demo_shelf)
+        && arguments.capture_startup.is_none();
     let startup_workers = StartupWorkers {
         admission: StartupAdmission::new(cancelled.clone()),
         handle: handle.clone(),
@@ -918,6 +929,7 @@ fn run(arguments: Arguments) -> Result<()> {
         trace_path: startup_trace.clone(),
         covers: overlap_startup_preparation.then(|| cover_gate.clone()),
         primary_fonts_only,
+        direct_demo_shelf,
     };
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     if native_backend.is_some() {
@@ -932,7 +944,7 @@ fn run(arguments: Arguments) -> Result<()> {
             // Ordinary native launches overlap pure background font mapping and
             // SQLite metadata preparation with initial framebuffer setup and the
             // loading frame; the UI still yields until the loading frame renders.
-            if !arguments.demo && arguments.capture_startup.is_none() {
+            if (!arguments.demo || direct_demo_shelf) && arguments.capture_startup.is_none() {
                 startup_workers.start();
             }
         }
@@ -992,53 +1004,60 @@ fn run(arguments: Arguments) -> Result<()> {
     // is the real Shelf (skipping the loading screen draw and its EPDC wait).
     // Any slower startup still falls through to the visible loading screen.
     if overlap_startup_preparation
-        && !arguments.demo
+        && (!arguments.demo || direct_demo_shelf)
         && arguments.capture_startup.is_none()
         && startup_delay == 0
         && arguments.prepared_handoff_trace.is_none()
     {
         const DIRECT_SHELF_WAIT_BUDGET: Duration = Duration::from_millis(350);
         let direct_deadline = Instant::now() + DIRECT_SHELF_WAIT_BUDGET;
+        let accept_direct_font = |value: PreparedFont,
+                                      moment: TraceMoment,
+                                      fonts: &mut Fonts,
+                                      fonts_registered: &mut bool,
+                                      failed_at: &mut Option<Instant>| {
+            if let Err(error) = fonts.accept(value) {
+                failures.borrow_mut().push(format!("Prepare fonts failed: {error:#}"));
+                ui.global::<ShellModel>().set_startup_error(true);
+                *failed_at = Some(Instant::now());
+                return;
+            }
+            record_startup_stage(startup_trace.as_deref(), "font_decoded", moment, None);
+            while !*fonts_registered && fonts.can_register_next() && failed_at.is_none() {
+                let phase = startup_profile::span("font_registration");
+                let registration = fonts.register_next();
+                startup_profile::finish(phase, if registration.is_ok() { "ok" } else { "error" });
+                match registration {
+                    Ok(done) => {
+                        *fonts_registered = done;
+                        record_startup_stage(startup_trace.as_deref(), "font_registered",
+                            trace_moment(), Some(fonts.registered_count()));
+                        if done {
+                            let phase = startup_profile::span("font_finish");
+                            let finished = fonts.finish(&ui);
+                            startup_profile::finish(phase, if finished.is_ok() { "ok" } else { "error" });
+                            if let Err(error) = finished {
+                                failures.borrow_mut().push(format!("Register fonts failed: {error:#}"));
+                                ui.global::<ShellModel>().set_startup_error(true);
+                                *failed_at = Some(Instant::now());
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        failures.borrow_mut().push(format!("Register fonts failed: {error:#}"));
+                        ui.global::<ShellModel>().set_startup_error(true);
+                        *failed_at = Some(Instant::now());
+                    }
+                }
+            }
+        };
         while failed_at.is_none() && (prepared.is_none() || (!primary_fonts_only && !fonts_registered)) {
             let Some(remaining) = direct_deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
             match startup_receiver.recv_timeout(remaining) {
                 Ok(StartupEvent::Font(value, moment)) => {
-                    if let Err(error) = fonts.accept(value) {
-                        failures.borrow_mut().push(format!("Prepare fonts failed: {error:#}"));
-                        ui.global::<ShellModel>().set_startup_error(true);
-                        failed_at = Some(Instant::now());
-                        break;
-                    }
-                    record_startup_stage(startup_trace.as_deref(), "font_decoded", moment, None);
-                    while !fonts_registered && fonts.can_register_next() && failed_at.is_none() {
-                        let phase = startup_profile::span("font_registration");
-                        let registration = fonts.register_next();
-                        startup_profile::finish(phase, if registration.is_ok() { "ok" } else { "error" });
-                        match registration {
-                            Ok(done) => {
-                                fonts_registered = done;
-                                record_startup_stage(startup_trace.as_deref(), "font_registered",
-                                    trace_moment(), Some(fonts.registered_count()));
-                                if done {
-                                    let phase = startup_profile::span("font_finish");
-                                    let finished = fonts.finish(&ui);
-                                    startup_profile::finish(phase, if finished.is_ok() { "ok" } else { "error" });
-                                    if let Err(error) = finished {
-                                        failures.borrow_mut().push(format!("Register fonts failed: {error:#}"));
-                                        ui.global::<ShellModel>().set_startup_error(true);
-                                        failed_at = Some(Instant::now());
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                failures.borrow_mut().push(format!("Register fonts failed: {error:#}"));
-                                ui.global::<ShellModel>().set_startup_error(true);
-                                failed_at = Some(Instant::now());
-                            }
-                        }
-                    }
+                    accept_direct_font(value, moment, &mut fonts, &mut fonts_registered, &mut failed_at);
                 }
                 Ok(StartupEvent::State(value, moment)) => {
                     startup_profile::mark("state_received");
@@ -1047,6 +1066,20 @@ fn run(arguments: Arguments) -> Result<()> {
                 }
                 Ok(StartupEvent::Stage(stage, moment)) => {
                     record_startup_stage(startup_trace.as_deref(), stage, moment, None);
+                }
+                Ok(StartupEvent::SkipDirectShelf) => {
+                    if primary_fonts_only && !fonts_registered && !fallback_font_worker_started {
+                        fallback_font_worker_started = true;
+                        start_startup_font_worker(
+                            &fallback_font_handle,
+                            fallback_font_cancelled.clone(),
+                            fallback_font_sender.clone(),
+                            fallback_font_wake.clone(),
+                            fallback_font_trace,
+                            true,
+                        );
+                    }
+                    break;
                 }
                 Ok(StartupEvent::Failed(error)) => {
                     cancelled.store(true, Ordering::Release);
@@ -1060,13 +1093,15 @@ fn run(arguments: Arguments) -> Result<()> {
                 Err(_) => break,
             }
         }
+        let mut wait_fallback_fonts = false;
         if failed_at.is_none()
             && primary_fonts_only
             && !fonts_registered
             && let Some(ref prepared_app) = prepared
         {
             let (regular_texts, bold_texts) = prepared_app.shelf_visible_texts();
-            if prepared_app.starts_on_shelf()
+            let starts_on_shelf = prepared_app.starts_on_shelf();
+            if starts_on_shelf
                 && Fonts::startup_subsets_cover_texts(regular_texts, bold_texts)
             {
                 let phase = startup_profile::span("font_startup_subsets");
@@ -1093,6 +1128,36 @@ fn run(arguments: Arguments) -> Result<()> {
                     fallback_font_trace,
                     true,
                 );
+                wait_fallback_fonts = starts_on_shelf;
+            }
+        }
+        // Keep waiting inside the remaining Direct-Shelf budget so mapping the
+        // 3 primary Noto faces (~25-60 ms) still avoids drawing a wasted ~310 ms
+        // GC16 loading screen when shelf titles contain non-subset characters.
+        if wait_fallback_fonts {
+            while failed_at.is_none() && !fonts_registered {
+                let Some(remaining) = direct_deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                match startup_receiver.recv_timeout(remaining) {
+                    Ok(StartupEvent::Font(value, moment)) => {
+                        accept_direct_font(value, moment, &mut fonts, &mut fonts_registered, &mut failed_at);
+                    }
+                    Ok(StartupEvent::Stage(stage, moment)) => {
+                        record_startup_stage(startup_trace.as_deref(), stage, moment, None);
+                    }
+                    Ok(StartupEvent::Failed(error)) => {
+                        cancelled.store(true, Ordering::Release);
+                        prepared = None;
+                        fonts = Fonts::default();
+                        failures.borrow_mut().push(format!("Application preparation failed: {error}"));
+                        ui.global::<ShellModel>().set_startup_error(true);
+                        failed_at = Some(Instant::now());
+                        break;
+                    }
+                    Ok(StartupEvent::State(..) | StartupEvent::SkipDirectShelf) => {}
+                    Err(_) => break,
+                }
             }
         }
         if failed_at.is_none()
@@ -1264,6 +1329,7 @@ fn run(arguments: Arguments) -> Result<()> {
                         StartupEvent::Stage(stage, moment) => {
                             record_startup_stage(startup_trace.as_deref(), stage, moment, None);
                         }
+                        StartupEvent::SkipDirectShelf => {}
                         StartupEvent::Failed(error) => {
                             tick_cancelled.store(true, Ordering::Release);
                             prepared = None;
@@ -1791,6 +1857,7 @@ fn start_overlapped_startup_workers(
     trace_enabled: bool,
     covers: CoverPreparationGate,
     primary_fonts_only: bool,
+    direct_demo_shelf: bool,
 ) {
     let is_demo = options.demo;
     // Ordinary native launches use compact `.rodata.startup_hot` subset fonts
@@ -1854,6 +1921,45 @@ fn start_overlapped_startup_workers(
                 // covers decode asynchronously after render.
                 Some(metadata.into_prepared_without_covers())
             } else {
+                // Non-shelf launches (onboarding, reader resume, etc.) wait on
+                // the UI cover gate; notify the Direct-Shelf loop immediately so
+                // it does not stall for the remainder of DIRECT_SHELF_WAIT_BUDGET.
+                let _ = publish_startup(&completion_sender, &completion_wake, StartupEvent::SkipDirectShelf);
+                let metadata_ready = tokio::spawn(async move { Ok(Some(metadata)) });
+                complete_after_cover_admission(&completion_handle, metadata_ready, covers,
+                    cancelled.clone(), |metadata| {
+                        bilicomics::performance::startup("state_cover_worker_begin", &());
+                        let measured = bilicomics::performance::enabled().then(bilicomics::performance::Span::start);
+                        let result = metadata.prepare_covers();
+                        if let Some(measured) = measured {
+                            bilicomics::performance::startup("state_cover_worker_end", &serde_json::json!({
+                                "elapsed": measured.finish(), "success": result.is_ok(),
+                            }));
+                        }
+                        result
+                    }).await?
+            }
+        } else if direct_demo_shelf {
+            let metadata = metadata_worker.await;
+            if cancelled.load(Ordering::Acquire) { return Ok(()); }
+            let Some(metadata) = metadata.context("Startup metadata worker stopped")?? else {
+                return Ok(());
+            };
+            if metadata.starts_on_shelf() {
+                let prepared = completion_handle.spawn_blocking(move || {
+                    bilicomics::performance::startup("state_cover_worker_begin", &());
+                    let measured = bilicomics::performance::enabled().then(bilicomics::performance::Span::start);
+                    let result = metadata.prepare_covers();
+                    if let Some(measured) = measured {
+                        bilicomics::performance::startup("state_cover_worker_end", &serde_json::json!({
+                            "elapsed": measured.finish(), "success": result.is_ok(),
+                        }));
+                    }
+                    result
+                }).await.context("Demo cover preparation worker stopped")??;
+                Some(prepared)
+            } else {
+                let _ = publish_startup(&completion_sender, &completion_wake, StartupEvent::SkipDirectShelf);
                 let metadata_ready = tokio::spawn(async move { Ok(Some(metadata)) });
                 complete_after_cover_admission(&completion_handle, metadata_ready, covers,
                     cancelled.clone(), |metadata| {
@@ -2402,6 +2508,7 @@ mod trace_tests {
             trace_path: None,
             covers: Some(covers.clone()),
             primary_fonts_only: false,
+            direct_demo_shelf: false,
         };
         let (notice, first_frame_receiver) = mpsc::channel();
         let mut lifetime = StartupLifetime::new(cancelled, covers.clone());
