@@ -172,6 +172,15 @@ static bool read_first_line(const char *path, char *buf, size_t cap) {
 }
 
 static bool write_file_atomic(const char *dir, const char *name, const char *content) {
+    if (!content) return false;
+    size_t len = strlen(content);
+    if (len > 0 && content[len - 1] == '\n') {
+        char buf[PATH_MAX];
+        if (len >= sizeof(buf)) return false;
+        memcpy(buf, content, len - 1);
+        buf[len - 1] = '\0';
+        return kindle_write_record_atomic(dir, name, buf);
+    }
     return kindle_write_record_atomic(dir, name, content);
 }
 

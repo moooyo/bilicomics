@@ -142,9 +142,13 @@ signal.signal(signal.SIGUSR2, handle_lifecycle)
 if env.get("TEST_FB_CAP") == "1":
     (lock / "native-output-capability").write_text(f"{gen}:{tok}:{os.getpid()}:framebuffer8\n")
 if (lock / "native-epdc-mode").exists():
-    record("epdc:" + (lock / "native-epdc-mode").read_text().strip().split(":")[-1])
+    raw_epdc = (lock / "native-epdc-mode").read_bytes()
+    assert raw_epdc.endswith(b"\n") and raw_epdc.count(b"\n") == 1, f"bad epdc framing: {raw_epdc!r}"
+    record("epdc:" + raw_epdc.decode().strip().split(":")[-1])
 if (lock / "native-portrait-orientation").exists():
-    parts = (lock / "native-portrait-orientation").read_text().strip().split(":")
+    raw_port = (lock / "native-portrait-orientation").read_bytes()
+    assert raw_port.endswith(b"\n") and raw_port.count(b"\n") == 1, f"bad portrait framing: {raw_port!r}"
+    parts = raw_port.decode().strip().split(":")
     record("portrait:" + ":".join(parts[-2:]))
 record("started:" + " ".join(sys.argv[1:]))
 if env.get("TEST_HOLD") == "1":
