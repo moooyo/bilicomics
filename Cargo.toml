@@ -149,6 +149,14 @@ opt-level = 3
 [profile.release.package.serde_json]
 opt-level = 3
 
+# Parallel ThinLTO profile for fast day-to-day UI/feature iteration
+# (`cargo build --profile release-fast`, outputs under `target/<triple>/release-fast/`).
+# Keep `--release` (fat LTO, codegen-units = 1) for cold-start benchmarks and official bundles.
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+
 [profile.dev]
 debug = 0
 incremental = true
