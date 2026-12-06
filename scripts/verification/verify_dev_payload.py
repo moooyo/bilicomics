@@ -25,6 +25,7 @@ from verify_package import (
 _KIT_TOOLS = Path(__file__).resolve().parents[2] / "third_party" / "kindle-dev-kit" / "tools"
 if str(_KIT_TOOLS) not in sys.path:
     sys.path.insert(0, str(_KIT_TOOLS))
+from arm_elf_check import assert_arm32_le_elf
 from byte_verified_zip import collect_staging_files, verify_zip_against_staging
 
 
@@ -205,14 +206,13 @@ def compare_member(archive, info, staged, source):
 
 
 def verify_arm_elf(path):
+    info = assert_arm32_le_elf(path, require_hard_float=True, require_static=True)
+    require(info.e_type == 2 and (info.e_flags & 0x200) == 0, f"Not an executable ARM EABI5 hard-float ELF: {path}")
     with path.open("rb") as stream:
         header = stream.read(52)
-    require(len(header) == 52 and header.startswith(b"\x7fELF\x01\x01\x01"),
-            f"Not an ELF32 little-endian executable: {path}")
-    require(struct.unpack_from("<HHI", header, 16) == (2, 40, 1) and struct.unpack_from("<I", header, 24)[0],
-            f"Not an executable ARM ELF: {path}")
-    flags, = struct.unpack_from("<I", header, 36)
-    require(flags >> 24 == 5 and flags & 0x600 == 0x400, f"Not ARM EABI5 hard-float: {path}")
+    require(len(header) == 52 and header[6] == 1 and struct.unpack_from("<I", header, 20)[0] == 1
+            and struct.unpack_from("<I", header, 24)[0],
+            f"Not an executable ELF32 version-1 binary with non-zero entry point: {path}")
     result = subprocess.run(["readelf", "-W", "-l", "-d", "-A", str(path)], capture_output=True,
                             text=True, env={**os.environ, "LC_ALL": "C"}, timeout=30)
     require(result.returncode == 0 and not result.stderr.strip(), f"readelf failed for {path}: {result.stderr.strip()}")
@@ -221,10 +221,9 @@ def verify_arm_elf(path):
             and re.search(r"^\s*Tag_ABI_VFP_args:[ \t]+VFP registers$", result.stdout, re.MULTILINE),
             f"Missing ARMv7-A hard-float attributes: {path}")
     require(re.search(r"^\s*LOAD\s", result.stdout, re.MULTILINE)
-            and not re.search(r"^\s*(?:INTERP|DYNAMIC)\s", result.stdout, re.MULTILINE)
             and "(NEEDED)" not in result.stdout, f"Not a statically linked loadable ARM executable: {path}")
-    return {"elf_class": 32, "byte_order": "little", "architecture": "ARMv7-A", "eabi": 5,
-            "hard_float": True, "static": True}
+    return {"elf_class": 32, "byte_order": "little", "architecture": "ARMv7-A", "eabi": info.eabi_version,
+            "hard_float": info.hard_float, "static": not info.has_dynamic and not info.has_interp}
 
 
 def verify_payload(archive_path, app_root, staging, release_dir):

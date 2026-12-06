@@ -14,6 +14,11 @@ import subprocess
 import sys
 import zipfile
 
+_KIT_TOOLS = Path(__file__).resolve().parents[2] / "third_party" / "kindle-dev-kit" / "tools"
+if str(_KIT_TOOLS) not in sys.path:
+    sys.path.insert(0, str(_KIT_TOOLS))
+from arm_elf_check import assert_arm32_le_elf
+
 
 EXTERNAL_FONT_FILES = frozenset({
     "bilicomics/assets/fonts/NotoSansSC-Regular.otf",
@@ -583,16 +588,15 @@ def check_package(args, report):
         ("", binary, ".readelf.txt"),
         ("launcher_helper_", helper, ".helper.readelf.txt"),
     ):
-        with executable.open("rb") as stream:
-            header = stream.read(64)
-        require(len(header) >= 52 and header[:7] == b"\x7fELF\x01\x01\x01",
-                f"The {role}executable is not ELF32 little-endian version 1")
-        machine = struct.unpack_from("<H", header, 18)[0]
-        flags = struct.unpack_from("<I", header, 36)[0]
-        require(machine == 40, f"The {role}executable is not an ARM ELF")
-        require(flags >> 24 == 5, f"The {role}executable does not declare ARM EABI5")
-        require(flags & 0x400 and not flags & 0x200, f"The {role}executable does not declare the ARM hard-float ABI")
-        record(report, role + "arm_elf_header", elf_class=32, byte_order="little", machine="ARM", eabi_version=5, hard_float=True)
+        info = assert_arm32_le_elf(
+            executable,
+            label=f"{role}executable",
+            require_hard_float=True,
+            require_static=True,
+        )
+        require(not (info.e_flags & 0x200), f"The {role}executable does not declare the ARM hard-float ABI")
+        record(report, role + "arm_elf_header", elf_class=32, byte_order="little", machine="ARM",
+               eabi_version=info.eabi_version, hard_float=info.hard_float)
 
         readelf_parts = []
         environment = os.environ.copy()
