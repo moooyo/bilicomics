@@ -293,7 +293,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=root / "assets/fonts/NotoSansSC-Regular.otf.gz")
     parser.add_argument("--strings", type=Path, default=root / "assets/i18n/startup.json")
-    parser.add_argument("--output", type=Path, default=root / "assets/fonts/StartupSansSC.otf")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=root / "third_party/kindle-dev-kit/assets/fonts/StartupSansSC.otf",
+    )
     parser.add_argument("--manifest", type=Path, default=root / "assets/fonts/startup-manifest.json")
     parser.add_argument("--license-dir", type=Path, default=root / "assets/fonts")
     arguments = parser.parse_args()

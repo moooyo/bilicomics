@@ -553,7 +553,7 @@ def check_package(args, report):
         record(report, "device_allowlist_empty", accepted_entries=0)
 
         startup_manifest = json.loads(archive.read("notices/fonts/startup-manifest.json"))
-        startup_font = app_root / "assets/fonts/StartupSansSC.otf"
+        startup_font = app_root / "third_party/kindle-dev-kit/assets/fonts/StartupSansSC.otf"
         output = startup_manifest.get("output", {})
         require(output.get("sha256") == sha256(startup_font) and output.get("bytes") == startup_font.stat().st_size,
                 "The startup font differs from the packaged provenance")

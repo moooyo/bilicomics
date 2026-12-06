@@ -4,7 +4,7 @@ This file records principal reused sources and assets. It does not select this p
 
 | Material | Local location | License and provenance |
 | --- | --- | --- |
-| kindle-dev-kit shared Kindle infrastructure | `third_party/kindle-dev-kit/` | Pinned Git submodule commit `f92486111c48de346528d0574ffb9b22328a7319` under MIT; original `LICENSE` and `THIRD_PARTY_NOTICES.md` retained |
+| kindle-dev-kit shared Kindle infrastructure | `third_party/kindle-dev-kit/` | Pinned Git submodule commit `f5325361b008daa40825a45f5c1fa844cd2778f0` under MIT; original `LICENSE` and `THIRD_PARTY_NOTICES.md` retained |
 | Kindle Slint backend | `third_party/kindle-dev-kit/crates/slint-backend-kindle/` | Original MIT and Apache-2.0 texts, revision, and patch history retained |
 | zune-jpeg strict decode adaptation | `vendor/zune-jpeg/` | Pinned crate 0.5.15; original Apache-2.0, MIT, and Zlib texts, upstream metadata, pristine changed files, and strict-mode patch retained |
 | Single-channel Triangle resize | `src/reader/triangle.rs`, `vendor/image-triangle-reference-0.25.10/` | Derived from pinned image 0.25.10 under MIT OR Apache-2.0; complete licenses, exact source snapshots, crate checksum, Git revision, and numerical contract retained |

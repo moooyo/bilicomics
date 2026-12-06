@@ -117,7 +117,7 @@ impl Fonts {
 
     /// Valid, uncompressed startup font; usable before any worker is created.
     pub fn bootstrap_bytes() -> &'static [u8] {
-        include_bytes!("../assets/fonts/StartupSansSC.otf")
+        include_bytes!("../third_party/kindle-dev-kit/assets/fonts/StartupSansSC.otf")
     }
 
     pub fn register_bootstrap(ui: &AppWindow) -> Result<()> {
