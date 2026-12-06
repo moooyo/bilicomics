@@ -930,37 +930,21 @@ fn owned_private_mode(actual_owner: u32, owner: u32, mode: u32, fat: impl FnOnce
 
 #[cfg(unix)]
 fn permission_mode_unavailable(file: &File, error: &std::io::Error) -> bool {
-    #[cfg(target_os = "linux")]
-    { file_system_kind(file).is_some_and(|kind| is_permissionless_fat(kind, error.raw_os_error())) }
-    #[cfg(not(target_os = "linux"))]
-    { let _ = (file, error); false }
+    is_fat_volume(file) && kindle_hw::storage_io::is_fat_permission_error(error)
 }
 
 #[cfg(unix)]
 fn is_fat_volume(file: &File) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        // FAT mode bits are mount-level values, not a private per-file ACL.
-        file_system_kind(file).is_some_and(|kind| matches!(kind, 0x4d44 | 0x2011_bab0))
-    }
-    #[cfg(not(target_os = "linux"))]
-    { let _ = file; false }
+    use std::os::fd::AsRawFd;
+    kindle_hw::storage_io::is_fat_filesystem_fd(file.as_raw_fd())
 }
 
-#[cfg(target_os = "linux")]
-fn file_system_kind(file: &File) -> Option<u64> {
-    use std::{mem::MaybeUninit, os::fd::AsRawFd};
-    let mut information = MaybeUninit::<libc::statfs>::uninit();
-    // The descriptor pins the checked inode; fstatfs initializes one structure.
-    if unsafe { libc::fstatfs(file.as_raw_fd(), information.as_mut_ptr()) } != 0 { return None; }
-    // A successful fstatfs call initialized the structure above.
-    Some(unsafe { information.assume_init() }.f_type as u64)
-}
-
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn is_permissionless_fat(kind: u64, error: Option<i32>) -> bool {
     matches!(kind, 0x4d44 | 0x2011_bab0)
-        && matches!(error, Some(libc::EPERM) | Some(libc::EOPNOTSUPP))
+        && error.is_some_and(|code| {
+            kindle_hw::storage_io::is_fat_permission_error(&std::io::Error::from_raw_os_error(code))
+        })
 }
 
 #[cfg(not(unix))]

@@ -8,7 +8,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -50,23 +50,8 @@ pub fn restore_normal_priority() {}
 
 #[cfg(unix)]
 fn write_atomic(target: &Path, content: &[u8]) -> Result<()> {
-    let mut pending = target.as_os_str().to_os_string();
-    pending.push(".pending");
-    let pending = PathBuf::from(pending);
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&pending)
-            .with_context(|| format!("Create pending file {}", pending.display()))?;
-        file.write_all(content)?;
-    }
-    fs::rename(&pending, target)
-        .with_context(|| format!("Atomically publish {}", target.display()))?;
-    Ok(())
+    kindle_hw::storage_io::write_file_atomic(target, content, 0o600, false)
+        .with_context(|| format!("Atomically publish {}", target.display()))
 }
 
 #[cfg(unix)]

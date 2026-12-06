@@ -2009,36 +2009,26 @@ fn unrotate_point(x: f64, y: f64, rotation: u16) -> (f64, f64) {
     rotate_point(x, y, (360 - rotation) % 360)
 }
 
-const fn make_tone_tables() -> [[u8; 256]; 17] {
-    let bayer: [[i16; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+const TONE_TABLES: [[u8; 256]; 17] = {
+    let bayer = kindle_imaging::spatial_dither::BAYER4_TONE_TABLES;
     let mut tables = [[0u8; 256]; 17];
     let mut phase = 0;
-    while phase < 17 {
-        let bias = if phase == 16 { 0 } else { bayer[phase / 4][phase % 4] - 8 };
-        let mut value = 0;
-        while value < 256 {
-            let adjusted = value as i16 + bias;
-            let adjusted = if adjusted < 0 { 0 } else if adjusted > 255 { 255 } else { adjusted } as u16;
-            let level = (adjusted + 8) / 17;
-            tables[phase][value] = ((if level > 15 { 15 } else { level }) * 17) as u8;
-            value += 1;
-        }
+    while phase < 16 {
+        tables[phase] = bayer[phase];
         phase += 1;
     }
+    tables[16] = kindle_imaging::spatial_dither::OFF_TABLE;
     tables
-}
-
-const TONE_TABLES: [[u8; 256]; 17] = make_tone_tables();
+};
 
 const fn make_binary_tone_tables() -> [[u8; 256]; 16] {
-    let bayer: [[u16; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
     let mut tables = [[0u8; 256]; 16];
     let mut phase = 0;
     while phase < 16 {
-        let threshold = (bayer[phase / 4][phase % 4] * 256 + 128) / 16;
+        let threshold = BINARY_THRESHOLDS[phase];
         let mut value = 0;
         while value < 256 {
-            tables[phase][value] = if value as u16 >= threshold { 255 } else { 0 };
+            tables[phase][value] = if value >= threshold as usize { 255 } else { 0 };
             value += 1;
         }
         phase += 1;
@@ -2048,18 +2038,20 @@ const fn make_binary_tone_tables() -> [[u8; 256]; 16] {
 
 const BINARY_TONE_TABLES: [[u8; 256]; 16] = make_binary_tone_tables();
 
-const fn make_binary_thresholds() -> [u8; 16] {
-    let bayer: [[u16; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
-    let mut thresholds = [0u8; 16];
-    let mut phase = 0;
-    while phase < 16 {
-        thresholds[phase] = ((bayer[phase / 4][phase % 4] * 256 + 128) / 16) as u8;
-        phase += 1;
+const BINARY_THRESHOLDS: [u8; 16] = {
+    let rows = kindle_imaging::spatial_dither::BAYER4_BINARY_THRESHOLDS;
+    let mut flat = [0u8; 16];
+    let mut r = 0;
+    while r < 4 {
+        let mut c = 0;
+        while c < 4 {
+            flat[r * 4 + c] = rows[r][c];
+            c += 1;
+        }
+        r += 1;
     }
-    thresholds
-}
-
-const BINARY_THRESHOLDS: [u8; 16] = make_binary_thresholds();
+    flat
+};
 const CANVAS_PARALLEL_MIN_PIXELS: usize = 512 * 1024;
 const CANVAS_PARALLEL_MIN_HEIGHT: usize = 128;
 
