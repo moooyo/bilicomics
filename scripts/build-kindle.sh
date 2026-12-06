@@ -3,10 +3,39 @@ set -eu
 
 ROOT=${1:?Supply the isolated remote root}
 shift
-case "$#:${1-}" in
-    0:) MODE=manifest ;;
-    1:--byte-verified) MODE=byte-verified ;;
-    *) printf 'Usage: %s ROOT [--byte-verified]\n' "$0" >&2; exit 64 ;;
+MODE=manifest
+CARGO_PROFILE=${KINDLE_CARGO_PROFILE:-release}
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --byte-verified)
+            MODE=byte-verified
+            shift
+            ;;
+        --release-fast)
+            CARGO_PROFILE=release-fast
+            shift
+            ;;
+        --profile)
+            [ $# -ge 2 ] || { printf 'Usage: %s ROOT [--byte-verified] [--release-fast | --profile release|release-fast]\n' "$0" >&2; exit 64; }
+            CARGO_PROFILE=$2
+            shift 2
+            ;;
+        *)
+            printf 'Usage: %s ROOT [--byte-verified] [--release-fast | --profile release|release-fast]\n' "$0" >&2
+            exit 64
+            ;;
+    esac
+done
+case "$CARGO_PROFILE" in
+    release) ;;
+    release-fast)
+        ulimit -n 65536 2>/dev/null || true
+        printf 'note: building with Cargo profile %s (fast ThinLTO iteration; use release for cold-start benchmarks and official bundles)\n' "$CARGO_PROFILE" >&2
+        ;;
+    *)
+        printf 'error: unsupported Cargo profile: %s (expected release or release-fast)\n' "$CARGO_PROFILE" >&2
+        exit 64
+        ;;
 esac
 if [ -f /root/.cargo/env ]; then . /root/.cargo/env; fi
 # shellcheck source=third_party/kindle-dev-kit/sh/kindle-cross-build-lib.sh
@@ -22,7 +51,7 @@ cd "$ROOT/app"
 VERSION=$(python3 -c 'import pathlib,tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"])')
 case "$VERSION" in *[!A-Za-z0-9._-]*|'') printf '%s\n' 'Invalid package version.' >&2; exit 1 ;; esac
 STAGING="$ROOT/kindle-package"
-RELEASE="$CARGO_TARGET_DIR/$TARGET/release"
+RELEASE="$CARGO_TARGET_DIR/$TARGET/$CARGO_PROFILE"
 ARCHIVE="$ROOT/app/artifacts/verification/bilicomics-kindle-$VERSION-dev.zip"
 BYTE_RECEIPT="${ARCHIVE%.zip}.byte-verification.json"
 mkdir -p artifacts/verification
@@ -44,7 +73,7 @@ if [ -f "$ORDER_PROFILE" ]; then
         --output "$ORDER_SCRIPT"
     export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-feature=+neon -C link-arg=-Wl,-T,$ORDER_SCRIPT"
 fi
-cargo zigbuild --locked --offline --release --target "$TARGET" \
+cargo zigbuild --locked --offline --profile "$CARGO_PROFILE" --target "$TARGET" \
     --no-default-features --features kindle --bins > artifacts/verification/kindle-build.log 2>&1 || {
     cat artifacts/verification/kindle-build.log; exit 1;
 }
