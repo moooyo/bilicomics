@@ -64,7 +64,7 @@ SOURCE_FILES = {
     "notices/protocol/cjson-LICENSE": "vendor/bili-protocol/cjson/LICENSE",
     "notices/protocol/mbedtls-LICENSE": "vendor/bili-protocol/legacy_v5/vendor/mbedtls/LICENSE",
     "notices/jpeg/0001-strict-entropy-completeness.patch":
-        "vendor/zune-jpeg/patches/0001-strict-entropy-completeness.patch",
+        "third_party/kindle-dev-kit/vendor/zune-jpeg/patches/0001-strict-entropy-completeness.patch",
     "notices/pinyin/LICENSE-AOSP.txt":
         "third_party/kindle-dev-kit/assets/pinyin/LICENSE-AOSP.txt",
     "notices/fonts/NotoSansCJK-LICENSE.txt":
@@ -77,7 +77,7 @@ NOTICE_DIRS = {
     "backend": "third_party/kindle-dev-kit/crates/slint-backend-kindle",
     "fonts": "assets/fonts",
     "pinyin": "assets/pinyin",
-    "jpeg": "vendor/zune-jpeg",
+    "jpeg": "third_party/kindle-dev-kit/vendor/zune-jpeg",
     "image-triangle": "vendor/image-triangle-reference-0.25.10",
     "spatial-dither": SPATIAL_DITHER_REFERENCE,
     "aidoku-startup": STARTUP_REFERENCE,

@@ -95,9 +95,9 @@ cp vendor/bili-protocol/README.md "$STAGING/notices/protocol/README.md"
 cp vendor/bili-protocol/wasm3/LICENSE "$STAGING/notices/protocol/wasm3-LICENSE"
 cp vendor/bili-protocol/cjson/LICENSE "$STAGING/notices/protocol/cjson-LICENSE"
 cp vendor/bili-protocol/legacy_v5/vendor/mbedtls/LICENSE "$STAGING/notices/protocol/mbedtls-LICENSE"
-cp vendor/zune-jpeg/LICENSE-APACHE vendor/zune-jpeg/LICENSE-MIT vendor/zune-jpeg/LICENSE-ZLIB \
-    vendor/zune-jpeg/UPSTREAM.md vendor/zune-jpeg/PATCHES.md "$STAGING/notices/jpeg/"
-cp vendor/zune-jpeg/patches/0001-strict-entropy-completeness.patch "$STAGING/notices/jpeg/"
+cp third_party/kindle-dev-kit/vendor/zune-jpeg/LICENSE-APACHE third_party/kindle-dev-kit/vendor/zune-jpeg/LICENSE-MIT third_party/kindle-dev-kit/vendor/zune-jpeg/LICENSE-ZLIB \
+    third_party/kindle-dev-kit/vendor/zune-jpeg/UPSTREAM.md third_party/kindle-dev-kit/vendor/zune-jpeg/PATCHES.md "$STAGING/notices/jpeg/"
+cp third_party/kindle-dev-kit/vendor/zune-jpeg/patches/0001-strict-entropy-completeness.patch "$STAGING/notices/jpeg/"
 cp vendor/image-triangle-reference-0.25.10/LICENSE-MIT vendor/image-triangle-reference-0.25.10/LICENSE-APACHE \
     vendor/image-triangle-reference-0.25.10/README.md vendor/image-triangle-reference-0.25.10/SHA256SUMS "$STAGING/notices/image-triangle/"
 # Retain original source/license records without staging research images or code.

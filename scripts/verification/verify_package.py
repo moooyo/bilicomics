@@ -573,7 +573,7 @@ def check_package(args, report):
             "0001-strict-entropy-completeness.patch": "patches/0001-strict-entropy-completeness.patch",
         }
         for packaged, source in jpeg_notices.items():
-            require(archive.read("notices/jpeg/" + packaged) == (app_root / "vendor/zune-jpeg" / source).read_bytes(),
+            require(archive.read("notices/jpeg/" + packaged) == (app_root / "third_party/kindle-dev-kit/vendor/zune-jpeg" / source).read_bytes(),
                     f"A retained JPEG decoder notice differs from the selected source: {packaged}")
         record(report, "jpeg_decoder_notice_provenance", retained_files=sorted(jpeg_notices))
 

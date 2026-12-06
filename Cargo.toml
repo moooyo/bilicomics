@@ -46,7 +46,7 @@ zune-jpeg = "=0.5.15"
 gif = "=0.14.2"
 
 [patch.crates-io]
-zune-jpeg = { path = "vendor/zune-jpeg" }
+zune-jpeg = { path = "third_party/kindle-dev-kit/vendor/zune-jpeg" }
 i-slint-renderer-software = { path = "third_party/kindle-dev-kit/vendor/i-slint-renderer-software" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
