@@ -367,13 +367,6 @@ export component PageBar inherits Rectangle {
     }
 }
 
-export component ProgressTrack inherits Rectangle {
-    in property <float> value: 0;
-    height: 4px;
-    background: Theme.fill;
-    Rectangle { x: 0px; y: 0px; width: parent.width * clamp(root.value, 0, 1); height: parent.height; background: Theme.ink; }
-}
-
 export component BookCover inherits Rectangle {
     in property <image> cover;
     in property <string> title;

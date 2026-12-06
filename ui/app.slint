@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
 import { KindleTheme } from "@kindle-ui/base/theme.slint";
+import { KindleToast } from "@kindle-ui/shell/index.slint";
 import { ComicChapterItem } from "@kindle-ui/reader/comic/catalog.slint";
 import { Strings } from "strings.slint";
 import { StatusBar, BottomNav } from "widgets.slint";
@@ -120,23 +121,12 @@ export component AppWindow inherits Window {
         }
     }
     if !ShellModel.booting && AuthModel.net-visible: NetSheet { x: 0px; y: 0px; width: root.width; height: root.height; }
-    if !ShellModel.booting && ShellModel.toast != "": Rectangle {
+    if !ShellModel.booting && ShellModel.toast != "": KindleToast {
         x: Theme.margin;
         y: root.top-inset + 8px;
         width: root.width - Theme.margin * 2;
         height: Theme.scribe ? 64px : 52px;
-        border-width: 2px;
-        border-color: Theme.ink;
-        background: Theme.paper;
-        Text {
-            x: 12px; width: parent.width - 24px;
-            text: ShellModel.toast;
-            font-size: Theme.label-size;
-            color: Theme.ink;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            wrap: word-wrap;
-        }
+        message: ShellModel.toast;
     }
     if ShellModel.booting: StartupScreen {
         x: 0px;
