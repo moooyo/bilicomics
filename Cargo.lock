@@ -4779,6 +4779,7 @@ dependencies = [
  "fontdb",
  "fontique",
  "kindle-hw",
+ "kindle-imaging",
  "libc",
  "log",
  "slint",

@@ -91,6 +91,63 @@ opt-level = 3
 [profile.release.package.kindle-hw]
 opt-level = 3
 
+[profile.release.package.i-slint-renderer-software]
+opt-level = 3
+
+[profile.release.package.i-slint-core]
+opt-level = 2
+
+[profile.release.package.swash]
+opt-level = 3
+
+[profile.release.package.zeno]
+opt-level = 3
+
+[profile.release.package.parley]
+opt-level = 3
+
+[profile.release.package.harfrust]
+opt-level = 3
+
+[profile.release.package.skrifa]
+opt-level = 3
+
+[profile.release.package.read-fonts]
+opt-level = 3
+
+[profile.release.package.fontique]
+opt-level = 3
+
+[profile.release.package.icu_properties]
+opt-level = 3
+
+[profile.release.package.icu_normalizer]
+opt-level = 3
+
+[profile.release.package.icu_segmenter]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.image-webp]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
+
 [profile.dev]
 debug = 0
 incremental = true

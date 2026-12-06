@@ -566,6 +566,14 @@ fn run(arguments: Arguments) -> Result<()> {
         bilicomics::performance::startup("backend_installed", &());
     }
     #[cfg(all(feature = "kindle", target_os = "linux"))]
+    if let Some(backend) = native_backend.as_ref()
+        && let Some((vw, vh)) = platform.native_viewport_size()
+    {
+        backend
+            .render_handle()
+            .preallocate_scene((vw as usize).saturating_mul(vh as usize), true);
+    }
+    #[cfg(all(feature = "kindle", target_os = "linux"))]
     if arguments.capture.is_none() {
         if let Some(backend) = native_backend.as_ref() {
             struct KindleDirectReaderSink {
