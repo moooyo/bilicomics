@@ -1507,7 +1507,7 @@ fn set_private_permissions(path: &Path, directory: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     match fs::set_permissions(path, fs::Permissions::from_mode(if directory { 0o700 } else { 0o600 })) {
         Ok(()) => Ok(()),
-        Err(error) if matches!(error.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP)) => Ok(()),
+        Err(error) if kindle_hw::storage_io::is_fat_permission_error(&error) => Ok(()),
         Err(error) => Err(error).context("Protect metadata permissions"),
     }
 }

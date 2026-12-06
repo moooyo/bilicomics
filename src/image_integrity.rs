@@ -10,6 +10,9 @@ use std::{
 };
 
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use kindle_imaging::admission::{
+    ImageAdmissionError, ImageAdmissionLimits, validate_dimensions, validate_encoded_len,
+};
 use ring::digest::{SHA256, digest as ring_digest};
 
 mod jpeg;
@@ -220,9 +223,7 @@ pub(crate) fn decode_local_image_cancellable_profiled(
 ) -> Result<Option<(ImageFormat, &'static str, DynamicImage)>, IntegrityError> {
     let result = (|| -> Result<Option<(ImageFormat, &'static str, DynamicImage)>, Fault> {
         if is_cancelled() { return Ok(None); }
-        let byte_len = encoded.len() as u64;
-        if byte_len > MAX_ENCODED_BYTES { return Err(Fault::resource("image_size_limit")); }
-        if encoded.is_empty() { return Err(Fault::corrupt("image_empty")); }
+        check_encoded_len(encoded)?;
         record_decode_attempt();
         let (format, extension) = profile::measure(&mut timing, "integrity_validation", || {
             let format = image::guess_format(encoded).map_err(|_| Fault::corrupt("image_format_invalid"))?;
@@ -286,25 +287,35 @@ pub(crate) fn decode_local_image_cancellable_profiled(
     result.map_err(Fault::into_error)
 }
 
+fn check_encoded_len(encoded: &[u8]) -> Result<u64, Fault> {
+    validate_encoded_len(encoded.len(), MAX_ENCODED_BYTES as usize).map_err(|error| match error {
+        ImageAdmissionError::EmptyEncodedData => Fault::corrupt("image_empty"),
+        _ => Fault::resource("image_size_limit"),
+    })?;
+    Ok(encoded.len() as u64)
+}
+
 fn input_identity(encoded: &[u8]) -> Result<(String, u64), IntegrityError> {
-    let byte_len = encoded.len() as u64;
-    if byte_len > MAX_ENCODED_BYTES {
-        return Err(Fault::resource("image_size_limit").into_error());
-    }
-    if encoded.is_empty() {
-        return Err(Fault::corrupt("image_empty").into_error());
-    }
+    let byte_len = check_encoded_len(encoded).map_err(Fault::into_error)?;
     record_identity_computation();
     Ok((sha256_hex(encoded), byte_len))
 }
 
 fn check_policy(width: u32, height: u32, max_pixels: Option<u64>) -> Result<(), Fault> {
-    if width == 0 || height == 0 { return Err(Fault::corrupt("image_dimensions_invalid")); }
     let maximum = max_pixels.unwrap_or(MAX_SOURCE_PIXELS).min(MAX_SOURCE_PIXELS);
-    if u64::from(width) * u64::from(height) > maximum {
-        return Err(Fault::resource("image_pixel_limit"));
-    }
-    Ok(())
+    let limits = ImageAdmissionLimits {
+        max_encoded_bytes: MAX_ENCODED_BYTES as usize,
+        max_width: u32::MAX,
+        max_height: u32::MAX,
+        max_pixels: maximum,
+        max_decoded_bytes: usize::MAX,
+    };
+    validate_dimensions(width, height, 1, &limits)
+        .map(|_| ())
+        .map_err(|error| match error {
+            ImageAdmissionError::ZeroDimension { .. } => Fault::corrupt("image_dimensions_invalid"),
+            _ => Fault::resource("image_pixel_limit"),
+        })
 }
 
 fn decode_limits() -> image::Limits {

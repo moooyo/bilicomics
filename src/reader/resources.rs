@@ -8,11 +8,12 @@
 //! byte total.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
 use image::GrayImage;
+use kindle_hw::weighted_lru::{OversizePolicy, WeightedLru};
 
 use super::{CPU_RESIZE_VERSION, CpuResizeKey};
 
@@ -136,11 +137,7 @@ pub(crate) fn clear_pixel_buffer_pool() {
     lock_pixel_buffer_pool().clear();
 }
 
-struct SourceEntry {
-    proof: ValidatedImage,
-    source: Arc<GrayImage>,
-    bytes: usize,
-}
+type SourceCacheKey = (String, u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SourceCacheUsage {
@@ -149,25 +146,50 @@ pub(crate) struct SourceCacheUsage {
     pub(crate) byte_budget: usize,
 }
 
-/// A byte-bounded LRU keyed by the exact validated encoded content identity.
+/// A byte-bounded $O(1)$ LRU keyed by the exact validated encoded content identity,
+/// backed by `kindle_hw::weighted_lru::WeightedLru`.
 pub(crate) struct GraySourceCache {
-    entries: VecDeque<SourceEntry>,
-    retained_bytes: usize,
-    byte_budget: usize,
+    cache: WeightedLru<SourceCacheKey, (ValidatedImage, Arc<GrayImage>)>,
+    /// Tracks cached encoded lengths per SHA-256 digest in recency order
+    /// (most recently touched last) so `lookup_digest` and `remove_digest`
+    /// remain $O(1)$ without scanning the LRU.
+    by_digest: HashMap<String, Vec<u64>>,
 }
 
 impl GraySourceCache {
     /// A zero budget disables retention without preventing the caller's decode.
     pub(crate) fn new(byte_budget: usize) -> Self {
-        Self { entries: VecDeque::new(), retained_bytes: 0, byte_budget }
+        Self {
+            cache: WeightedLru::new(byte_budget, Some(MAX_SOURCE_CACHE_ENTRIES)),
+            by_digest: HashMap::new(),
+        }
     }
 
-    pub(crate) fn byte_budget(&self) -> usize { self.byte_budget }
-    pub(crate) fn retained_bytes(&self) -> usize { self.retained_bytes }
-    pub(crate) fn len(&self) -> usize { self.entries.len() }
+    pub(crate) fn byte_budget(&self) -> usize { self.cache.max_bytes() }
+    pub(crate) fn retained_bytes(&self) -> usize { self.cache.total_bytes() }
+    pub(crate) fn len(&self) -> usize { self.cache.len() }
 
     pub(crate) fn usage(&self) -> SourceCacheUsage {
         SourceCacheUsage { entries: self.len(), retained_bytes: self.retained_bytes(), byte_budget: self.byte_budget() }
+    }
+
+    fn key_for(proof: &ValidatedImage) -> SourceCacheKey {
+        (proof.sha256().to_owned(), proof.byte_len())
+    }
+
+    fn track_digest(&mut self, digest: &str, byte_len: u64) {
+        let lengths = self.by_digest.entry(digest.to_owned()).or_default();
+        lengths.retain(|&len| len != byte_len);
+        lengths.push(byte_len);
+    }
+
+    fn untrack_digest(&mut self, digest: &str, byte_len: u64) {
+        if let Some(lengths) = self.by_digest.get_mut(digest) {
+            lengths.retain(|&len| len != byte_len);
+            if lengths.is_empty() {
+                self.by_digest.remove(digest);
+            }
+        }
     }
 
     /// A caller must supply a sealed proof obtained from the current input.
@@ -175,15 +197,17 @@ impl GraySourceCache {
     /// for the proof's encoded length, validation version, and source geometry.
     #[cfg(test)]
     pub(crate) fn cached_source(&mut self, proof: &ValidatedImage) -> Option<Arc<GrayImage>> {
-        let position = self.position(proof)?;
-        let entry = self.entries.get(position)?;
-        if entry.proof != *proof || !valid_source(proof, &entry.source) {
-            self.remove_at(position);
+        let key = Self::key_for(proof);
+        let valid = match self.cache.peek(&key) {
+            Some((stored_proof, source)) => *stored_proof == *proof && valid_source(proof, source),
+            None => return None,
+        };
+        if !valid {
+            self.remove(proof);
             return None;
         }
-        let entry = self.entries.remove(position)?;
-        let source = entry.source.clone();
-        self.entries.push_back(entry);
+        let source = self.cache.get(&key).map(|(_, source)| source.clone())?;
+        self.track_digest(proof.sha256(), proof.byte_len());
         Some(source)
     }
 
@@ -191,15 +215,24 @@ impl GraySourceCache {
     /// the current input. The integrity layer must still check that input's
     /// encoded length and requested policy before accepting this reuse result.
     pub(crate) fn lookup_digest(&mut self, digest: &str) -> Option<(ValidatedImage, Arc<GrayImage>)> {
-        let position = self.entries.iter().rposition(|entry| entry.proof.sha256() == digest)?;
-        let entry = self.entries.get(position)?;
-        if !valid_source(&entry.proof, &entry.source) {
-            self.remove_at(position);
+        let byte_len = *self.by_digest.get(digest)?.last()?;
+        let key = (digest.to_owned(), byte_len);
+        let valid = match self.cache.peek(&key) {
+            Some((proof, source)) => valid_source(proof, source),
+            None => {
+                self.untrack_digest(digest, byte_len);
+                return None;
+            }
+        };
+        if !valid {
+            if let Some(((_, source), _)) = self.cache.remove(&key) {
+                recycle_arc_gray(source);
+            }
+            self.untrack_digest(digest, byte_len);
             return None;
         }
-        let entry = self.entries.remove(position)?;
-        let result = (entry.proof.clone(), entry.source.clone());
-        self.entries.push_back(entry);
+        let result = self.cache.get(&key).map(|(p, s)| (p.clone(), s.clone()))?;
+        self.track_digest(digest, byte_len);
         Some(result)
     }
 
@@ -211,56 +244,59 @@ impl GraySourceCache {
     pub(crate) fn insert(&mut self, proof: &ValidatedImage, source: Arc<GrayImage>) -> bool {
         // Replace an identity exactly once, including when its new value is
         // invalid or too large to retain. Never keep a stale duplicate behind.
-        self.remove(proof);
-        if !valid_source(proof, &source) { return false; }
-        let bytes = source.as_raw().capacity();
-        if bytes > self.byte_budget { return false; }
-        while bytes > self.byte_budget - self.retained_bytes
-            || self.entries.len() >= MAX_SOURCE_CACHE_ENTRIES
-        {
-            let Some(entry) = self.entries.pop_front() else { return false; };
-            self.retained_bytes -= entry.bytes;
-            recycle_arc_gray(entry.source);
+        if !valid_source(proof, &source) {
+            self.remove(proof);
+            return false;
         }
-        self.retained_bytes += bytes;
-        self.entries.push_back(SourceEntry { proof: proof.clone(), source, bytes });
-        true
+        let bytes = source.as_raw().capacity();
+        let key = Self::key_for(proof);
+        let outcome = self.cache.insert(
+            key,
+            (proof.clone(), source),
+            bytes,
+            OversizePolicy::RemoveExisting,
+        );
+        if let Some((_, old_source)) = outcome.replaced {
+            recycle_arc_gray(old_source);
+            if !outcome.inserted {
+                self.untrack_digest(proof.sha256(), proof.byte_len());
+            }
+        }
+        for ((evicted_digest, evicted_len), (_, evicted_source)) in outcome.evicted {
+            self.untrack_digest(&evicted_digest, evicted_len);
+            recycle_arc_gray(evicted_source);
+        }
+        if outcome.inserted {
+            self.track_digest(proof.sha256(), proof.byte_len());
+        }
+        outcome.inserted
     }
 
     pub(crate) fn remove(&mut self, proof: &ValidatedImage) -> bool {
-        let Some(position) = self.position(proof) else { return false; };
-        self.remove_at(position);
+        let key = Self::key_for(proof);
+        let Some(((_, source), _)) = self.cache.remove(&key) else { return false; };
+        self.untrack_digest(proof.sha256(), proof.byte_len());
+        recycle_arc_gray(source);
         true
     }
 
     /// Remove every encoded-length variant when validation rejects a digest.
     pub(crate) fn remove_digest(&mut self, digest: &str) -> usize {
+        let Some(lengths) = self.by_digest.remove(digest) else { return 0; };
         let mut removed = 0;
-        let mut position = 0;
-        while position < self.entries.len() {
-            if self.entries[position].proof.sha256() == digest {
-                self.remove_at(position);
+        for byte_len in lengths {
+            let key = (digest.to_owned(), byte_len);
+            if let Some(((_, source), _)) = self.cache.remove(&key) {
+                recycle_arc_gray(source);
                 removed += 1;
-            } else { position += 1; }
+            }
         }
         removed
     }
 
     pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.retained_bytes = 0;
-    }
-
-    fn position(&self, proof: &ValidatedImage) -> Option<usize> {
-        self.entries.iter().position(|entry| entry.proof.sha256() == proof.sha256()
-            && entry.proof.byte_len() == proof.byte_len())
-    }
-
-    fn remove_at(&mut self, position: usize) {
-        if let Some(entry) = self.entries.remove(position) {
-            self.retained_bytes -= entry.bytes;
-            recycle_arc_gray(entry.source);
-        }
+        self.cache.clear();
+        self.by_digest.clear();
     }
 }
 

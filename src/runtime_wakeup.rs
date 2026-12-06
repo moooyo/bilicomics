@@ -133,13 +133,8 @@ pub(crate) fn trace_moment() -> TraceMoment {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn monotonic_ns() -> Option<u64> {
-    let mut stamp = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // CLOCK_MONOTONIC shares the origin used by host-side timing probes.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut stamp) } != 0 {
-        return None;
-    }
-    u64::try_from(stamp.tv_sec).ok()?.checked_mul(1_000_000_000)?
-        .checked_add(u64::try_from(stamp.tv_nsec).ok()?)
+    kindle_hw::system::monotonic_nanos().ok()
 }
 
 #[cfg(not(target_os = "linux"))]
