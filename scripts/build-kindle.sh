@@ -29,8 +29,12 @@ done
 case "$CARGO_PROFILE" in
     release) ;;
     release-fast)
+        if [ "$MODE" = byte-verified ] || [ "${KINDLE_OFFICIAL_BUNDLE:-0}" = "1" ]; then
+            printf '%s\n' 'error: --byte-verified / official bundle cannot be built with profile release-fast' >&2
+            exit 64
+        fi
         ulimit -n 65536 2>/dev/null || true
-        printf 'note: building with Cargo profile %s (fast ThinLTO iteration; use release for cold-start benchmarks and official bundles)\n' "$CARGO_PROFILE" >&2
+        printf 'note: building with Cargo profile %s (fast ThinLTO iteration; staging separately without official ZIP packaging)\n' "$CARGO_PROFILE" >&2
         ;;
     *)
         printf 'error: unsupported Cargo profile: %s (expected release or release-fast)\n' "$CARGO_PROFILE" >&2
@@ -50,7 +54,11 @@ ZIG_BIN=$(kindle_find_zig)
 cd "$ROOT/app"
 VERSION=$(python3 -c 'import pathlib,tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"])')
 case "$VERSION" in *[!A-Za-z0-9._-]*|'') printf '%s\n' 'Invalid package version.' >&2; exit 1 ;; esac
-STAGING="$ROOT/kindle-package"
+if [ "$CARGO_PROFILE" = "release" ]; then
+    STAGING="$ROOT/kindle-package"
+else
+    STAGING="$ROOT/kindle-package-fast"
+fi
 RELEASE="$CARGO_TARGET_DIR/$TARGET/$CARGO_PROFILE"
 ARCHIVE="$ROOT/app/artifacts/verification/bilicomics-kindle-$VERSION-dev.zip"
 BYTE_RECEIPT="${ARCHIVE%.zip}.byte-verification.json"
@@ -151,6 +159,12 @@ cp docs/research/aidoku-native-library-entry-20261117/LICENSE.AIDOKU \
 find "$STAGING" -type f -exec chmod 644 {} +
 chmod 755 "$STAGING/bilicomics/app/bilicomics" "$STAGING/bilicomics/app/bilicomics-launcher" "$STAGING/bilicomics/app/kindle-launcher-helper" "$STAGING/bilicomics/launch.sh" \
     "$STAGING/documents/bilicomics.sh"
+if [ "$CARGO_PROFILE" != "release" ]; then
+    printf '%s\n' "$CARGO_PROFILE" > "$STAGING/.kindle-build-profile"
+    printf '%s\n' "Staged ARM fast-iteration tree (non-release, not packaged): $STAGING"
+    exit 0
+fi
+rm -f -- "$STAGING/.kindle-build-profile"
 PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGING" "$ARCHIVE" "$MODE" <<'PY'
 import json
 import pathlib
