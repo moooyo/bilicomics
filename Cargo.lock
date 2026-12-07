@@ -478,6 +478,7 @@ dependencies = [
 name = "bilicomics-ui"
 version = "0.1.0"
 dependencies = [
+ "kindle-fonts",
  "serde_json",
  "slint",
  "slint-build",

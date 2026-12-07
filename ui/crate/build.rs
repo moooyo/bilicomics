@@ -1,5 +1,9 @@
 use std::{collections::{BTreeMap, HashMap}, env, fs, path::PathBuf};
 
+use kindle_fonts::build_support::{
+    emit_kindle_ui_rerun, format_slint_strings_global, write_if_changed,
+};
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory"));
     let ui_dir = manifest_dir.parent().expect("UI directory");
@@ -31,32 +35,20 @@ fn main() {
         }
     }
 
-    let mut translations = String::from("export global Strings {\n");
-    for (key, value) in labels {
-        translations.push_str(&format!(
-            "    out property <string> {}: {};\n",
-            key.replace('_', "-"),
-            serde_json::to_string(&value).expect("Escape interface text")
-        ));
-    }
-    translations.push_str("}\n");
+    let ordered_entries: Vec<(&str, &str)> = labels
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let translations = format_slint_strings_global("Strings", &ordered_entries);
     write_if_changed(&output.join("strings.slint"), translations.as_bytes())
         .expect("Write generated translations");
 
     let kindle_ui_dir = repo_root.join("third_party/kindle-dev-kit/ui");
-    println!("cargo:rerun-if-changed={}", kindle_ui_dir.display());
+    emit_kindle_ui_rerun(&kindle_ui_dir).expect("Emit rerun-if-changed directives for @kindle-ui");
     let configuration = slint_build::CompilerConfiguration::new()
         .with_include_paths(vec![output])
         .with_library_paths(HashMap::from([("kindle-ui".into(), kindle_ui_dir)]))
         .with_style("fluent".into());
     slint_build::compile_with_config(ui_dir.join("app.slint"), configuration)
         .expect("Compile the application interface");
-}
-
-fn write_if_changed(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
-    match fs::read(path) {
-        Ok(existing) if existing == content => Ok(()),
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-        _ => fs::write(path, content),
-    }
 }

@@ -1,5 +1,7 @@
 use std::{collections::BTreeMap, env, fs, io::{Read, Write}, path::PathBuf};
 
+use kindle_fonts::build_support::{format_unicode_ranges_const, write_if_changed};
+
 #[path = "src/source/native_build.rs"]
 mod native_build;
 
@@ -50,15 +52,18 @@ fn prepare_startup_subsets(output: &std::path::Path) {
             .iter()
             .find(|item| item["file"].as_str() == Some(file))
             .unwrap_or_else(|| panic!("Missing startup subset manifest entry for {file}"));
-        let ranges = entry["ranges"].as_array().expect("Startup subset ranges array");
-        code.push_str(&format!("const {const_name}: &[(u32, u32)] = &[\n"));
-        for range in ranges {
-            let pair = range.as_array().expect("Range pair");
-            let start = pair[0].as_u64().expect("Range start") as u32;
-            let end = pair[1].as_u64().expect("Range end") as u32;
-            code.push_str(&format!("    ({start:#x}, {end:#x}),\n"));
-        }
-        code.push_str("];\n");
+        let ranges: Vec<(u32, u32)> = entry["ranges"]
+            .as_array()
+            .expect("Startup subset ranges array")
+            .iter()
+            .map(|range| {
+                let pair = range.as_array().expect("Range pair");
+                let start = pair[0].as_u64().expect("Range start") as u32;
+                let end = pair[1].as_u64().expect("Range end") as u32;
+                (start, end)
+            })
+            .collect();
+        code.push_str(&format_unicode_ranges_const(const_name, &ranges));
     }
     write_if_changed(&output.join("startup_font_coverage.rs"), code.as_bytes())
         .expect("Write startup font coverage tables");
@@ -140,14 +145,4 @@ fn main() {
     }
     write_if_changed(&output.join("translations.json"), &serde_json::to_vec(&labels).expect("Serialize translations"))
         .expect("Write runtime translations");
-}
-
-fn write_if_changed(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
-    // Slint tracks imported generated sources. Identical rewrites would make
-    // a subsequent Cargo invocation rebuild this crate unnecessarily.
-    match fs::read(path) {
-        Ok(existing) if existing == content => Ok(()),
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-        _ => fs::write(path, content),
-    }
 }

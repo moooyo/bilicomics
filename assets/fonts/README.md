@@ -24,7 +24,7 @@ tradeoff.
 The existing 22,040-byte `third_party/kindle-dev-kit/assets/fonts/StartupSansSC.otf`
 bootstrap face also shares its static
 bytes. Its source, retained names, exact hash, character coverage, and generation
-process remain in `startup-manifest.json` and `prepare_startup_font.py`. The
+process remain recorded in `startup-manifest.json`. The
 complete application families are selected only after every full face has been
 registered. Per-face ordering, cancellation, and delivery errors retain their
 existing behavior.
