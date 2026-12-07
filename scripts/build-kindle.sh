@@ -93,6 +93,7 @@ cargo zigbuild --locked --offline --profile "$CARGO_PROFILE" --target "$TARGET" 
     -o "$RELEASE/bilicomics-launcher" \
     packaging/kindle/bilicomics_launcher.c \
     third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c \
+    third_party/kindle-dev-kit/c/dbus_lipc/kindle_power_observer.c \
     third_party/kindle-dev-kit/c/native_query/kindle_evdev_probe.c \
     third_party/kindle-dev-kit/c/native_query/kindle_native_query.c \
     third_party/kindle-dev-kit/c/native_query/kindle_startup_snapshot.c \

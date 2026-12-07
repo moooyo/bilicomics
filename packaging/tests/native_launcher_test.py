@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER_SRC = ROOT / "packaging" / "kindle" / "bilicomics_launcher.c"
 DBUS_DIR = ROOT / "third_party" / "kindle-dev-kit" / "c" / "dbus_lipc"
 DBUS_SRC = DBUS_DIR / "kindle_dbus.c"
+POWER_OBS_SRC = DBUS_DIR / "kindle_power_observer.c"
 NATIVE_QUERY_DIR = ROOT / "third_party" / "kindle-dev-kit" / "c" / "native_query"
 EVDEV_SRC = NATIVE_QUERY_DIR / "kindle_evdev_probe.c"
 NATIVE_QUERY_SRC = NATIVE_QUERY_DIR / "kindle_native_query.c"
@@ -67,6 +68,8 @@ if sys.argv[1:2] == ["--serve-logs"]:
     sys.exit(0)
 
 if sys.argv[1:2] == ["--relay-power-events"]:
+    if env.get("TEST_FORBID_RELAY") == "1":
+        sys.exit(92)
     gen = env["BILICOMICS_POWER_RELAY_GENERATION"]
     tok = env["BILICOMICS_POWER_RELAY_TOKEN"]
     leader = env["BILICOMICS_POWER_OBSERVER_LEADER"]
@@ -170,12 +173,13 @@ class NativeLauncherTests(unittest.TestCase):
         subprocess.run(
             [
                 cc, "-O2", "-Wall", "-Wextra", "-Werror",
+                "-DBILICOMICS_NATIVE_LAUNCHER_TEST",
                 "-I", str(DBUS_DIR),
                 "-I", str(NATIVE_QUERY_DIR),
                 "-I", str(HOT_PAGES_DIR),
                 "-I", str(LAUNCHER_LIB_DIR),
                 "-o", str(cls.binary),
-                str(LAUNCHER_SRC), str(DBUS_SRC), str(EVDEV_SRC),
+                str(LAUNCHER_SRC), str(DBUS_SRC), str(POWER_OBS_SRC), str(EVDEV_SRC),
                 str(NATIVE_QUERY_SRC), str(SNAPSHOT_SRC),
                 str(HOT_PAGES_SRC), str(LAUNCHER_LIB_SRC),
                 str(DISPLAY_CTL_SRC), str(COVER_SLEEP_SRC), str(SUPERVISOR_SRC),
@@ -277,7 +281,10 @@ class NativeLauncherTests(unittest.TestCase):
 
         def build_reply(serial: int, reply_serial: int, sig: str, body: bytes) -> bytes:
             fbuf = bytearray()
-            for code, ftype, val in ((5, "u", reply_serial), (8, "g", sig)):
+            fields = [(5, "u", reply_serial)]
+            if sig:
+                fields.append((8, "g", sig))
+            for code, ftype, val in fields:
                 pad(fbuf, 8)
                 fbuf.extend(bytes([code, 1, ord(ftype), 0]))
                 if ftype == "u":
@@ -290,6 +297,17 @@ class NativeLauncherTests(unittest.TestCase):
             hdr.extend(fbuf)
             pad(hdr, 8)
             hdr.extend(body)
+            return bytes(hdr)
+
+        def build_signal(serial: int, iface: str, member: str) -> bytes:
+            fbuf = bytearray()
+            for code, ftype, val in ((1, "o", "/default"), (2, "s", iface), (3, "s", member)):
+                pad(fbuf, 8)
+                fbuf.extend(bytes([code, 1, ord(ftype), 0]))
+                enc_str(fbuf, val)
+            hdr = bytearray(struct.pack("<BBBBIII", ord("l"), 4, 0, 1, 0, serial, len(fbuf)))
+            hdr.extend(fbuf)
+            pad(hdr, 8)
             return bytes(hdr)
 
         def read_exact(rfile, n: int):
@@ -306,28 +324,35 @@ class NativeLauncherTests(unittest.TestCase):
         srv.listen(4)
         srv.settimeout(0.5)
         stop = threading.Event()
+        conn_lock = threading.Lock()
+        active_conns: list[socket.socket] = []
+        sig_serial = [500]
 
-        def serve():
-            while not stop.is_set():
+        def serve_conn(conn: socket.socket):
+            with conn:
+                conn.settimeout(0.5)
+                rfile = conn.makefile("rb", buffering=0)
                 try:
-                    conn, _ = srv.accept()
-                except socket.timeout:
-                    continue
-                except OSError:
-                    break
-                with conn:
-                    conn.settimeout(2.0)
-                    rfile = conn.makefile("rb", buffering=0)
                     if read_exact(rfile, 1) != b"\x00":
-                        continue
+                        return
                     if not rfile.readline().startswith(b"AUTH EXTERNAL "):
-                        continue
+                        return
                     conn.sendall(b"OK 0123456789abcdef0123456789abcdef\r\n")
                     if rfile.readline() != b"BEGIN\r\n":
-                        continue
-                    out_serial = 1
-                    while True:
-                        hdr = read_exact(rfile, 16)
+                        return
+                except OSError:
+                    return
+                with conn_lock:
+                    active_conns.append(conn)
+                out_serial = 1
+                try:
+                    while not stop.is_set():
+                        try:
+                            hdr = read_exact(rfile, 16)
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
                         if not hdr:
                             break
                         _, _, _, _, body_len, serial, fields_len = struct.unpack("<BBBBIII", hdr)
@@ -358,28 +383,60 @@ class NativeLauncherTests(unittest.TestCase):
                                 n = payload[pos]
                                 pos += 1 + n + 1
                         out_serial += 1
-                        if member == "Hello":
-                            body = bytearray()
-                            enc_str(body, ":1.9")
-                            conn.sendall(build_reply(out_serial, serial, "s", bytes(body)))
-                        else:
-                            text = replies.get(member, "")
-                            body = bytearray(struct.pack("<I", 0 if member in replies else 1))
-                            enc_str(body, text)
-                            conn.sendall(build_reply(out_serial, serial, "us", bytes(body)))
+                        with conn_lock:
+                            if member == "Hello":
+                                body = bytearray()
+                                enc_str(body, ":1.9")
+                                conn.sendall(build_reply(out_serial, serial, "s", bytes(body)))
+                            elif member == "AddMatch":
+                                conn.sendall(build_reply(out_serial, serial, "", b""))
+                            else:
+                                text = replies.get(member, "")
+                                body = bytearray(struct.pack("<I", 0 if member in replies else 1))
+                                enc_str(body, text)
+                                conn.sendall(build_reply(out_serial, serial, "us", bytes(body)))
+                finally:
+                    with conn_lock:
+                        if conn in active_conns:
+                            active_conns.remove(conn)
 
-        th = threading.Thread(target=serve, daemon=True)
+        def accept_loop():
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=serve_conn, args=(conn,), daemon=True).start()
+
+        th = threading.Thread(target=accept_loop, daemon=True)
         th.start()
+
+        def send_signals(*members: str) -> None:
+            with conn_lock:
+                payload = bytearray()
+                for m in members:
+                    sig_serial[0] += 1
+                    payload.extend(build_signal(sig_serial[0], "com.lab126.powerd", m))
+                for c in list(active_conns):
+                    c.sendall(bytes(payload))
 
         def close():
             stop.set()
+            with conn_lock:
+                for c in list(active_conns):
+                    try:
+                        c.close()
+                    except OSError:
+                        pass
             try:
                 srv.close()
             except OSError:
                 pass
             th.join(timeout=2)
 
-        return close
+        return close, send_signals
 
     def test_in_process_startup_snapshot_publishes_mode_and_portrait_without_helper_spawn(self):
         dev_dir = self.root / "dev_input"
@@ -388,7 +445,8 @@ class NativeLauncherTests(unittest.TestCase):
         sys_dir.mkdir()
         (dev_dir / "event0").write_text("8 1000000 bma4xy_feature\n")
         sock = self.root / "dbus.sock"
-        close_bus = self._start_mock_dbus(sock, {
+        close_bus, _ = self._start_mock_dbus(sock, {
+            "getloadStr": "screensaver langpicker",
             "getstateStr": "active",
             "getepdcModeStr": "Y8INV",
             "getaccelerometerStr": "R",
@@ -402,6 +460,7 @@ class NativeLauncherTests(unittest.TestCase):
                 BILICOMICS_TEST_FB_ROTATE="2",
                 TEST_SKIP_OBSERVER_CAPTURE="1",
                 TEST_FORBID_HELPER_CAPTURE="1",
+                TEST_FORBID_RELAY="1",
                 TEST_APP_EXIT="0",
             )
             res = subprocess.run([str(self.binary), "--library"], env=self.env, capture_output=True, text=True, timeout=10)
@@ -418,7 +477,8 @@ class NativeLauncherTests(unittest.TestCase):
         dev_dir.mkdir()
         sys_dir.mkdir()
         sock = self.root / "dbus-inactive.sock"
-        close_bus = self._start_mock_dbus(sock, {
+        close_bus, _ = self._start_mock_dbus(sock, {
+            "getloadStr": "screensaver",
             "getstateStr": "screenSaver",
             "getepdcModeStr": "Y8",
         })
@@ -431,6 +491,7 @@ class NativeLauncherTests(unittest.TestCase):
                 BILICOMICS_TEST_FB_ROTATE="0",
                 TEST_SKIP_OBSERVER_CAPTURE="1",
                 TEST_FORBID_HELPER_CAPTURE="1",
+                TEST_FORBID_RELAY="1",
             )
             res = subprocess.run([str(self.binary), "--library"], env=self.env, capture_output=True, text=True, timeout=10)
             self.assertEqual(res.returncode, 1)
@@ -438,6 +499,52 @@ class NativeLauncherTests(unittest.TestCase):
             self.assertIn("could not be read before startup", log_text)
             self.assertFalse(self.app_log.exists())
         finally:
+            close_bus()
+
+    def test_in_process_power_observer_sleep_wake_and_usb_without_relay_helper(self):
+        dev_dir = self.root / "dev_input"
+        sys_dir = self.root / "sys_input"
+        dev_dir.mkdir()
+        sys_dir.mkdir()
+        (dev_dir / "event0").write_text("8 1000000 bma4xy_feature\n")
+        sock = self.root / "dbus-power.sock"
+        close_bus, send_signals = self._start_mock_dbus(sock, {
+            "getloadStr": "screensaver langpicker",
+            "getstateStr": "active",
+            "getepdcModeStr": "Y8",
+            "getaccelerometerStr": "U",
+        })
+        self.env.update(
+            BILICOMICS_TEST_DBUS_SOCKET=str(sock),
+            BILICOMICS_TEST_DEV_INPUT=str(dev_dir),
+            BILICOMICS_TEST_SYSFS_INPUT=str(sys_dir),
+            BILICOMICS_TEST_MOCK_EVDEV="1",
+            BILICOMICS_TEST_FB_ROTATE="0",
+            TEST_FORBID_RELAY="1",
+            TEST_FORBID_HELPER_CAPTURE="1",
+            TEST_HOLD="1",
+            TEST_FB_CAP="1",
+        )
+        proc = subprocess.Popen([str(self.binary), "--library"], env=self.env)
+        try:
+            self.wait_until(lambda: self.app_log.exists() and "started:" in self.app_log.read_text())
+            send_signals("goingToScreenSaver")
+            self.wait_until(lambda: "sig:suspend" in self.app_log.read_text())
+            self.wait_until(lambda: self.trace_file.read_text().splitlines() == ["stop:statusbar", "start:statusbar", "xrefresh"])
+            # Coalesce outOfScreenSaver + exitingScreenSaver in one write.
+            send_signals("outOfScreenSaver", "exitingScreenSaver")
+            self.wait_until(lambda: "sig:resume" in self.app_log.read_text())
+            send_signals("usbConfigured")
+            self.assertEqual(proc.wait(timeout=10), 143)
+            self.assertFalse(self.lock.exists())
+            self.assertEqual(self.trace_file.read_text().splitlines(), [
+                "stop:statusbar", "start:statusbar", "xrefresh",
+                "stop:statusbar", "start:statusbar", "xrefresh",
+            ])
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
             close_bus()
 
     def test_sleep_and_wake_lifecycle(self):

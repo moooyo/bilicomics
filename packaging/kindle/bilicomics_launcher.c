@@ -31,6 +31,7 @@
 #include "kindle_display_ctl.h"
 #include "kindle_hot_pages.h"
 #include "kindle_launcher.h"
+#include "kindle_power_observer.h"
 #include "kindle_startup_snapshot.h"
 #include "kindle_supervisor.h"
 
@@ -72,6 +73,11 @@ struct launcher {
     pid_t cache_warm_pid;
     pid_t observer_pid;
     uint64_t observer_birth;
+    struct kindle_power_observer power_obs;
+    bool use_power_obs;
+    bool inproc_native_barrier_pending;
+    uint64_t inproc_native_barrier_sleep_gen;
+    uint64_t inproc_native_barrier_seq;
     pid_t log_sink_pid;
     uint64_t log_sink_birth;
     pid_t app_pid;
@@ -386,17 +392,46 @@ static bool parse_native_capture_line(const char *line, char mode[16], char dir[
     return false;
 }
 
-static bool capture_native_display_in_process(struct launcher *st, bool *not_active_out) {
-    *not_active_out = false;
+static const char *resolve_power_dbus_socket(bool *allow_dbus_out) {
     const char *test_sock = getenv("BILICOMICS_TEST_DBUS_SOCKET");
-    const char *sock = (test_sock && *test_sock) ? test_sock : KINDLE_DBUS_DEFAULT_SOCKET;
+    if (test_sock && *test_sock) {
+        if (strcmp(test_sock, "none") == 0) {
+            *allow_dbus_out = false;
+            return NULL;
+        }
+        *allow_dbus_out = true;
+        return test_sock;
+    }
+#ifdef BILICOMICS_NATIVE_LAUNCHER_TEST
+    *allow_dbus_out = false;
+    return NULL;
+#else
+    *allow_dbus_out = true;
+    return NULL;
+#endif
+}
+
+static bool capture_native_display_in_process(struct launcher *st, bool with_cover_sleep, bool *not_active_out) {
+    *not_active_out = false;
     uint64_t deadline = kindle_dbus_monotonic_ms() + BOUNDED_CMD_TIMEOUT_MS;
 
-    struct kindle_dbus_client dbus;
-    memset(&dbus, 0, sizeof(dbus));
-    dbus.fd = -1;
-    if (!kindle_dbus_connect(&dbus, sock, deadline)) {
-        return false;
+    struct kindle_dbus_client temp_dbus;
+    memset(&temp_dbus, 0, sizeof(temp_dbus));
+    temp_dbus.fd = -1;
+    struct kindle_dbus_client *dbus = NULL;
+    bool own_dbus = false;
+
+    if (st->use_power_obs) {
+        dbus = kindle_power_observer_dbus(&st->power_obs);
+    }
+    if (!dbus) {
+        bool allow_dbus = false;
+        const char *sock = resolve_power_dbus_socket(&allow_dbus);
+        if (!allow_dbus || !kindle_dbus_connect(&temp_dbus, sock, deadline)) {
+            return false;
+        }
+        dbus = &temp_dbus;
+        own_dbus = true;
     }
 
     const char *dev_input = getenv("BILICOMICS_TEST_DEV_INPUT");
@@ -407,7 +442,7 @@ static bool capture_native_display_in_process(struct launcher *st, bool *not_act
     struct kindle_startup_snapshot_opts opts;
     memset(&opts, 0, sizeof(opts));
     opts.profile = st->profile;
-    opts.with_cover_sleep = false;
+    opts.with_cover_sleep = with_cover_sleep;
     opts.with_native_theme = true;
     opts.skip_wm_scan = true;
     opts.verify_epdc_stable = true;
@@ -417,10 +452,15 @@ static bool capture_native_display_in_process(struct launcher *st, bool *not_act
     opts.fb_rotate_override = (fb_rot_env && *fb_rot_env) ? atoi(fb_rot_env) : -1;
 
     struct kindle_startup_snapshot_result snap;
-    bool ok = kindle_startup_snapshot_run(&dbus, &opts, deadline, &snap);
-    kindle_dbus_close(&dbus);
+    bool ok = kindle_startup_snapshot_run(dbus, &opts, deadline, &snap);
+    if (own_dbus) {
+        kindle_dbus_close(&temp_dbus);
+    }
     if (!ok) {
         return false;
+    }
+    if (with_cover_sleep && snap.cover_sleep >= 0) {
+        st->cover_sleep_supported = (snap.cover_sleep == 1);
     }
     if (snap.power_active == 0) {
         st->native_epdc_mode[0] = '\0';
@@ -940,7 +980,19 @@ static bool sleep_cover_records_match(const struct launcher *st) {
            read_first_line(rdy_path, line, sizeof(line)) && strcmp(line, exp) == 0;
 }
 
-static bool cover_wake_power_active(void) {
+static bool cover_wake_power_active(struct launcher *st) {
+    if (st->use_power_obs) {
+        struct kindle_dbus_client *dbus = kindle_power_observer_dbus(&st->power_obs);
+        if (dbus) {
+            uint64_t deadline = kindle_dbus_monotonic_ms() + BOUNDED_CMD_TIMEOUT_MS;
+            char val[64] = {0};
+            size_t len = 0;
+            if (kindle_dbus_lipc_get_string(dbus, "com.lab126.powerd", "state",
+                                            true, deadline, val, sizeof(val), &len)) {
+                return strcmp(val, "active") == 0;
+            }
+        }
+    }
     return kindle_cover_wake_power_is_active(
         getenv("BILICOMICS_TEST_DBUS_SOCKET"), BOUNDED_CMD_TIMEOUT_MS, true);
 }
@@ -1003,6 +1055,12 @@ static void retry_native_dismissal(struct launcher *st) {
 }
 
 static void send_native_mode_barrier(struct launcher *st) {
+    if (st->use_power_obs) {
+        st->inproc_native_barrier_pending = true;
+        st->inproc_native_barrier_sleep_gen = st->sleep_generation;
+        st->inproc_native_barrier_seq = st->native_mode_seq;
+        return;
+    }
     char msg[160];
     int len = snprintf(msg, sizeof(msg), "_bilicomics_native_mode_ready %llu %s %llu %llu\n",
                        (unsigned long long)st->app_generation, st->launch_token,
@@ -1021,7 +1079,7 @@ static void try_resume_application(struct launcher *st) {
             st->wake_fallback_allowed = false;
             release_display(st);
             launch_trace(st, "cover_sleep_fallback");
-        } else if (cover_wake_power_active()) {
+        } else if (cover_wake_power_active(st)) {
             st->wake_timer_active = false;
             st->native_mode_seq++;
             st->native_mode_pending = true;
@@ -1057,7 +1115,7 @@ static void try_resume_application(struct launcher *st) {
     strcpy(st->native_resume_pres, "observed");
     launch_trace(st, "wake_sample_begin");
     bool not_active = false;
-    bool ok = capture_native_display_in_process(st, &not_active);
+    bool ok = capture_native_display_in_process(st, false, &not_active);
     if (!ok) ok = capture_native_display_fallback(st, &not_active);
     if (ok && not_active) {
         launch_trace(st, "wake_sample_inactive");
@@ -1170,6 +1228,10 @@ static void cleanup_all(struct launcher *st, int exit_code) {
         waitpid(st->cache_warm_pid, NULL, 0);
         st->cache_warm_pid = 0;
     }
+    if (st->use_power_obs) {
+        kindle_power_observer_close(&st->power_obs);
+        st->use_power_obs = false;
+    }
     if (st->observer_pid > 0) {
         kill(-st->observer_pid, SIGKILL);
         kill(st->observer_pid, SIGKILL);
@@ -1211,6 +1273,104 @@ static void cleanup_all(struct launcher *st, int exit_code) {
     if (g_sig_pipe[0] >= 0) close(g_sig_pipe[0]);
     if (g_sig_pipe[1] >= 0) close(g_sig_pipe[1]);
     exit(exit_code);
+}
+
+static void handle_start_ready_barrier(struct launcher *st) {
+    if (strcmp(st->app_phase, "none") != 0) return;
+    if (st->sleep_requested) cleanup_all(st, 1);
+    take_display(st, false);
+    if (!launch_application(st)) cleanup_all(st, 1);
+}
+
+static void handle_native_mode_ready_barrier(struct launcher *st) {
+    if (!st->native_mode_pending || strcmp(st->app_phase, "sleeping") != 0 ||
+        !st->wake_pending || (st->disp.display_owned && !st->sleep_cover_active)) {
+        return;
+    }
+    st->native_mode_pending = false;
+    bool fb_mode = (strcmp(st->native_resume_pres, "framebuffer") == 0);
+    if (st->wake_confirmed) {
+        if (!st->disp.display_owned) take_display(st, fb_mode);
+        st->sleep_requested = false;
+        strcpy(st->app_phase, "resuming");
+        start_lifecycle_request(st, "resume");
+    } else {
+        retry_native_dismissal(st);
+    }
+}
+
+static void handle_power_event(struct launcher *st, enum kindle_power_event ev) {
+    switch (ev) {
+    case KINDLE_POWER_EVENT_GOING_TO_SCREEN_SAVER:
+        st->sleep_generation++;
+        st->sleep_requested = true;
+        st->wake_pending = false;
+        st->wake_confirmed = false;
+        st->wake_dismiss_generation = 0;
+        st->wake_fallback_allowed = false;
+        st->wake_fast_probes = 0;
+        st->wake_timer_active = false;
+        st->native_mode_pending = false;
+        st->inproc_native_barrier_pending = false;
+        launch_trace(st, "sleep_event");
+        if (strcmp(st->app_phase, "running") == 0) {
+            strcpy(st->app_phase, "suspending");
+            start_lifecycle_request(st, "suspend");
+        }
+        break;
+    case KINDLE_POWER_EVENT_OUT_OF_SCREEN_SAVER:
+        launch_trace(st, "wake_out");
+        if (strcmp(st->app_phase, "suspending") == 0 ||
+            strcmp(st->app_phase, "sleeping") == 0 ||
+            strcmp(st->app_phase, "resuming") == 0) {
+            if ((strcmp(st->app_phase, "resuming") != 0 || st->sleep_requested) && !st->wake_pending) {
+                st->wake_pending = true;
+                st->wake_fallback_allowed = false;
+                st->wake_fast_probes = 3;
+                st->wake_normal_probes = 3;
+                if (st->sleep_cover_active || st->wake_dismiss_generation == st->sleep_generation) {
+                    try_resume_application(st);
+                } else {
+                    schedule_wake_probe(st, 2000ULL);
+                }
+            }
+        }
+        break;
+    case KINDLE_POWER_EVENT_EXITING_SCREEN_SAVER:
+        launch_trace(st, "wake_exit");
+        if (st->sleep_generation > 0 && st->wake_dismiss_generation != st->sleep_generation &&
+            (strcmp(st->app_phase, "suspending") == 0 ||
+             strcmp(st->app_phase, "sleeping") == 0 ||
+             strcmp(st->app_phase, "resuming") == 0)) {
+            st->wake_dismiss_generation = st->sleep_generation;
+            st->wake_confirmed = true;
+            try_resume_application(st);
+        }
+        break;
+    case KINDLE_POWER_EVENT_USB_CONFIGURED:
+        launch_trace(st, "usb_takeover");
+        cleanup_all(st, 143);
+        break;
+    case KINDLE_POWER_EVENT_WAKEUP_FROM_SUSPEND:
+    case KINDLE_POWER_EVENT_NONE:
+        break;
+    }
+}
+
+static void drain_in_process_power_events(struct launcher *st) {
+    if (!st->use_power_obs) return;
+    for (;;) {
+        enum kindle_power_event ev = KINDLE_POWER_EVENT_NONE;
+        int r = kindle_power_observer_poll(&st->power_obs, 0, &ev);
+        if (r == 1) {
+            handle_power_event(st, ev);
+        } else if (r < 0) {
+            fprintf(stderr, "bilicomics: Power event observation ended unexpectedly.\n");
+            cleanup_all(st, 1);
+        } else {
+            break;
+        }
+    }
 }
 
 static int run_detached(struct launcher *st) {
@@ -1267,22 +1427,37 @@ static int run_detached(struct launcher *st) {
     }
 
     resolve_cache_and_helper(st);
-    if (!launch_observer(st) || !launch_log_sinks(st)) cleanup_all(st, 1);
+    if (!launch_log_sinks(st)) cleanup_all(st, 1);
     launch_cache_warmer(st);
-    if (!wait_logs_and_observer(st, true)) {
+
+    bool allow_dbus = false;
+    const char *dbus_sock = resolve_power_dbus_socket(&allow_dbus);
+    if (allow_dbus) {
+        uint64_t obs_deadline = kindle_dbus_monotonic_ms() + BOUNDED_CMD_TIMEOUT_MS;
+        if (kindle_power_observer_connect(&st->power_obs, dbus_sock,
+                                          KINDLE_POWER_MASK_ALL, obs_deadline)) {
+            st->use_power_obs = true;
+        }
+    }
+    if (!st->use_power_obs) {
+        if (!launch_observer(st)) cleanup_all(st, 1);
+    }
+    if (!wait_logs_and_observer(st, !st->use_power_obs)) {
         fprintf(stderr, "bilicomics: Startup logging or power event subscription did not complete.\n");
         cleanup_all(st, 1);
     }
 
     launch_trace(st, "startup_sample_begin");
     bool not_active = false;
-    bool cap_ok = capture_native_display_in_process(st, &not_active);
+    bool cap_ok = capture_native_display_in_process(st, st->use_power_obs, &not_active);
     if (cap_ok) {
-        char stale_cap[PATH_MAX];
-        int sn = snprintf(stale_cap, sizeof(stale_cap), "%s/observer-startup-capture.%llu.%s.%d",
-                          st->lock_dir, (unsigned long long)st->app_generation,
-                          st->launch_token, (int)st->observer_pid);
-        if (sn > 0 && sn < (int)sizeof(stale_cap)) unlink(stale_cap);
+        if (st->observer_pid > 0) {
+            char stale_cap[PATH_MAX];
+            int sn = snprintf(stale_cap, sizeof(stale_cap), "%s/observer-startup-capture.%llu.%s.%d",
+                              st->lock_dir, (unsigned long long)st->app_generation,
+                              st->launch_token, (int)st->observer_pid);
+            if (sn > 0 && sn < (int)sizeof(stale_cap)) unlink(stale_cap);
+        }
     } else {
         cap_ok = consume_observer_startup_capture(st, &not_active);
         if (!cap_ok) cap_ok = capture_native_display_fallback(st, &not_active);
@@ -1297,17 +1472,35 @@ static int run_detached(struct launcher *st) {
         cleanup_all(st, 1);
     }
 
-    char start_msg[128];
-    int slen = snprintf(start_msg, sizeof(start_msg), "_bilicomics_start_ready %llu %s\n",
-                        (unsigned long long)st->app_generation, st->launch_token);
-    if (slen <= 0 || !write_all(st->control_fd, start_msg, (size_t)slen)) cleanup_all(st, 1);
+    if (st->use_power_obs) {
+        drain_in_process_power_events(st);
+        handle_start_ready_barrier(st);
+    } else {
+        char start_msg[128];
+        int slen = snprintf(start_msg, sizeof(start_msg), "_bilicomics_start_ready %llu %s\n",
+                            (unsigned long long)st->app_generation, st->launch_token);
+        if (slen <= 0 || !write_all(st->control_fd, start_msg, (size_t)slen)) cleanup_all(st, 1);
+    }
 
-    /* Main event loop multiplexing power-events FIFO, signals, and timers. */
+    /* Main event loop multiplexing power-events FIFO, in-process D-Bus observer, signals, and timers. */
     char ev_buf[2048];
     size_t ev_len = 0;
     int exit_code = 0;
     for (;;) {
         if (!ensure_log_sink_alive(st)) cleanup_all(st, 1);
+        if (st->use_power_obs && kindle_power_observer_has_queued(&st->power_obs)) {
+            drain_in_process_power_events(st);
+        }
+        if (st->use_power_obs && st->inproc_native_barrier_pending) {
+            drain_in_process_power_events(st);
+            bool barrier_valid = st->inproc_native_barrier_pending &&
+                                 st->inproc_native_barrier_sleep_gen == st->sleep_generation &&
+                                 st->inproc_native_barrier_seq == st->native_mode_seq;
+            st->inproc_native_barrier_pending = false;
+            if (barrier_valid) {
+                handle_native_mode_ready_barrier(st);
+            }
+        }
         int timeout_ms = -1;
         uint64_t now = mono_ms();
         if (st->lifecycle_waiting) {
@@ -1317,11 +1510,19 @@ static int run_detached(struct launcher *st) {
             int rem = (st->wake_timer_deadline_ms > now) ? (int)(st->wake_timer_deadline_ms - now) : 0;
             if (timeout_ms < 0 || rem < timeout_ms) timeout_ms = rem;
         }
-        struct pollfd fds[2] = {
-            { st->event_fd, POLLIN, 0 },
-            { g_sig_pipe[0], POLLIN, 0 },
-        };
-        int pr = poll(fds, 2, timeout_ms);
+        struct pollfd fds[3];
+        nfds_t nfds = 0;
+        fds[nfds++] = (struct pollfd){ st->event_fd, POLLIN, 0 };
+        fds[nfds++] = (struct pollfd){ g_sig_pipe[0], POLLIN, 0 };
+        int idx_dbus = -1;
+        if (st->use_power_obs) {
+            int dfd = kindle_power_observer_fd(&st->power_obs);
+            if (dfd >= 0) {
+                idx_dbus = (int)nfds;
+                fds[nfds++] = (struct pollfd){ dfd, POLLIN, 0 };
+            }
+        }
+        int pr = poll(fds, nfds, timeout_ms);
         if (pr < 0 && errno != EINTR) cleanup_all(st, 1);
 
         if (fds[1].revents & POLLIN) {
@@ -1372,6 +1573,10 @@ static int run_detached(struct launcher *st) {
             try_resume_application(st);
         }
 
+        if (idx_dbus >= 0 && (fds[idx_dbus].revents & (POLLIN | POLLHUP | POLLERR))) {
+            drain_in_process_power_events(st);
+        }
+
         if (fds[0].revents & POLLIN) {
             for (;;) {
                 ssize_t r = read(st->event_fd, ev_buf + ev_len, sizeof(ev_buf) - 1 - ev_len);
@@ -1386,75 +1591,25 @@ static int run_detached(struct launcher *st) {
                             char expected[128];
                             snprintf(expected, sizeof(expected), "_bilicomics_start_ready %llu %s",
                                      (unsigned long long)st->app_generation, st->launch_token);
-                            if (strcmp(start, expected) == 0 && strcmp(st->app_phase, "none") == 0) {
-                                if (st->sleep_requested) cleanup_all(st, 1);
-                                take_display(st, false);
-                                if (!launch_application(st)) cleanup_all(st, 1);
+                            if (strcmp(start, expected) == 0) {
+                                handle_start_ready_barrier(st);
                             }
                         } else if (strncmp(start, "goingToScreenSaver", 18) == 0) {
-                            st->sleep_generation++;
-                            st->sleep_requested = true;
-                            st->wake_pending = false;
-                            st->wake_confirmed = false;
-                            st->wake_dismiss_generation = 0;
-                            st->wake_fallback_allowed = false;
-                            st->wake_fast_probes = 0;
-                            st->wake_timer_active = false;
-                            st->native_mode_pending = false;
-                            launch_trace(st, "sleep_event");
-                            if (strcmp(st->app_phase, "running") == 0) {
-                                strcpy(st->app_phase, "suspending");
-                                start_lifecycle_request(st, "suspend");
-                            }
+                            handle_power_event(st, KINDLE_POWER_EVENT_GOING_TO_SCREEN_SAVER);
                         } else if (strncmp(start, "outOfScreenSaver", 16) == 0) {
-                            launch_trace(st, "wake_out");
-                            if (strcmp(st->app_phase, "suspending") == 0 ||
-                                strcmp(st->app_phase, "sleeping") == 0 ||
-                                strcmp(st->app_phase, "resuming") == 0) {
-                                if ((strcmp(st->app_phase, "resuming") != 0 || st->sleep_requested) && !st->wake_pending) {
-                                    st->wake_pending = true;
-                                    st->wake_fallback_allowed = false;
-                                    st->wake_fast_probes = 3;
-                                    st->wake_normal_probes = 3;
-                                    if (st->sleep_cover_active || st->wake_dismiss_generation == st->sleep_generation) {
-                                        try_resume_application(st);
-                                    } else {
-                                        schedule_wake_probe(st, 2000ULL);
-                                    }
-                                }
-                            }
+                            handle_power_event(st, KINDLE_POWER_EVENT_OUT_OF_SCREEN_SAVER);
                         } else if (strncmp(start, "exitingScreenSaver", 18) == 0) {
-                            launch_trace(st, "wake_exit");
-                            if (st->sleep_generation > 0 && st->wake_dismiss_generation != st->sleep_generation &&
-                                (strcmp(st->app_phase, "suspending") == 0 ||
-                                 strcmp(st->app_phase, "sleeping") == 0 ||
-                                 strcmp(st->app_phase, "resuming") == 0)) {
-                                st->wake_dismiss_generation = st->sleep_generation;
-                                st->wake_confirmed = true;
-                                try_resume_application(st);
-                            }
+                            handle_power_event(st, KINDLE_POWER_EVENT_EXITING_SCREEN_SAVER);
                         } else if (strncmp(start, "usbConfigured", 13) == 0) {
-                            launch_trace(st, "usb_takeover");
-                            cleanup_all(st, 143);
+                            handle_power_event(st, KINDLE_POWER_EVENT_USB_CONFIGURED);
                         } else if (strncmp(start, "_bilicomics_native_mode_ready ", 30) == 0) {
                             char expected[160];
                             snprintf(expected, sizeof(expected), "_bilicomics_native_mode_ready %llu %s %llu %llu",
                                      (unsigned long long)st->app_generation, st->launch_token,
                                      (unsigned long long)st->sleep_generation,
                                      (unsigned long long)st->native_mode_seq);
-                            if (strcmp(start, expected) == 0 && st->native_mode_pending &&
-                                strcmp(st->app_phase, "sleeping") == 0 && st->wake_pending &&
-                                (!st->disp.display_owned || st->sleep_cover_active)) {
-                                st->native_mode_pending = false;
-                                bool fb_mode = (strcmp(st->native_resume_pres, "framebuffer") == 0);
-                                if (st->wake_confirmed) {
-                                    if (!st->disp.display_owned) take_display(st, fb_mode);
-                                    st->sleep_requested = false;
-                                    strcpy(st->app_phase, "resuming");
-                                    start_lifecycle_request(st, "resume");
-                                } else {
-                                    retry_native_dismissal(st);
-                                }
+                            if (strcmp(start, expected) == 0) {
+                                handle_native_mode_ready_barrier(st);
                             }
                         } else if (strncmp(start, "_bilicomics_log_sink_exit ", 26) == 0) {
                             stop_log_sink(st);
@@ -1525,6 +1680,7 @@ int main(int argc, char **argv) {
     struct launcher st;
     memset(&st, 0, sizeof(st));
     st.event_fd = st.control_fd = st.log_launcher_fd = st.log_app_fd = -1;
+    kindle_power_observer_init(&st.power_obs);
 
     bool is_detached = (argc == 2 && strcmp(argv[1], "--detached") == 0);
     bool is_library = (argc == 2 && strcmp(argv[1], "--library") == 0);
