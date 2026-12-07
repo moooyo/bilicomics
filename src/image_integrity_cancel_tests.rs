@@ -55,3 +55,44 @@ fn local_decode_skips_sha256_hashing() {
     assert_eq!((decoded.width(), decoded.height()), (9, 13));
     assert_eq!(identity_computation_count(), hashes);
 }
+
+#[test]
+fn committed_local_decode_uses_direct_luma_for_png_and_jpeg_and_respects_cancel() {
+    let rgb_png = {
+        let mut bytes = Cursor::new(Vec::new());
+        let img = image::RgbImage::from_pixel(12, 10, image::Rgb([100, 150, 200]));
+        DynamicImage::ImageRgb8(img).write_to(&mut bytes, ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    };
+    let (fmt, ext, decoded) =
+        decode_committed_local_image_cancellable_profiled(&rgb_png, None, &|| false, None)
+            .unwrap()
+            .unwrap();
+    assert_eq!((fmt, ext), (ImageFormat::Png, "png"));
+    assert_eq!((decoded.width(), decoded.height()), (12, 10));
+    assert!(matches!(decoded, DynamicImage::ImageLuma8(_)));
+    assert!(
+        decode_committed_local_image_cancellable_profiled(&rgb_png, None, &|| true, None)
+            .unwrap()
+            .is_none()
+    );
+
+    let rgb_jpeg = {
+        let mut bytes = Cursor::new(Vec::new());
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([80, 120, 160]));
+        DynamicImage::ImageRgb8(img).write_to(&mut bytes, ImageFormat::Jpeg).unwrap();
+        bytes.into_inner()
+    };
+    let (fmt, ext, decoded) =
+        decode_committed_local_image_cancellable_profiled(&rgb_jpeg, None, &|| false, None)
+            .unwrap()
+            .unwrap();
+    assert_eq!((fmt, ext), (ImageFormat::Jpeg, "jpg"));
+    assert_eq!((decoded.width(), decoded.height()), (16, 16));
+    assert!(matches!(decoded, DynamicImage::ImageLuma8(_)));
+    assert!(
+        decode_committed_local_image_cancellable_profiled(&rgb_jpeg, None, &|| true, None)
+            .unwrap()
+            .is_none()
+    );
+}

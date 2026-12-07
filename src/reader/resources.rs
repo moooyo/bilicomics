@@ -42,6 +42,11 @@ static PIXEL_BUFFER_POOL: kindle_imaging::PixelBufferPool =
         MIN_POOLED_BUFFER_BYTES,
     );
 
+/// Return the shared bounded pixel buffer pool for direct-luma decoders.
+pub(crate) fn pixel_buffer_pool() -> &'static kindle_imaging::PixelBufferPool {
+    &PIXEL_BUFFER_POOL
+}
+
 /// Obtain a `len`-byte pixel buffer for callers that overwrite every byte before
 /// publication (full-cover canvas renders, strict complete JPEG decodes, or
 /// complete resized intermediates). Reuses a pooled large buffer when available;

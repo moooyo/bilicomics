@@ -219,7 +219,24 @@ pub(crate) fn decode_image_with_reuse_profiled<T>(
 /// Decode an image with bounded format, dimension, and memory checks without hashing.
 pub(crate) fn decode_local_image_cancellable_profiled(
     encoded: &[u8], max_pixels: Option<u64>, is_cancelled: &dyn Fn() -> bool,
-    mut timing: Option<&mut StageMap>,
+    timing: Option<&mut StageMap>,
+) -> Result<Option<(ImageFormat, &'static str, DynamicImage)>, IntegrityError> {
+    decode_image_cancellable_profiled_inner(encoded, max_pixels, is_cancelled, timing, false)
+}
+
+/// Decode an already-committed local reader page using direct-to-luma fast paths
+/// (`turbo-jpeg` and streaming `png-luma` backed by `PIXEL_BUFFER_POOL`), while
+/// keeping strict untrusted download validation at acquisition time.
+pub(crate) fn decode_committed_local_image_cancellable_profiled(
+    encoded: &[u8], max_pixels: Option<u64>, is_cancelled: &dyn Fn() -> bool,
+    timing: Option<&mut StageMap>,
+) -> Result<Option<(ImageFormat, &'static str, DynamicImage)>, IntegrityError> {
+    decode_image_cancellable_profiled_inner(encoded, max_pixels, is_cancelled, timing, true)
+}
+
+fn decode_image_cancellable_profiled_inner(
+    encoded: &[u8], max_pixels: Option<u64>, is_cancelled: &dyn Fn() -> bool,
+    mut timing: Option<&mut StageMap>, committed_local: bool,
 ) -> Result<Option<(ImageFormat, &'static str, DynamicImage)>, IntegrityError> {
     let result = (|| -> Result<Option<(ImageFormat, &'static str, DynamicImage)>, Fault> {
         if is_cancelled() { return Ok(None); }
@@ -236,9 +253,13 @@ pub(crate) fn decode_local_image_cancellable_profiled(
         }, Result::is_ok)?;
         let decoded = match format {
             ImageFormat::Jpeg => {
-                let Some(decoded) = profile::measure(&mut timing, "decode",
-                    || jpeg::decode_jpeg_cancellable(encoded, is_cancelled),
-                    |result| matches!(result, Ok(Some(_))))? else { return Ok(None); };
+                let Some(decoded) = profile::measure(&mut timing, "decode", || {
+                    if committed_local {
+                        jpeg::decode_committed_jpeg_cancellable(encoded, max_pixels, is_cancelled)
+                    } else {
+                        jpeg::decode_jpeg_cancellable(encoded, is_cancelled)
+                    }
+                }, |result| matches!(result, Ok(Some(_))))? else { return Ok(None); };
                 decoded
             }
             ImageFormat::Gif => {
@@ -249,15 +270,64 @@ pub(crate) fn decode_local_image_cancellable_profiled(
             }
             ImageFormat::Png => {
                 if is_cancelled() { return Ok(None); }
-                let (width, height) = profile::measure(&mut timing, "integrity_validation",
-                    || validate_png_container(encoded, max_pixels), Result::is_ok)?;
-                if is_cancelled() { return Ok(None); }
-                let decoded = profile::measure(&mut timing, "decode",
-                    || decode_pixels(encoded, ImageFormat::Png), Result::is_ok)?;
-                if decoded.width() != width || decoded.height() != height {
-                    return Err(Fault::corrupt("image_geometry_changed"));
+                if committed_local {
+                    let maximum = max_pixels.unwrap_or(MAX_SOURCE_PIXELS).min(MAX_SOURCE_PIXELS);
+                    let limits = ImageAdmissionLimits {
+                        max_encoded_bytes: MAX_ENCODED_BYTES as usize,
+                        max_width: u32::MAX,
+                        max_height: u32::MAX,
+                        max_pixels: maximum,
+                        max_decoded_bytes: MAX_DECODE_ALLOCATION as usize,
+                    };
+                    let pool = crate::reader::resources::pixel_buffer_pool();
+                    let streamed = profile::measure(&mut timing, "decode", || {
+                        match kindle_imaging::decode_png_direct_luma_with_cancel(
+                            encoded,
+                            limits,
+                            Some(pool),
+                            is_cancelled,
+                        ) {
+                            Ok((width, height, pixels)) => {
+                                let gray = image::GrayImage::from_raw(width, height, pixels)
+                                    .ok_or_else(|| Fault::corrupt("image_decode_failed"))?;
+                                Ok(Some(Some(DynamicImage::ImageLuma8(gray))))
+                            }
+                            Err(kindle_imaging::PngDecodeError::Cancelled) => Ok(None),
+                            Err(kindle_imaging::PngDecodeError::Unsupported) => Ok(Some(None)),
+                            Err(kindle_imaging::PngDecodeError::LimitExceeded(_)) => {
+                                Err(Fault::resource("image_decode_allocation_limit"))
+                            }
+                            Err(kindle_imaging::PngDecodeError::Invalid(_)) => {
+                                Err(Fault::corrupt("image_decode_invalid"))
+                            }
+                        }
+                    }, |result| matches!(result, Ok(Some(Some(_)))))?;
+                    match streamed {
+                        None => return Ok(None),
+                        Some(Some(decoded)) => decoded,
+                        Some(None) => {
+                            let (width, height) = profile::measure(&mut timing, "integrity_validation",
+                                || validate_png_container(encoded, max_pixels), Result::is_ok)?;
+                            if is_cancelled() { return Ok(None); }
+                            let decoded = profile::measure(&mut timing, "decode",
+                                || decode_pixels(encoded, ImageFormat::Png), Result::is_ok)?;
+                            if decoded.width() != width || decoded.height() != height {
+                                return Err(Fault::corrupt("image_geometry_changed"));
+                            }
+                            decoded
+                        }
+                    }
+                } else {
+                    let (width, height) = profile::measure(&mut timing, "integrity_validation",
+                        || validate_png_container(encoded, max_pixels), Result::is_ok)?;
+                    if is_cancelled() { return Ok(None); }
+                    let decoded = profile::measure(&mut timing, "decode",
+                        || decode_pixels(encoded, ImageFormat::Png), Result::is_ok)?;
+                    if decoded.width() != width || decoded.height() != height {
+                        return Err(Fault::corrupt("image_geometry_changed"));
+                    }
+                    decoded
                 }
-                decoded
             }
             ImageFormat::WebP => {
                 if is_cancelled() { return Ok(None); }

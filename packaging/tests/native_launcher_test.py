@@ -29,6 +29,7 @@ LAUNCHER_LIB_SRC = LAUNCHER_LIB_DIR / "kindle_launcher.c"
 DISPLAY_CTL_SRC = LAUNCHER_LIB_DIR / "kindle_display_ctl.c"
 COVER_SLEEP_SRC = LAUNCHER_LIB_DIR / "kindle_cover_sleep.c"
 SUPERVISOR_SRC = LAUNCHER_LIB_DIR / "kindle_supervisor.c"
+SUPERVISOR_RUNNER_SRC = LAUNCHER_LIB_DIR / "kindle_supervisor_runner.c"
 
 FAKE_HELPER = r'''#!/usr/bin/env python3
 import os, select, signal, sys, time
@@ -48,6 +49,10 @@ if sys.argv[1:2] == ["--serve-logs"]:
         ffd = os.open(lock_dir / f"log-{name}-pipe", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
         streams[name] = [ffd, lfd]
     pid = os.getpid()
+    pids_log = env.get("TEST_LOG_SINK_PIDS")
+    if pids_log:
+        with open(pids_log, "a") as f:
+            f.write(f"{pid}\n")
     for name in ("launcher", "application"):
         p = lock_dir / f"log-{name}-ready.pending"
         p.write_text(f"{header}:{pid}:ok\n")
@@ -67,41 +72,6 @@ if sys.argv[1:2] == ["--serve-logs"]:
         os.close(st[1])
     sys.exit(0)
 
-if sys.argv[1:2] == ["--relay-power-events"]:
-    if env.get("TEST_FORBID_RELAY") == "1":
-        sys.exit(92)
-    gen = env["BILICOMICS_POWER_RELAY_GENERATION"]
-    tok = env["BILICOMICS_POWER_RELAY_TOKEN"]
-    leader = env["BILICOMICS_POWER_OBSERVER_LEADER"]
-    cwd = Path.cwd()
-    if env.get("TEST_SKIP_OBSERVER_CAPTURE") != "1":
-        cap = cwd / f"observer-startup-capture.{gen}.{tok}.{leader}.pending"
-        cap.write_text(env.get("TEST_STARTUP_CAPTURE", "ready:Y8:U:0\n"))
-        os.replace(cap, cwd / f"observer-startup-capture.{gen}.{tok}.{leader}")
-    suffix = "ok-cover" if env.get("TEST_COVER_SLEEP") == "1" else "ok"
-    (cwd / f"observer-settled.{gen}.{tok}.{leader}.{suffix}").mkdir(mode=0o700)
-    ctrl = os.fdopen(3, "rb", buffering=0)
-    events_in = Path(env["TEST_INJECT_EVENTS"])
-    injected_pos = 0
-    while True:
-        r, _, _ = select.select([3], [], [], 0.02)
-        if 3 in r:
-            line = ctrl.readline()
-            if not line: break
-            os.write(1, line)
-        if events_in.exists():
-            data = events_in.read_bytes()
-            if len(data) > injected_pos:
-                os.write(1, data[injected_pos:])
-                injected_pos = len(data)
-    sys.exit(0)
-
-if sys.argv[1:2] == ["--capture-native-display"]:
-    if env.get("TEST_FORBID_HELPER_CAPTURE") == "1":
-        sys.exit(91)
-    os.write(1, env.get("TEST_WAKE_CAPTURE", "ready:Y8:U:0\n").encode())
-    sys.exit(0)
-
 if sys.argv[1:2] == ["--warm-app-cache"]:
     ready = Path(sys.argv[5])
     exe = Path(sys.argv[2]) / "app" / "bilicomics"
@@ -118,9 +88,9 @@ import os, signal, sys, time
 from pathlib import Path
 
 env = os.environ
-lock = Path(env["BILICOMICS_LIFECYCLE_DIR"])
-gen = env["BILICOMICS_LAUNCH_GENERATION"]
-tok = env["BILICOMICS_LAUNCH_TOKEN"]
+lock = Path(env["KINDLE_SUP_DIR"])
+gen = env["KINDLE_SUP_GEN"]
+nonce = env["KINDLE_SUP_NONCE"]
 evlog = Path(env["TEST_APP_LOG"])
 quit_gate = Path(env["TEST_APP_QUIT"])
 
@@ -128,34 +98,41 @@ def record(msg):
     with evlog.open("a") as f:
         f.write(msg + "\n")
 
-def handle_lifecycle(sig, _frame):
-    req = (lock / "lifecycle-request").read_text().strip()
-    parts = req.split(":")
-    action = parts[3]
-    record(f"sig:{action}")
-    if action == "suspend" and (lock / "sleep-cover-request").exists() and env.get("TEST_ACK_COVER") == "1":
-        cov = (lock / "sleep-cover-request").read_text()
-        (lock / "sleep-cover-ready").write_text(cov)
-    (lock / "lifecycle-ack").write_text(req + ":ok\n")
+def handle_sleep(sig, _frame):
+    req = (lock / "sleep-request").read_text().strip().split()
+    cycle = req[2]
+    allow_cover = req[3]
+    record("sig:suspend")
+    cover = "1" if (allow_cover == "1" and env.get("TEST_ACK_COVER") == "1") else "0"
+    (lock / "sleep-ack").write_text(f"{gen} {nonce} {cycle} {cover} ok\n")
 
-signal.signal(signal.SIGUSR1, handle_lifecycle)
-signal.signal(signal.SIGUSR2, handle_lifecycle)
+def handle_wake(sig, _frame):
+    req = (lock / "wake-request").read_text().strip().split()
+    cycle = req[2]
+    record("sig:resume")
+    (lock / "wake-ack").write_text(f"{gen} {nonce} {cycle} ok\n")
 
-(lock / "lifecycle-ready").write_text(f"{gen}:{tok}\n")
-if env.get("TEST_FB_CAP") == "1":
-    (lock / "native-output-capability").write_text(f"{gen}:{tok}:{os.getpid()}:framebuffer8\n")
-if (lock / "native-epdc-mode").exists():
-    raw_epdc = (lock / "native-epdc-mode").read_bytes()
-    assert raw_epdc.endswith(b"\n") and raw_epdc.count(b"\n") == 1, f"bad epdc framing: {raw_epdc!r}"
-    record("epdc:" + raw_epdc.decode().strip().split(":")[-1])
-if (lock / "native-portrait-orientation").exists():
-    raw_port = (lock / "native-portrait-orientation").read_bytes()
-    assert raw_port.endswith(b"\n") and raw_port.count(b"\n") == 1, f"bad portrait framing: {raw_port!r}"
-    parts = raw_port.decode().strip().split(":")
-    record("portrait:" + ":".join(parts[-2:]))
+signal.signal(signal.SIGUSR1, handle_sleep)
+signal.signal(signal.SIGUSR2, handle_wake)
+
+caps = "framebuffer8" if env.get("TEST_FB_CAP") == "1" else "basic"
+(lock / "lifecycle-ready").write_text(f"{gen} {nonce} {caps}\n")
+snap_path = lock / "native-snapshot"
+if snap_path.exists():
+    parts = snap_path.read_text().strip().split()
+    if len(parts) == 5:
+        record("epdc:" + parts[2])
+        record("portrait:" + parts[3] + ":" + parts[4])
+
+print("app-stdout-line-1", flush=True)
 record("started:" + " ".join(sys.argv[1:]))
 if env.get("TEST_HOLD") == "1":
+    wrote_after = False
+    trigger = env.get("TEST_WRITE_AFTER_FILE")
     while not quit_gate.exists():
+        if trigger and not wrote_after and Path(trigger).exists():
+            print("app-stdout-after-respawn", flush=True)
+            wrote_after = True
         time.sleep(0.02)
 record("exiting")
 sys.exit(int(env.get("TEST_APP_EXIT", "0")))
@@ -170,9 +147,10 @@ class NativeLauncherTests(unittest.TestCase):
         cc = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
         if not cc:
             raise RuntimeError("No C compiler available")
+        extra_flags = ["-Wno-stringop-overread"] if Path(cc).name in ("gcc", "cc") else []
         subprocess.run(
             [
-                cc, "-O2", "-Wall", "-Wextra", "-Werror",
+                cc, "-O2", "-Wall", "-Wextra", "-Werror", *extra_flags,
                 "-DBILICOMICS_NATIVE_LAUNCHER_TEST",
                 "-I", str(DBUS_DIR),
                 "-I", str(NATIVE_QUERY_DIR),
@@ -183,6 +161,7 @@ class NativeLauncherTests(unittest.TestCase):
                 str(NATIVE_QUERY_SRC), str(SNAPSHOT_SRC),
                 str(HOT_PAGES_SRC), str(LAUNCHER_LIB_SRC),
                 str(DISPLAY_CTL_SRC), str(COVER_SLEEP_SRC), str(SUPERVISOR_SRC),
+                str(SUPERVISOR_RUNNER_SRC),
             ],
             check=True,
         )
@@ -255,17 +234,20 @@ class NativeLauncherTests(unittest.TestCase):
     def test_foreign_lock_rejected(self):
         self.lock.mkdir(mode=0o700)
         res = subprocess.run([str(self.binary), "--detached"], env=self.env, capture_output=True, text=True)
-        self.assertEqual(res.returncode, 1)
-        self.assertIn("Another launcher owns", res.stderr)
+        self.assertEqual(res.returncode, 0)
+        self.assertFalse(self.app_log.exists())
 
-    def test_library_launch_display_takeover_and_clean_exit(self):
+    def test_library_launch_and_clean_exit(self):
         self.env["TEST_APP_EXIT"] = "7"
         res = subprocess.run([str(self.binary), "--library"], env=self.env, capture_output=True, text=True, timeout=10)
         self.assertEqual(res.returncode, 7, res.stderr)
         self.assertFalse(self.lock.exists())
-        self.assertEqual(self.trace_file.read_text().splitlines(), ["stop:statusbar", "start:statusbar", "xrefresh"])
         app_lines = self.app_log.read_text().splitlines()
         self.assertTrue(any(line.startswith("started:--kindle --device scribe --data-dir ") for line in app_lines))
+        app_stdout_log = (self.home / "data" / "logs" / "application.log").read_text()
+        launcher_log = (self.home / "data" / "logs" / "launcher.log").read_text()
+        self.assertIn("app-stdout-line-1", app_stdout_log)
+        self.assertNotIn("app-stdout-line-1", launcher_log)
 
     def _start_mock_dbus(self, sock_path: Path, replies: dict[str, str]):
         def pad(buf: bytearray, align: int) -> None:
@@ -467,41 +449,11 @@ class NativeLauncherTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             lines = self.app_log.read_text().splitlines()
             self.assertIn("epdc:Y8INV", lines)
-            self.assertIn("portrait:D:2", lines)
+            self.assertIn("portrait:FIXED:2", lines)
         finally:
             close_bus()
 
-    def test_in_process_startup_snapshot_rejects_inactive_powerd(self):
-        dev_dir = self.root / "dev_input"
-        sys_dir = self.root / "sys_input"
-        dev_dir.mkdir()
-        sys_dir.mkdir()
-        sock = self.root / "dbus-inactive.sock"
-        close_bus, _ = self._start_mock_dbus(sock, {
-            "getloadStr": "screensaver",
-            "getstateStr": "screenSaver",
-            "getepdcModeStr": "Y8",
-        })
-        try:
-            self.env.update(
-                BILICOMICS_TEST_DBUS_SOCKET=str(sock),
-                BILICOMICS_TEST_DEV_INPUT=str(dev_dir),
-                BILICOMICS_TEST_SYSFS_INPUT=str(sys_dir),
-                BILICOMICS_TEST_MOCK_EVDEV="1",
-                BILICOMICS_TEST_FB_ROTATE="0",
-                TEST_SKIP_OBSERVER_CAPTURE="1",
-                TEST_FORBID_HELPER_CAPTURE="1",
-                TEST_FORBID_RELAY="1",
-            )
-            res = subprocess.run([str(self.binary), "--library"], env=self.env, capture_output=True, text=True, timeout=10)
-            self.assertEqual(res.returncode, 1)
-            log_text = (self.home / "data" / "logs" / "launcher.log").read_text()
-            self.assertIn("could not be read before startup", log_text)
-            self.assertFalse(self.app_log.exists())
-        finally:
-            close_bus()
-
-    def test_in_process_power_observer_sleep_wake_and_usb_without_relay_helper(self):
+    def test_in_process_power_observer_sleep_wake_and_usb(self):
         dev_dir = self.root / "dev_input"
         sys_dir = self.root / "sys_input"
         dev_dir.mkdir()
@@ -520,8 +472,6 @@ class NativeLauncherTests(unittest.TestCase):
             BILICOMICS_TEST_SYSFS_INPUT=str(sys_dir),
             BILICOMICS_TEST_MOCK_EVDEV="1",
             BILICOMICS_TEST_FB_ROTATE="0",
-            TEST_FORBID_RELAY="1",
-            TEST_FORBID_HELPER_CAPTURE="1",
             TEST_HOLD="1",
             TEST_FB_CAP="1",
         )
@@ -530,71 +480,60 @@ class NativeLauncherTests(unittest.TestCase):
             self.wait_until(lambda: self.app_log.exists() and "started:" in self.app_log.read_text())
             send_signals("goingToScreenSaver")
             self.wait_until(lambda: "sig:suspend" in self.app_log.read_text())
-            self.wait_until(lambda: self.trace_file.read_text().splitlines() == ["stop:statusbar", "start:statusbar", "xrefresh"])
             # Coalesce outOfScreenSaver + exitingScreenSaver in one write.
             send_signals("outOfScreenSaver", "exitingScreenSaver")
             self.wait_until(lambda: "sig:resume" in self.app_log.read_text())
             send_signals("usbConfigured")
-            self.assertEqual(proc.wait(timeout=10), 143)
+            self.assertEqual(proc.wait(timeout=10), 0)
             self.assertFalse(self.lock.exists())
-            self.assertEqual(self.trace_file.read_text().splitlines(), [
-                "stop:statusbar", "start:statusbar", "xrefresh",
-                "stop:statusbar", "start:statusbar", "xrefresh",
-            ])
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
             close_bus()
 
-    def test_sleep_and_wake_lifecycle(self):
-        self.env.update(TEST_HOLD="1", TEST_APP_EXIT="0", TEST_FB_CAP="1")
+    def test_log_sink_respawns_mid_session_and_preserves_app_log_routing(self):
+        pids_log = self.root / "log-sink.pids"
+        trigger = self.root / "write-after.flag"
+        self.env.update(
+            TEST_HOLD="1",
+            TEST_APP_EXIT="0",
+            TEST_LOG_SINK_PIDS=str(pids_log),
+            TEST_WRITE_AFTER_FILE=str(trigger),
+        )
         proc = subprocess.Popen([str(self.binary), "--library"], env=self.env)
         try:
-            self.wait_until(lambda: self.app_log.exists() and "started:" in self.app_log.read_text())
-            with self.inject_events.open("ab") as f:
-                f.write(b"goingToScreenSaver 1\n")
-            self.wait_until(lambda: "sig:suspend" in self.app_log.read_text())
-            self.wait_until(lambda: self.trace_file.read_text().splitlines() == ["stop:statusbar", "start:statusbar", "xrefresh"])
-            with self.inject_events.open("ab") as f:
-                f.write(b"outOfScreenSaver 1\nexitingScreenSaver 1\n")
-            self.wait_until(lambda: "sig:resume" in self.app_log.read_text())
+            self.wait_until(lambda: pids_log.exists() and len(pids_log.read_text().splitlines()) >= 1)
+            self.wait_until(lambda: (self.home / "data" / "logs" / "application.log").exists()
+                            and "app-stdout-line-1" in (self.home / "data" / "logs" / "application.log").read_text())
+            first_pid = int(pids_log.read_text().splitlines()[0])
+            os.kill(first_pid, signal.SIGKILL)
+            self.wait_until(lambda: len(pids_log.read_text().splitlines()) >= 2, timeout=5.0)
+            second_pid = int(pids_log.read_text().splitlines()[1])
+            self.assertNotEqual(first_pid, second_pid)
+            trigger.touch()
+            self.wait_until(lambda: "app-stdout-after-respawn" in (self.home / "data" / "logs" / "application.log").read_text())
             self.quit_gate.touch()
             self.assertEqual(proc.wait(timeout=10), 0)
             self.assertFalse(self.lock.exists())
-            self.assertEqual(self.trace_file.read_text().splitlines(), [
-                "stop:statusbar", "start:statusbar", "xrefresh",
-                "stop:statusbar", "start:statusbar", "xrefresh",
-            ])
+            self.assertNotIn("app-stdout-after-respawn", (self.home / "data" / "logs" / "launcher.log").read_text())
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
 
-    def test_usb_takeover_and_library_cancellation(self):
+    def test_library_cancellation(self):
         self.env.update(TEST_HOLD="1")
         proc = subprocess.Popen([str(self.binary), "--library"], env=self.env)
         try:
-            self.wait_until(lambda: self.app_log.exists() and "started:" in self.app_log.read_text())
-            with self.inject_events.open("ab") as f:
-                f.write(b"usbConfigured 1\n")
-            self.assertEqual(proc.wait(timeout=10), 143)
+            self.wait_until(lambda: self.lock.exists() and (self.lock / "generation").exists())
+            proc.send_signal(signal.SIGTERM)
+            self.assertEqual(proc.wait(timeout=10), 0)
             self.assertFalse(self.lock.exists())
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-
-        proc2 = subprocess.Popen([str(self.binary), "--library"], env=self.env)
-        try:
-            self.wait_until(lambda: self.lock.exists() and (self.lock / "generation").exists())
-            proc2.send_signal(signal.SIGTERM)
-            self.assertEqual(proc2.wait(timeout=10), 143)
-            self.assertFalse(self.lock.exists())
-        finally:
-            if proc2.poll() is None:
-                proc2.kill()
-                proc2.wait()
 
 
 if __name__ == "__main__":

@@ -314,3 +314,45 @@ pub(super) fn decode_jpeg_cancellable(bytes: &[u8], is_cancelled: &dyn Fn() -> b
         Ok(Some(DynamicImage::ImageRgb8(image)))
     }
 }
+
+/// Fast direct-to-luma JPEG decode for already-committed local reader pages
+/// backed by `kindle-imaging`'s vendored libjpeg-turbo 3.1.0 + `PIXEL_BUFFER_POOL`.
+/// Falls back to the strict `zune-jpeg` path when libjpeg-turbo declines an encoding.
+pub(super) fn decode_committed_jpeg_cancellable(
+    bytes: &[u8],
+    max_pixels: Option<u64>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Option<DynamicImage>> {
+    let maximum = max_pixels.unwrap_or(MAX_SOURCE_PIXELS).min(MAX_SOURCE_PIXELS);
+    let limits = kindle_imaging::ImageAdmissionLimits {
+        max_encoded_bytes: MAX_ENCODED_BYTES as usize,
+        max_width: u16::MAX as u32,
+        max_height: u16::MAX as u32,
+        max_pixels: maximum,
+        max_decoded_bytes: MAX_DECODE_ALLOCATION as usize,
+    };
+    let pool = crate::reader::resources::pixel_buffer_pool();
+    match kindle_imaging::decode_turbo_jpeg_gray_with_cancel(
+        bytes,
+        limits,
+        true,
+        Some(pool),
+        is_cancelled,
+    ) {
+        Ok((width, height, pixels)) => {
+            let image = GrayImage::from_raw(width, height, pixels)
+                .ok_or_else(|| Fault::unsupported("jpeg_decoder_output_invalid"))?;
+            Ok(Some(DynamicImage::ImageLuma8(image)))
+        }
+        Err(kindle_imaging::TurboJpegError::Cancelled) => Ok(None),
+        Err(kindle_imaging::TurboJpegError::Unsupported) => {
+            decode_jpeg_cancellable(bytes, is_cancelled)
+        }
+        Err(kindle_imaging::TurboJpegError::LimitExceeded(_)) => {
+            Err(Fault::resource("image_pixel_limit"))
+        }
+        Err(kindle_imaging::TurboJpegError::Invalid(_)) => {
+            Err(Fault::corrupt("jpeg_encoding_invalid"))
+        }
+    }
+}

@@ -54,6 +54,7 @@ struct launcher {
     int log_app_fd;
     pid_t log_sink_pid;
     uint64_t log_sink_birth;
+    uint64_t log_sink_next_retry_ms;
 };
 
 static volatile sig_atomic_t g_lib_cancel_sig = 0;
@@ -367,44 +368,20 @@ static void stop_log_sinks(struct launcher *st) {
     }
 }
 
-static bool start_log_sinks(struct launcher *st) {
-    char nonce[33];
-    if (!kindle_generate_nonce_hex32(nonce)) {
+static bool spawn_log_sink_helper(struct launcher *st, uint64_t timeout_ms) {
+    char logs_dir[PATH_MAX], r_ll[PATH_MAX], r_la[PATH_MAX];
+    if (!join_path(logs_dir, st->data_dir, "logs")) {
         return false;
     }
-    int n = snprintf(st->log_pipe_dir, sizeof(st->log_pipe_dir), "%s.logs.%d",
-                     st->lock_dir, (int)getpid());
-    if (n <= 0 || n >= (int)sizeof(st->log_pipe_dir)) {
-        st->log_pipe_dir[0] = '\0';
-        return false;
+    if (join_path(r_ll, st->log_pipe_dir, "log-launcher-ready")) {
+        (void)unlink(r_ll);
     }
-    if (mkdir(st->log_pipe_dir, 0700) != 0) {
-        st->log_pipe_dir[0] = '\0';
-        return false;
+    if (join_path(r_la, st->log_pipe_dir, "log-application-ready")) {
+        (void)unlink(r_la);
     }
 
-    char p_ll[PATH_MAX], p_la[PATH_MAX], logs_dir[PATH_MAX];
-    if (!join_path(p_ll, st->log_pipe_dir, "log-launcher-pipe") ||
-        !join_path(p_la, st->log_pipe_dir, "log-application-pipe") ||
-        !join_path(logs_dir, st->data_dir, "logs")) {
-        stop_log_sinks(st);
-        return false;
-    }
-    if (mkfifo(p_ll, 0600) != 0 || mkfifo(p_la, 0600) != 0) {
-        stop_log_sinks(st);
-        return false;
-    }
-    st->log_launcher_fd = open(p_ll, O_RDWR | O_CLOEXEC);
-    st->log_app_fd = open(p_la, O_RDWR | O_CLOEXEC);
-    if (st->log_launcher_fd < 0 || st->log_app_fd < 0) {
-        stop_log_sinks(st);
-        return false;
-    }
-
-    snprintf(st->log_header, sizeof(st->log_header), "1:%s", nonce);
     pid_t pid = fork();
     if (pid < 0) {
-        stop_log_sinks(st);
         return false;
     }
     if (pid == 0) {
@@ -427,28 +404,107 @@ static bool start_log_sinks(struct launcher *st) {
     st->log_sink_pid = pid;
     st->log_sink_birth = 0;
 
-    uint64_t deadline = kindle_monotonic_ms() + READY_TIMEOUT_MS;
+    uint64_t deadline = kindle_monotonic_ms() + timeout_ms;
     while (kindle_monotonic_ms() < deadline) {
         struct kindle_proc_info info;
         if (!kindle_read_proc_info(pid, &info) || info.ppid != getpid() ||
             info.state == 'Z' || info.state == 'X') {
-            stop_log_sinks(st);
+            (void)waitpid(pid, NULL, WNOHANG);
+            st->log_sink_pid = 0;
+            st->log_sink_birth = 0;
             return false;
         }
         if (st->log_sink_birth == 0) {
             st->log_sink_birth = info.birth;
         }
         if (log_ready_matches(st, "launcher") && log_ready_matches(st, "application")) {
-            /* Route inherited stdout/stderr through the bounded application log FIFO. */
-            dup2(st->log_app_fd, 1);
-            dup2(st->log_app_fd, 2);
             return true;
         }
         kindle_sleep_ms(5U);
     }
 
-    stop_log_sinks(st);
+    (void)kill(-pid, SIGKILL);
+    (void)kill(pid, SIGKILL);
+    (void)waitpid(pid, NULL, 0);
+    st->log_sink_pid = 0;
+    st->log_sink_birth = 0;
     return false;
+}
+
+static bool start_log_sinks(struct launcher *st) {
+    char nonce[33];
+    if (!kindle_generate_nonce_hex32(nonce)) {
+        return false;
+    }
+    int n = snprintf(st->log_pipe_dir, sizeof(st->log_pipe_dir), "%s.logs.%d",
+                     st->lock_dir, (int)getpid());
+    if (n <= 0 || n >= (int)sizeof(st->log_pipe_dir)) {
+        st->log_pipe_dir[0] = '\0';
+        return false;
+    }
+    if (mkdir(st->log_pipe_dir, 0700) != 0) {
+        st->log_pipe_dir[0] = '\0';
+        return false;
+    }
+
+    char p_ll[PATH_MAX], p_la[PATH_MAX];
+    if (!join_path(p_ll, st->log_pipe_dir, "log-launcher-pipe") ||
+        !join_path(p_la, st->log_pipe_dir, "log-application-pipe")) {
+        stop_log_sinks(st);
+        return false;
+    }
+    if (mkfifo(p_ll, 0600) != 0 || mkfifo(p_la, 0600) != 0) {
+        stop_log_sinks(st);
+        return false;
+    }
+    st->log_launcher_fd = open(p_ll, O_RDWR | O_CLOEXEC);
+    st->log_app_fd = open(p_la, O_RDWR | O_CLOEXEC);
+    if (st->log_launcher_fd < 0 || st->log_app_fd < 0) {
+        stop_log_sinks(st);
+        return false;
+    }
+
+    snprintf(st->log_header, sizeof(st->log_header), "1:%s", nonce);
+    if (!spawn_log_sink_helper(st, READY_TIMEOUT_MS)) {
+        stop_log_sinks(st);
+        return false;
+    }
+
+    /* Route supervisor stdout/stderr to log-launcher-pipe; application output is
+     * routed separately to log-application-pipe via cfg.app_stdout_fd / app_stderr_fd. */
+    dup2(st->log_launcher_fd, 1);
+    dup2(st->log_launcher_fd, 2);
+    return true;
+}
+
+static void on_supervisor_poll_tick(struct kindle_supervisor_ctx *ctx, void *user_data) {
+    (void)ctx;
+    struct launcher *st = (struct launcher *)user_data;
+    if (!st || !st->log_pipe_dir[0] || st->log_launcher_fd < 0 || st->log_app_fd < 0) {
+        return;
+    }
+    if (st->log_sink_pid > 0) {
+        int status = 0;
+        pid_t r = waitpid(st->log_sink_pid, &status, WNOHANG);
+        if (r == 0) {
+            return;
+        }
+        if (r == st->log_sink_pid || (r < 0 && errno == ECHILD)) {
+            st->log_sink_pid = 0;
+            st->log_sink_birth = 0;
+        }
+    }
+    if (st->log_sink_pid == 0) {
+        uint64_t now = kindle_monotonic_ms();
+        if (now < st->log_sink_next_retry_ms) {
+            return;
+        }
+        if (!spawn_log_sink_helper(st, 1000ULL)) {
+            st->log_sink_next_retry_ms = kindle_monotonic_ms() + 1000ULL;
+        } else {
+            st->log_sink_next_retry_ms = 0;
+        }
+    }
 }
 
 static int run_detached(struct launcher *st) {
@@ -533,6 +589,12 @@ static int run_detached(struct launcher *st) {
     cfg.suspend_timeout_ms = 8000U;
     cfg.cover_suspend_timeout_ms = 10000U;
     cfg.resume_timeout_ms = 8000U;
+    cfg.user_data = st;
+    if (st->log_app_fd >= 0) {
+        cfg.app_stdout_fd = st->log_app_fd;
+        cfg.app_stderr_fd = st->log_app_fd;
+    }
+    cfg.on_poll_tick = on_supervisor_poll_tick;
 
     const char *test_sock = getenv("BILICOMICS_TEST_DBUS_SOCKET");
     if (test_sock && *test_sock && strcmp(test_sock, "none") != 0) {

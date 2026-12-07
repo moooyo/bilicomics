@@ -1573,7 +1573,7 @@ pub(crate) fn decode_receipt_source_profiled(
     let is_cancelled = || cancelled.load(Ordering::Acquire);
     if profile.is_some() && is_cancelled() { return Ok(None); }
     let started = profile_start(&profile);
-    let result = crate::image_integrity::decode_local_image_cancellable_profiled(
+    let result = crate::image_integrity::decode_committed_local_image_cancellable_profiled(
         encoded, None, &is_cancelled,
         profile.as_deref_mut().map(|profile| &mut profile.stages),
     );
