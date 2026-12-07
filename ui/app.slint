@@ -61,6 +61,9 @@ export component AppWindow inherits Window {
         && !(ShellModel.route == "account" && AccountModel.recharge-visible);
     property <length> top-inset: root.reader-visible ? 0px : Theme.status-height;
     property <length> bottom-inset: root.navigation-visible ? Theme.nav-height : 0px;
+    property <bool> sync-scribe: Theme.scribe;
+    changed sync-scribe => { KindleTheme.scribe = Theme.scribe; }
+    init => { KindleTheme.scribe = Theme.scribe; }
 
     if !ShellModel.booting && !root.reader-visible: StatusBar {
         x: 0px;

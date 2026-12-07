@@ -1,8 +1,8 @@
-import { ScrollView } from "std-widgets.slint";
+import { KindleDetailShell } from "@kindle-ui/shell/index.slint";
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import { CatalogModel, EpisodeItem } from "catalog.slint";
-import { ActionButton, BookCover, DashedOutline, Icon, IconButton, NavigationButton, PageBar, SwipeTouchArea } from "widgets.slint";
+import { ActionButton, DashedOutline, Icon, IconButton, NavigationButton, PageBar, SwipeTouchArea } from "widgets.slint";
 
 component ChapterText inherits Text {
     color: Theme.ink;
@@ -154,11 +154,8 @@ export component ChapterBook inherits Rectangle {
     property <length> header-height: Theme.scribe ? 64px : 48px;
     property <length> heading-height: root.selecting ? (Theme.scribe ? 64px : 68px) : (Theme.scribe ? 44px : 36px);
     property <length> tabs-height: Theme.scribe ? 56px : 44px;
-    property <length> actions-height: right.width < 365px ? 48px : 0px;
     property <length> footer-height: Theme.scribe ? 72px : 56px;
     property <length> row-height: Theme.scribe ? 68px : 62px;
-    property <length> primary-height: Theme.scribe ? 64px : 48px;
-    property <bool> stack-buttons: root.cover-width < 185px;
     property <bool> ready: CatalogModel.detail.id != "";
     property <bool> selecting: CatalogModel.download-selecting;
 
@@ -170,149 +167,128 @@ export component ChapterBook inherits Rectangle {
         text-size: Theme.scribe ? 20px : 16px; text-weight: 400;
         clicked => { root.action("detail.back", ""); }
     }
-    if root.ready: ScrollView {
-        x: root.edge; y: root.header-height;
-        width: root.cover-width; height: root.height - self.y;
-        viewport-width: self.width;
-        viewport-height: max(self.height, book-summary.preferred-height + 12px);
-        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-        book-summary := VerticalLayout {
-            x: 0px; y: 0px; width: root.cover-width;
-            alignment: start;
-            BookCover {
-                height: Theme.scribe ? root.cover-width * 333 / 250 : root.cover-width * 250 / 188;
-                cover: CatalogModel.detail.cover; title: CatalogModel.detail.title;
-            }
-            Rectangle { height: Theme.scribe ? 18px : 14px; }
-            ChapterText {
-                text: CatalogModel.detail.title; font-family: Theme.serif-font;
-                font-size: Theme.scribe ? 30px : 22px; font-weight: 700; wrap: word-wrap;
-            }
-            Rectangle { height: Theme.scribe ? 8px : 6px; }
-            if CatalogModel.detail.author != "": ChapterText { height: Theme.scribe ? 25px : 19px; text: CatalogModel.detail.author; color: Theme.secondary; font-size: Theme.minimum-size; }
-            ChapterText { height: Theme.scribe ? 25px : 19px; text: CatalogModel.detail.meta; color: Theme.secondary; font-size: Theme.minimum-size; }
-            Rectangle { height: Theme.scribe ? 6px : 4px; }
-            ChapterText { height: Theme.scribe ? 25px : 22px; text: CatalogModel.detail.subtitle; font-size: Theme.scribe ? 18px : 15px; }
-            Rectangle { height: Theme.scribe ? 18px : 12px; }
-            ActionButton {
-                height: root.primary-height; text-weight: 700; primary: true;
-                text: root.directory ? Strings.handoff-return-reading : CatalogModel.detail.read-label;
-                clicked => { root.action("detail.read", CatalogModel.detail.id); }
-            }
-            Rectangle { height: Theme.scribe ? 12px : 8px; }
-            if !root.selecting: Rectangle {
-                property <length> button-gap: Theme.scribe ? 12px : 8px;
-                property <length> first-width: root.stack-buttons ? self.width : (self.width - self.button-gap) * 0.48;
-                height: root.stack-buttons ? 2 * root.primary-height + self.button-gap : root.primary-height;
-                NavigationButton {
-                    x: 0px; y: 0px; width: parent.first-width; height: root.primary-height;
-                    icon: CatalogModel.detail.in-shelf ? "check" : "plus";
-                    icon-size: Theme.scribe ? 24px : 16px; icon-spacing: 3px; horizontal-padding: 4px;
-                    text: CatalogModel.detail.in-shelf ? Strings.cat-followed : Strings.cat-follow;
-                    text-size: Theme.scribe ? 18px : 15px; text-weight: 700; outlined: true;
-                    checkable: true; checked: CatalogModel.detail.in-shelf;
-                    clicked => { root.action("detail.favorite", CatalogModel.detail.id); }
-                }
-                NavigationButton {
-                    x: root.stack-buttons ? 0px : parent.first-width + parent.button-gap;
-                    y: root.stack-buttons ? root.primary-height + parent.button-gap : 0px;
-                    width: parent.width - self.x; height: root.primary-height;
-                    icon: "download"; icon-size: Theme.scribe ? 22px : 16px; icon-spacing: 3px; horizontal-padding: 4px;
-                    text: Strings.handoff-batch-download; text-size: Theme.scribe ? 18px : 15px; text-weight: 700; outlined: true;
-                    clicked => { root.action("detail.download", "enter"); }
-                }
-            }
-            if root.selecting: HorizontalLayout {
-                spacing: 8px;
-                ActionButton { horizontal-stretch: 1; height: root.primary-height; text: Strings.common-cancel; clicked => { root.action("detail.download", "cancel"); } }
-                ActionButton {
-                    horizontal-stretch: 1; height: root.primary-height; text-weight: 700; primary: true;
-                    enabled: CatalogModel.selection-count > 0;
-                    text: Strings.cat-download + (self.enabled ? " " + CatalogModel.selection-count + Strings.cat-episode-unit : "");
-                    clicked => { root.action("detail.download", "confirm"); }
-                }
-            }
-            if CatalogModel.detail.description != "": VerticalLayout {
-                spacing: 8px;
-                padding-top: Theme.scribe ? 30px : 22px;
-                ChapterText { text: Strings.handoff-detail-description; font-size: Theme.minimum-size; color: Theme.secondary; }
-                ChapterText { text: CatalogModel.detail.description; wrap: word-wrap; font-size: Theme.scribe ? 18px : 14px; }
-            }
-        }
+
+    if !root.ready: ChapterText {
+        x: root.edge;
+        y: root.header-height;
+        width: max(0px, parent.width - root.edge * 2);
+        height: max(0px, parent.height - root.header-height);
+        text: CatalogModel.detail-loading ? Strings.cat-loading-detail : Strings.handoff-detail-empty;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+        color: Theme.secondary;
     }
-    right := Rectangle {
-        x: root.edge + root.cover-width + root.gap; y: root.header-height;
-        width: root.width - self.x - root.edge; height: root.height - self.y;
-        property <length> list-top: root.heading-height + root.tabs-height + root.actions-height;
-        CatalogTitle := ChapterText {
-            x: 0px; y: 0px; width: max(0px, parent.width - (root.selecting && CatalogModel.detail-can-select-page ? 108px : 0px)); height: root.heading-height;
-            text: root.selecting ? Strings.cat-selected-prefix + CatalogModel.selection-count + Strings.cat-episode-unit : Strings.handoff-detail-chapters + " " + CatalogModel.detail-total;
-            font-size: Theme.scribe ? 26px : 20px; font-weight: 700;
+
+    if root.ready: KindleDetailShell {
+        x: 0px;
+        y: root.header-height;
+        width: parent.width;
+        height: max(0px, parent.height - root.header-height);
+        force-two-column: true;
+        side-width: root.edge + root.cover-width + root.gap * 0.5;
+        cover: CatalogModel.detail.cover;
+        cover-fallback-title: CatalogModel.detail.title;
+        title: CatalogModel.detail.title;
+        author: CatalogModel.detail.author;
+        meta: CatalogModel.detail.meta;
+        sub-meta: CatalogModel.detail.subtitle;
+        primary-action-label: root.selecting
+            ? (Strings.cat-download + (CatalogModel.selection-count > 0 ? " " + CatalogModel.selection-count + Strings.cat-episode-unit : ""))
+            : (root.directory ? Strings.handoff-return-reading : CatalogModel.detail.read-label);
+        primary-enabled: !root.selecting || CatalogModel.selection-count > 0;
+        secondary-action-label: root.selecting
+            ? Strings.common-cancel
+            : (CatalogModel.detail.in-shelf ? Strings.cat-followed : Strings.cat-follow);
+        secondary-selected: !root.selecting && CatalogModel.detail.in-shelf;
+        tertiary-action-label: root.selecting ? "" : Strings.handoff-batch-download;
+        description-title: CatalogModel.detail.description != "" ? Strings.handoff-detail-description : "";
+        description: CatalogModel.detail.description;
+        primary-clicked => {
+            if root.selecting { root.action("detail.download", "confirm"); }
+            else { root.action("detail.read", CatalogModel.detail.id); }
         }
-        if root.selecting && CatalogModel.detail-can-select-page: ActionButton {
-            x: parent.width - self.width; y: (root.heading-height - self.height) / 2;
-            width: Theme.scribe ? 122px : 96px; height: 48px; quiet: true;
-            text: CatalogModel.detail-page-selected ? Strings.handoff-unselect-page : Strings.handoff-select-page;
-            text-size: Theme.scribe ? 18px : 15px; text-weight: 700;
-            clicked => { root.action("detail.select-page", ""); }
+        secondary-clicked => {
+            if root.selecting { root.action("detail.download", "cancel"); }
+            else { root.action("detail.favorite", CatalogModel.detail.id); }
         }
-        HorizontalLayout {
-            x: 0px; y: root.heading-height; width: parent.width - (root.actions-height == 0px ? chapter-controls.width : 0px); height: root.tabs-height;
-            for filter in [
-                { id: "all", label: Strings.cat-all, count: CatalogModel.detail-total },
-                { id: "unread", label: Strings.cat-unread, count: CatalogModel.detail-unread },
-                { id: "readable", label: Strings.cat-readable, count: CatalogModel.detail-readable },
-                { id: "downloaded", label: Strings.cat-downloaded, count: CatalogModel.detail-downloaded }
-            ]: ChapterTab {
-                text: filter.label + (right.width < 300px ? "" : " " + filter.count);
-                selected: CatalogModel.episode-filter == filter.id;
-                clicked => { root.action("episode.filter", filter.id); }
+        tertiary-clicked => { root.action("detail.download", "enter"); }
+
+        right := Rectangle {
+            x: root.gap * 0.5;
+            y: 0px;
+            width: max(0px, parent.width - root.gap * 0.5 - root.edge);
+            height: parent.height;
+            property <length> actions-height: self.width < 365px ? 48px : 0px;
+            property <length> list-top: root.heading-height + root.tabs-height + self.actions-height;
+            CatalogTitle := ChapterText {
+                x: 0px; y: 0px; width: max(0px, parent.width - (root.selecting && CatalogModel.detail-can-select-page ? 108px : 0px)); height: root.heading-height;
+                text: root.selecting ? Strings.cat-selected-prefix + CatalogModel.selection-count + Strings.cat-episode-unit : Strings.handoff-detail-chapters + " " + CatalogModel.detail-total;
+                font-size: Theme.scribe ? 26px : 20px; font-weight: 700;
             }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        chapter-controls := Rectangle {
-            x: parent.width - self.width;
-            y: root.heading-height + (root.actions-height > 0px ? root.tabs-height : 0px);
-            width: (Theme.scribe ? 98px : 60px) + (CatalogModel.detail-locate-visible ? (Theme.scribe ? 56px : 48px) : 0px);
-            height: root.actions-height > 0px ? root.actions-height : root.tabs-height;
-            if CatalogModel.detail-locate-visible: IconButton {
-                x: 0px; y: (parent.height - self.height) / 2;
-                width: Theme.scribe ? 56px : 48px;
-                icon: "locate"; icon-size: Theme.scribe ? 26px : 22px;
-                label: Strings.cat-locate-reading;
-                clicked => { root.action("detail.locate", ""); }
+            if root.selecting && CatalogModel.detail-can-select-page: ActionButton {
+                x: parent.width - self.width; y: (root.heading-height - self.height) / 2;
+                width: Theme.scribe ? 122px : 96px; height: 48px; quiet: true;
+                text: CatalogModel.detail-page-selected ? Strings.handoff-unselect-page : Strings.handoff-select-page;
+                text-size: Theme.scribe ? 18px : 15px; text-weight: 700;
+                clicked => { root.action("detail.select-page", ""); }
             }
-            NavigationButton {
-                x: parent.width - self.width; y: (parent.height - self.height) / 2;
-                width: Theme.scribe ? 92px : 59px; height: max(48px, parent.height);
-                icon: "sort"; icon-size: Theme.scribe ? 24px : 19px; icon-spacing: 3px; horizontal-padding: 0px;
-                text: CatalogModel.episode-descending ? Strings.cat-descending : Strings.cat-ascending;
-                text-size: Theme.scribe ? 18px : 15px; text-weight: 400;
-                clicked => { root.action("episode.sort", ""); }
+            HorizontalLayout {
+                x: 0px; y: root.heading-height; width: parent.width - (right.actions-height == 0px ? chapter-controls.width : 0px); height: root.tabs-height;
+                for filter in [
+                    { id: "all", label: Strings.cat-all, count: CatalogModel.detail-total },
+                    { id: "unread", label: Strings.cat-unread, count: CatalogModel.detail-unread },
+                    { id: "readable", label: Strings.cat-readable, count: CatalogModel.detail-readable },
+                    { id: "downloaded", label: Strings.cat-downloaded, count: CatalogModel.detail-downloaded }
+                ]: ChapterTab {
+                    text: filter.label + (right.width < 300px ? "" : " " + filter.count);
+                    selected: CatalogModel.episode-filter == filter.id;
+                    clicked => { root.action("episode.filter", filter.id); }
+                }
+                Rectangle { horizontal-stretch: 1; }
             }
-        }
-        Rectangle { x: 0px; y: parent.list-top - 1px; width: parent.width; height: 1px; background: Theme.ink; }
-        Rectangle {
-            x: 0px; y: parent.list-top; width: parent.width;
-            height: max(0px, parent.height - self.y - root.footer-height);
-            clip: true;
-            for item[index] in CatalogModel.episodes: ChapterRow {
-                x: 0px; y: index * root.row-height; width: parent.width;
-                episode: item; selecting: root.selecting;
-                action(name, value) => { root.action(name, value); }
+            chapter-controls := Rectangle {
+                x: parent.width - self.width;
+                y: root.heading-height + (right.actions-height > 0px ? root.tabs-height : 0px);
+                width: (Theme.scribe ? 98px : 60px) + (CatalogModel.detail-locate-visible ? (Theme.scribe ? 56px : 48px) : 0px);
+                height: right.actions-height > 0px ? right.actions-height : root.tabs-height;
+                if CatalogModel.detail-locate-visible: IconButton {
+                    x: 0px; y: (parent.height - self.height) / 2;
+                    width: Theme.scribe ? 56px : 48px;
+                    icon: "locate"; icon-size: Theme.scribe ? 26px : 22px;
+                    label: Strings.cat-locate-reading;
+                    clicked => { root.action("detail.locate", ""); }
+                }
+                NavigationButton {
+                    x: parent.width - self.width; y: (parent.height - self.height) / 2;
+                    width: Theme.scribe ? 92px : 59px; height: max(48px, parent.height);
+                    icon: "sort"; icon-size: Theme.scribe ? 24px : 19px; icon-spacing: 3px; horizontal-padding: 0px;
+                    text: CatalogModel.episode-descending ? Strings.cat-descending : Strings.cat-ascending;
+                    text-size: Theme.scribe ? 18px : 15px; text-weight: 400;
+                    clicked => { root.action("episode.sort", ""); }
+                }
+            }
+            Rectangle { x: 0px; y: parent.list-top - 1px; width: parent.width; height: 1px; background: Theme.ink; }
+            Rectangle {
+                x: 0px; y: parent.list-top; width: parent.width;
+                height: max(0px, parent.height - self.y - root.footer-height);
+                clip: true;
+                for item[index] in CatalogModel.episodes: ChapterRow {
+                    x: 0px; y: index * root.row-height; width: parent.width;
+                    episode: item; selecting: root.selecting;
+                    action(name, value) => { root.action(name, value); }
+                    turn(delta) => { root.action("episode.page", "" + delta); }
+                }
+                if CatalogModel.episodes.length == 0: ChapterText {
+                    x: 8px; y: 0px; width: parent.width - 16px; height: parent.height;
+                    text: CatalogModel.detail-loading ? Strings.cat-loading-detail : Strings.handoff-detail-empty;
+                    wrap: word-wrap; horizontal-alignment: center; color: Theme.secondary;
+                }
+            }
+            PageBar {
+                x: 0px; y: parent.height - self.height; width: parent.width; height: root.footer-height;
+                edge: 0px; page: CatalogModel.episode-page; count: CatalogModel.episode-pages;
                 turn(delta) => { root.action("episode.page", "" + delta); }
             }
-            if CatalogModel.episodes.length == 0: ChapterText {
-                x: 8px; y: 0px; width: parent.width - 16px; height: parent.height;
-                text: CatalogModel.detail-loading ? Strings.cat-loading-detail : Strings.handoff-detail-empty;
-                wrap: word-wrap; horizontal-alignment: center; color: Theme.secondary;
-            }
-        }
-        PageBar {
-            x: 0px; y: parent.height - self.height; width: parent.width; height: root.footer-height;
-            edge: 0px; page: CatalogModel.episode-page; count: CatalogModel.episode-pages;
-            turn(delta) => { root.action("episode.page", "" + delta); }
         }
     }
 }

@@ -1,13 +1,12 @@
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
-import { KindleStorageMeter } from "@kindle-ui/shell/index.slint";
+import { KindleSettingsCategory, KindleSettingsShell, KindleStorageMeter } from "@kindle-ui/shell/index.slint";
 import { ActionButton, Icon, IconButton, NavigationButton } from "widgets.slint";
 
 export struct AccountInfoItem { label: string, value: string }
 export struct AccountRecordItem { title: string, status: string, amount: string, time: string }
 struct AccountOption { id: string, label: string }
 struct AccountChoice { action: string, title: string, current: int, options: [AccountOption] }
-struct AccountCategory { id: string, title: string, summary: string }
 
 export global AccountModel {
     callback action(string, string);
@@ -188,33 +187,6 @@ component SettingRow inherits Rectangle {
         enabled: self.visible;
         label: root.value == "" ? root.title : root.title + " " + root.value;
         checkable: root.toggle; checked: root.checked;
-        activated => { root.clicked(); }
-    }
-}
-
-component CategoryRow inherits Rectangle {
-    in property <AccountCategory> category;
-    in property <bool> selected;
-    callback clicked();
-    height: Theme.scribe ? 72px : 66px;
-    background: root.selected || hit.pressed ? Theme.pale : Theme.paper;
-    if Theme.scribe && root.selected: Rectangle { x: 0px; y: 0px; width: 6px; height: parent.height; background: Theme.ink; }
-    AccountText {
-        x: Theme.scribe ? 48px : 16px;
-        y: Theme.scribe ? 0px : 10px;
-        width: parent.width - self.x - (Theme.scribe ? 16px : 48px);
-        height: Theme.scribe ? parent.height : 24px;
-        text: root.category.title; font-weight: root.selected || !Theme.scribe ? 700 : 400;
-    }
-    if !Theme.scribe: AccountText {
-        x: 16px; y: 34px; width: parent.width - 60px; height: 22px;
-        text: root.category.summary; font-size: Theme.minimum-size; color: Theme.secondary;
-    }
-    if !Theme.scribe: Icon { x: parent.width - 30px; y: (parent.height - self.height) / 2; width: 18px; height: 18px; kind: "next"; }
-    if !Theme.scribe: RowRule { y: parent.height - 1px; width: parent.width; }
-    hit := AccountHit {
-        label: Theme.scribe ? root.category.title : root.category.title + " " + root.category.summary;
-        checkable: Theme.scribe; checked: root.selected;
         activated => { root.clicked(); }
     }
 }
@@ -820,100 +792,97 @@ export component AccountScreen inherits Rectangle {
     property <string> active-category: root.history ? "account" : root.section;
     property <length> profile-height: Theme.scribe ? 112px : AccountModel.signed-in ? 146px : 150px;
     property <length> sidebar-width: min(280px, root.width * 0.33);
-    property <length> settings-x: Theme.scribe ? root.sidebar-width + 40px : 0px;
-    property <length> settings-width: root.width - root.settings-x - (Theme.scribe ? 48px : 0px);
-    property <length> heading-y: Theme.scribe ? root.profile-height : 52px;
     property <length> heading-height: Theme.scribe ? 88px : 53px;
     property <string> heading: root.section == "reading" ? Strings.acct-reading : root.section == "display" ? Strings.acct-display
         : root.section == "download" ? Strings.acct-download-network : root.section == "storage" ? Strings.acct-storage
         : root.section == "system" ? Strings.acct-screen-system : root.section == "about" ? Strings.acct-about
         : root.section == "purchases" ? Strings.acct-purchase-history : root.section == "recharges" ? Strings.acct-recharge-history
         : Strings.acct-account;
-    property <[AccountCategory]> categories: [
-        {id: "reading", title: Strings.acct-reading,
-            summary: AccountSettingsData.choice-label(AccountSettingsData.reading-mode) + " · " + AccountSettingsData.choice-label(AccountSettingsData.fit) + " · " + AccountSettingsData.choice-label(AccountSettingsData.direction)},
-        {id: "display", title: Strings.acct-display,
-            summary: AccountSettingsData.fast ? Strings.refresh-mode-fast : Strings.refresh-mode-normal + " · " + (AccountModel.every == "smart" ? Strings.acct-smart-refresh : AccountModel.every == "0" ? Strings.acct-no-periodic-refresh : AccountSettingsData.choice-label(AccountSettingsData.every) + Strings.acct-full-refresh) + " · " + AccountSettingsData.choice-label(AccountSettingsData.dither)},
-        {id: "download", title: Strings.acct-download-network,
-            summary: (AccountModel.can-smart ? (AccountModel.smart == "on" ? Strings.acct-smart-on : Strings.acct-smart-off) : Strings.acct-manual-mode) + (AccountModel.can-wifi ? " · " + AccountSettingsData.choice-label(AccountSettingsData.wifi) : "")},
-        {id: "storage", title: Strings.acct-storage,
-            summary: Strings.acct-used-prefix + AccountModel.storage-used + " · " + Strings.acct-limit-prefix + AccountSettingsData.choice-label(AccountSettingsData.cache-limit)},
-        {id: "system", title: Strings.acct-screen-system,
-            summary: (AccountModel.can-orient ? AccountSettingsData.choice-label(AccountSettingsData.orientation) + " · " : "") + (AccountModel.can-sleep-cover ? AccountSettingsData.choice-label(AccountSettingsData.sleep-cover) : Strings.acct-unavailable)},
-        {id: "account", title: Strings.acct-account, summary: AccountModel.signed-in ? AccountModel.username : Strings.acct-signed-out},
-        {id: "about", title: Strings.acct-about, summary: "v" + AccountModel.version}
+    property <[KindleSettingsCategory]> categories: [
+        {id: "reading", label: Strings.acct-reading,
+            detail: AccountSettingsData.choice-label(AccountSettingsData.reading-mode) + " · " + AccountSettingsData.choice-label(AccountSettingsData.fit) + " · " + AccountSettingsData.choice-label(AccountSettingsData.direction)},
+        {id: "display", label: Strings.acct-display,
+            detail: AccountSettingsData.fast ? Strings.refresh-mode-fast : Strings.refresh-mode-normal + " · " + (AccountModel.every == "smart" ? Strings.acct-smart-refresh : AccountModel.every == "0" ? Strings.acct-no-periodic-refresh : AccountSettingsData.choice-label(AccountSettingsData.every) + Strings.acct-full-refresh) + " · " + AccountSettingsData.choice-label(AccountSettingsData.dither)},
+        {id: "download", label: Strings.acct-download-network,
+            detail: (AccountModel.can-smart ? (AccountModel.smart == "on" ? Strings.acct-smart-on : Strings.acct-smart-off) : Strings.acct-manual-mode) + (AccountModel.can-wifi ? " · " + AccountSettingsData.choice-label(AccountSettingsData.wifi) : "")},
+        {id: "storage", label: Strings.acct-storage,
+            detail: Strings.acct-used-prefix + AccountModel.storage-used + " · " + Strings.acct-limit-prefix + AccountSettingsData.choice-label(AccountSettingsData.cache-limit)},
+        {id: "system", label: Strings.acct-screen-system,
+            detail: (AccountModel.can-orient ? AccountSettingsData.choice-label(AccountSettingsData.orientation) + " · " : "") + (AccountModel.can-sleep-cover ? AccountSettingsData.choice-label(AccountSettingsData.sleep-cover) : Strings.acct-unavailable)},
+        {id: "account", label: Strings.acct-account, detail: AccountModel.signed-in ? AccountModel.username : Strings.acct-signed-out},
+        {id: "about", label: Strings.acct-about, detail: "v" + AccountModel.version}
     ];
     property <AccountChoice> picker;
     changed section => { AccountModel.local-dialog = ""; settings-list.viewport-y = 0px; }
     property <bool> content-enabled: AccountModel.local-dialog == "" && !AccountModel.recharge-visible;
 
     if Theme.scribe || root.home: AccountProfile { x: 0px; y: 0px; width: parent.width; }
-    if root.home: Flickable {
-        x: 0px; y: root.profile-height; width: parent.width; height: root.height - self.y;
-        viewport-width: self.width; viewport-height: max(self.height, root.categories.length * 66px);
-        interactive: self.viewport-height > self.height;
-        for category[index] in root.categories: CategoryRow {
-            x: 0px; y: index * 66px; width: parent.width;
-            category: category; clicked => { AccountModel.action("section", category.id); }
-        }
-    }
-    if Theme.scribe: Rectangle {
-        x: 0px; y: root.profile-height; width: root.sidebar-width; height: parent.height - self.y;
-        property <length> exit-y: self.height - 88px;
-        Flickable {
-            x: 0px; y: 16px; width: parent.width - 1px; height: parent.exit-y - self.y;
-            viewport-width: self.width; viewport-height: max(self.height, root.categories.length * 72px);
-            interactive: self.viewport-height > self.height;
-            for category[index] in root.categories: CategoryRow {
-                x: 0px; y: index * 72px; width: parent.width;
-                category: category; selected: root.active-category == category.id;
-                clicked => { AccountModel.action("section", category.id); }
+
+    KindleSettingsShell {
+        x: 0px;
+        y: (Theme.scribe || root.home) ? root.profile-height : 0px;
+        width: parent.width;
+        height: max(0px, parent.height - self.y);
+        show-header: false;
+        rail-width: root.sidebar-width;
+        row-height: Theme.scribe ? 72px : 66px;
+        show-detail-on-rail: false;
+        rail-footer-label: Strings.acct-exit-app;
+        rail-footer-icon: "power";
+        active-id: root.active-category;
+        detail-open: !root.home;
+        categories: root.categories;
+        category-selected(id) => { AccountModel.action("section", id); }
+        detail-back => { AccountModel.action("back", ""); }
+        rail-footer-clicked => { AccountModel.action("exit", ""); }
+
+        detail-pane := Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            property <length> pad-l: Theme.scribe ? 40px : 0px;
+            property <length> pad-r: Theme.scribe ? 48px : 0px;
+            property <length> heading-top: Theme.scribe ? 0px : 52px;
+
+            if !Theme.scribe && !root.home: NavigationButton {
+                x: 8px; y: 2px; height: 48px;
+                text: root.history ? Strings.acct-account : Strings.acct-title; text-size: 16px;
+                icon-size: 24px; icon-spacing: 2px; horizontal-padding: 0px;
+                clicked => { AccountModel.action("back", ""); }
             }
-        }
-        Rectangle { x: 0px; y: parent.exit-y; width: parent.width; height: 1px; background: Theme.line; }
-        Rectangle {
-            x: 0px; y: parent.exit-y + 1px; width: parent.width - 1px; height: 71px;
-            background: exit-hit.pressed ? Theme.pale : Theme.paper;
-            Icon { x: 48px; y: (parent.height - self.height) / 2; width: 24px; height: 24px; kind: "power"; }
-            AccountText { x: 82px; y: 0px; width: parent.width - 82px; height: parent.height; text: Strings.acct-exit-app; }
-            exit-hit := AccountHit { label: Strings.acct-exit-app; activated => { AccountModel.action("exit", ""); } }
-        }
-        Rectangle { x: parent.width - 1px; y: 0px; width: 1px; height: parent.height; background: Theme.line; }
-    }
-    if !Theme.scribe && !root.home: NavigationButton {
-        x: 8px; y: 2px; height: 48px;
-        text: root.history ? Strings.acct-account : Strings.acct-title; text-size: 16px;
-        icon-size: 24px; icon-spacing: 2px; horizontal-padding: 0px;
-        clicked => { AccountModel.action("back", ""); }
-    }
-    if !root.home: Rectangle {
-        x: root.settings-x; y: root.heading-y; width: root.settings-width; height: root.heading-height;
-        back := NavigationButton {
-            visible: Theme.scribe && root.history;
-            x: 0px; y: (parent.height - self.height) / 2; height: 56px;
-            text: Strings.acct-account; text-size: 20px; icon-size: 24px; horizontal-padding: 3px; icon-spacing: 4px;
-            enabled: self.visible;
-            clicked => { AccountModel.action("back", ""); }
-        }
-        if Theme.scribe && root.history: Rectangle { x: back.width + 14px; y: 16px; width: 1px; height: 56px; background: Theme.line; }
-        AccountText {
-            x: Theme.scribe ? (root.history ? back.width + 31px : 0px) : 16px;
-            y: Theme.scribe ? 0px : -4px; width: parent.width - self.x; height: parent.height - (Theme.scribe ? 0px : 6px);
-            text: root.heading; font-size: Theme.scribe ? 30px : 28px; font-weight: 700;
-        }
-        Rectangle { x: 0px; y: parent.height - self.height; width: parent.width; height: Theme.scribe ? 1px : 2px; background: Theme.ink; }
-    }
-    settings-list := Flickable {
-        visible: !root.home;
-        x: root.settings-x; y: root.heading-y + root.heading-height; width: root.settings-width;
-        height: max(0px, root.height - self.y);
-        viewport-width: self.width; viewport-height: max(self.height, settings.content-height);
-        interactive: self.visible && self.viewport-height > self.height;
-        settings := CategorySettings {
-            x: 0px; y: 0px; width: parent.width; height: self.content-height;
-            section: root.section;
-            pick(choice) => { if root.content-enabled { root.picker = choice; AccountModel.local-dialog = "picker"; } }
-            signout => { if root.content-enabled { AccountModel.local-dialog = "signout"; } }
+            Rectangle {
+                x: detail-pane.pad-l; y: detail-pane.heading-top;
+                width: max(0px, parent.width - detail-pane.pad-l - detail-pane.pad-r);
+                height: root.heading-height;
+                back := NavigationButton {
+                    visible: Theme.scribe && root.history;
+                    x: 0px; y: (parent.height - self.height) / 2; height: 56px;
+                    text: Strings.acct-account; text-size: 20px; icon-size: 24px; horizontal-padding: 3px; icon-spacing: 4px;
+                    enabled: self.visible;
+                    clicked => { AccountModel.action("back", ""); }
+                }
+                if Theme.scribe && root.history: Rectangle { x: back.width + 14px; y: 16px; width: 1px; height: 56px; background: Theme.line; }
+                AccountText {
+                    x: Theme.scribe ? (root.history ? back.width + 31px : 0px) : 16px;
+                    y: Theme.scribe ? 0px : -4px; width: parent.width - self.x; height: parent.height - (Theme.scribe ? 0px : 6px);
+                    text: root.heading; font-size: Theme.scribe ? 30px : 28px; font-weight: 700;
+                }
+                Rectangle { x: 0px; y: parent.height - self.height; width: parent.width; height: Theme.scribe ? 1px : 2px; background: Theme.ink; }
+            }
+            settings-list := Flickable {
+                x: detail-pane.pad-l; y: detail-pane.heading-top + root.heading-height;
+                width: max(0px, parent.width - detail-pane.pad-l - detail-pane.pad-r);
+                height: max(0px, parent.height - self.y);
+                viewport-width: self.width; viewport-height: max(self.height, settings.content-height);
+                interactive: !root.home && self.viewport-height > self.height;
+                settings := CategorySettings {
+                    x: 0px; y: 0px; width: parent.width; height: self.content-height;
+                    section: root.section;
+                    pick(choice) => { if root.content-enabled { root.picker = choice; AccountModel.local-dialog = "picker"; } }
+                    signout => { if root.content-enabled { AccountModel.local-dialog = "signout"; } }
+                }
+            }
         }
     }
     if AccountModel.local-dialog == "picker": AccountPicker {
