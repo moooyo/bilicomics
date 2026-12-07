@@ -1,3 +1,5 @@
+import { KindleProgressTrack } from "@kindle-ui/base/index.slint";
+import { KindleEmptyState } from "@kindle-ui/shell/index.slint";
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import { ActionButton, IconButton, Icon, NavigationButton, PageBar } from "widgets.slint";
@@ -63,14 +65,13 @@ component DownloadCover inherits Rectangle {
 
 component DownloadProgress inherits Rectangle {
     in property <float> progress;
-    background: Theme.paper;
-    border-width: 1.5px;
-    border-color: Theme.ink;
-    Rectangle {
-        x: 1.5px; y: 1.5px;
-        width: max(0px, parent.width - 3px) * clamp(root.progress, 0.0, 1.0);
-        height: max(0px, parent.height - 3px);
-        background: Theme.ink;
+    background: transparent;
+    KindleProgressTrack {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        value: root.progress;
     }
 }
 
@@ -428,20 +429,15 @@ export component DownloadsScreen inherits Rectangle {
         for item[index] in DownloadModel.items: DownloadRow {
             x: 0px; y: index * root.row-height; width: parent.width; height: root.row-height; item: item;
         }
-        if DownloadModel.items.length == 0: Rectangle {
-            x: 0px; y: max(0px, (parent.height - self.height - (Theme.scribe ? 80px : 56px)) / 2);
-            width: parent.width; height: Theme.scribe ? 108px : 88px;
-            Text {
-                x: root.edge; y: 0px; width: parent.width - root.edge * 2; height: Theme.scribe ? 32px : 24px;
-                text: Strings.dl-empty; font-family: Theme.ui-font; font-size: Theme.scribe ? 22px : 17px;
-                color: Theme.secondary; horizontal-alignment: center; vertical-alignment: center;
-            }
-            ActionButton {
-                x: (parent.width - self.width) / 2; y: parent.height - self.height;
-                width: self.preferred-width + (Theme.scribe ? 16px : 8px); height: Theme.scribe ? 56px : 48px;
-                text: Strings.dl-go-store; text-size: Theme.scribe ? 18px : 16px; text-weight: 700;
-                clicked => { DownloadModel.action("store", ""); }
-            }
+        if DownloadModel.items.length == 0: KindleEmptyState {
+            x: root.edge;
+            y: max(0px, (parent.height - self.height - (Theme.scribe ? 80px : 56px)) / 2);
+            width: max(0px, parent.width - root.edge * 2);
+            height: Theme.scribe ? 160px : 132px;
+            title: Strings.dl-empty;
+            action-label: Strings.dl-go-store;
+            primary-action: false;
+            action-clicked => { DownloadModel.action("store", ""); }
         }
     }
     if !DownloadModel.sheet-open && DownloadModel.page-count > 1: PageBar {

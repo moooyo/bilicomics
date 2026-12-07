@@ -18,8 +18,6 @@ use serde::{Deserialize, Serialize};
 pub(crate) use kindle_imaging::spatial_dither::{
     BAYER8_THRESHOLDS, quantize_row_with_thresholds,
 };
-#[cfg(test)]
-pub(crate) use kindle_imaging::spatial_dither::{BAYER8_TABLES, OFF_TABLE};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SpatialDither {
@@ -51,6 +49,7 @@ impl SpatialDither {
 }
 
 /// Apply one selected CPU method, without a caller cancellation source.
+#[cfg(test)]
 pub fn apply(image: &mut GrayImage, method: SpatialDither) -> Result<()> {
     apply_with_cancel(image, method, || Ok(()))
 }

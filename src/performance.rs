@@ -297,9 +297,21 @@ impl Registry {
     fn operation(&self, kind: &'static str) -> Option<Operation> {
         let sink = self.sink.get()?;
         if !sink.active.load(Ordering::Acquire) { return None; }
-        match sink.next_operation.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)) {
-            Ok(id) => Some(Operation { id, kind }),
-            Err(_) => { sink.stop(StopReason::OperationIdsExhausted); None }
+        let mut current = sink.next_operation.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(1) else {
+                sink.stop(StopReason::OperationIdsExhausted);
+                return None;
+            };
+            match sink.next_operation.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Operation { id: current, kind }),
+                Err(observed) => current = observed,
+            }
         }
     }
 

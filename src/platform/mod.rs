@@ -42,7 +42,7 @@ pub enum PlatformError {
     Io(#[from] std::io::Error),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "kindle", target_os = "linux"))]
 pub(crate) fn validate_native_launch_approval(profile: DeviceProfile) -> Result<(), PlatformError> {
     let firmware = std::env::var("BILICOMICS_APPROVED_FIRMWARE").unwrap_or_default();
     if std::env::var("BILICOMICS_APPROVED_PROFILE").ok().as_deref() != Some(profile.id())

@@ -1,13 +1,17 @@
 //! Cancelable startup admission without retaining a UI object on a worker.
 
+#[cfg(any(test, all(feature = "kindle", target_os = "linux")))]
+use std::io;
+#[cfg(any(test, all(feature = "kindle", target_os = "linux")))]
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+#[cfg(any(test, all(feature = "kindle", target_os = "linux")))]
+use std::thread;
 use std::{
-    io,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, RecvTimeoutError},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::Duration,
 };
 
@@ -174,11 +178,13 @@ impl StartupLifetime {
         Self { cancelled, covers, retire: None, waiter: None }
     }
 
+    #[cfg(any(test, all(feature = "kindle", target_os = "linux")))]
     pub(crate) fn set_retirement(&mut self, retire: impl FnOnce() + 'static) {
         self.retire = Some(Box::new(retire));
     }
 
     /// The callback only queues Tokio work; this thread never owns native I/O.
+    #[cfg(any(test, all(feature = "kindle", target_os = "linux")))]
     pub(crate) fn wait_for_signal<T: Send + 'static>(
         &mut self,
         receiver: Receiver<T>,

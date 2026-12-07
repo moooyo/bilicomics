@@ -209,6 +209,7 @@ impl DisplayPower {
             }
         }
     }
+    #[cfg(all(feature = "kindle", target_os = "linux"))]
     fn set_native_portrait_direction(
         &self,
         direction: NativePortraitDirection,

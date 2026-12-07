@@ -63,9 +63,24 @@ impl CommandReaper {
     }
 
     fn acquire(&self) -> io::Result<CommandPermit> {
-        self.in_flight.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            if current < MAX_IN_FLIGHT { Some(current + 1) } else { None }
-        }).map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "Native command capacity is exhausted"))?;
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_IN_FLIGHT {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Native command capacity is exhausted",
+                ));
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
         Ok(CommandPermit { in_flight: self.in_flight.clone() })
     }
 

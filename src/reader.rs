@@ -931,6 +931,7 @@ impl ReaderCore {
     /// Cancel obsolete pixel work without publishing a partial frame. This is
     /// cooperative: allocator, image-decoder and OS I/O calls have no hard
     /// cancellation deadline. A cancelled worker core must not be presented.
+    #[cfg(test)]
     pub(crate) fn render_validated_source_cancellable(&mut self, source: &ValidatedGraySource, viewport: Viewport,
         cancelled: &AtomicBool, profile: Option<&mut ReaderPreparationProfile>) -> Result<Option<RenderedPage>>
     {
@@ -1145,6 +1146,7 @@ impl ReaderCore {
         self.complete_rendered_luma_frame(&resized, viewport, layout, cancellation, profile, started)
     }
 
+    #[cfg(test)]
     fn render_source_identity(&mut self, source: &GrayImage, viewport: Viewport, identity: Option<&str>,
         profile: Option<&mut ReaderPreparationProfile>) -> Result<RenderedPage>
     {
@@ -1152,6 +1154,7 @@ impl ReaderCore {
             .expect("An uncancelled reader render cannot return cancellation"))
     }
 
+    #[cfg(test)]
     fn render_source_identity_cancellable(&mut self, source: &GrayImage, viewport: Viewport, identity: Option<&str>,
         cancellation: &RenderCancellation<'_>, mut profile: Option<&mut ReaderPreparationProfile>) -> Result<Option<RenderedPage>>
     {

@@ -79,6 +79,7 @@ pub(crate) struct DbusObserver {
     read_buf: Vec<u8>,
     queued: VecDeque<Vec<u8>>,
     cover_sleep_supported: bool,
+    #[cfg(any(test, all(feature = "kindle", target_os = "linux")))]
     next_serial: u32,
 }
 
@@ -98,25 +99,13 @@ impl DbusObserver {
             read_buf: Vec::with_capacity(4096),
             queued: VecDeque::new(),
             cover_sleep_supported: false,
+            #[cfg(any(test, all(feature = "kindle", target_os = "linux")))]
             next_serial: 8,
         };
         observer.authenticate_external(deadline)?;
         observer.subscribe_power_events(deadline)?;
         observer.cover_sleep_supported = observer.probe_blanket_cover_support(deadline)?;
         Ok(observer)
-    }
-
-    /// Execute one LIPC string property query over the already-authenticated
-    /// system D-Bus connection while retaining any interleaved power signals.
-    #[cfg(any(test, all(feature = "kindle", target_os = "linux")))]
-    pub(crate) fn get_lipc_string_property(
-        &mut self,
-        service: &str,
-        property: &str,
-        deadline: Instant,
-    ) -> Result<String> {
-        let mut results = self.get_lipc_string_properties(&[(service, property)], deadline)?;
-        Ok(results.pop().expect("single LIPC query returns one result"))
     }
 
     /// Pipeline multiple read-only LIPC string property queries in a single
