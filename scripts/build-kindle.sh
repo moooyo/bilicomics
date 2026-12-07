@@ -169,6 +169,12 @@ if [ "$CARGO_PROFILE" != "release" ]; then
     exit 0
 fi
 rm -f -- "$STAGING/.kindle-build-profile"
+python3 -B third_party/kindle-dev-kit/tools/package_dev_bundle.py --check-staging \
+    --allow-data-dir \
+    --staging "$STAGING" \
+    --static-arm bilicomics/app/bilicomics \
+    --static-arm bilicomics/app/bilicomics-launcher \
+    --static-arm bilicomics/app/kindle-launcher-helper
 PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGING" "$ARCHIVE" "$MODE" <<'PY'
 import json
 import pathlib

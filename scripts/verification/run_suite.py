@@ -256,6 +256,7 @@ class Suite:
             return {"checks": checks, "scope": "cargo check only; no tests, build, or runtime phase selected"}
         checks.append(self.command("cargo-lib-tests", ["cargo", "test", "--locked", "--offline", "--lib"], timeout=1800))
         checks.append(self.command("cargo-repo-invariants", ["cargo", "test", "--locked", "--offline", "--test", "repo_invariants"], timeout=600))
+        checks.append(self.command("kdk-repo-lint", [sys.executable, "third_party/kindle-dev-kit/tools/repo_lint.py"], timeout=120))
         test_log = (self.logs / "cargo-lib-tests.log").read_text()
         test_totals = re.findall(r"test result: ok\.\s+(\d+) passed; (\d+) failed; (\d+) ignored;", test_log)
         require(test_totals and sum(int(row[0]) for row in test_totals) > 0,
