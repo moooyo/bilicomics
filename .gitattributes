@@ -19,65 +19,17 @@
 # Preserve frozen screenshot and exported-viewer checksums on every platform.
 /docs/uiux/baselines/** -text
 
-# Preserve the exact frozen fast-reading verification records.
-/docs/verification/fast-reading-20261116/** -text
-
-# Preserve the original sanitized physical receipts and their bound report.
-/docs/physical/native-media-20261116/** -text
-/docs/KINDLE_MEDIA_ACCELERATION_PHYSICAL_20261116.md -text
-
 # Keep the supplied spatial-dither reference, fixtures, and license byte-exact.
 /docs/research/aidoku-spatial-dither-20261116/** -text
-
-# Preserve the byte identities of the software-dithering verification records.
-/docs/verification/spatial-dither-20261116/** -text
-
-# Preserve the byte identities of the Perf05 source inventories and receipts.
-/docs/verification/perf05-20261116/** -text
-
-# Preserve the completed-prediction delivery comparison and source inventory.
-/docs/verification/prefetch-delivery-20261116/** -text
-
-# Preserve the original physical framebuffer projections and numeric receipt.
-/docs/physical/prefetch-delivery-20261116/** -text
-
-# Preserve software-resize source inventories and physical capture identities.
-/docs/verification/cpu-resize-cache-20261116/** -text
-/docs/physical/cpu-resize-cache-20261116/** -text
 
 # Retain the exact adopted startup sources and original license notices.
 /docs/research/aidoku-startup-20261117/** -text
 
-# Preserve the source-bound startup checks, timing samples, and projections.
-/docs/verification/startup-20261117/** -text
-/docs/physical/startup-20261117/** -text
-
 # Retain the exact read-only native-query reference sources and license.
 /docs/research/aidoku-native-query-20261117/** -text
-
-# Preserve native-query build, preflight, and device evidence identities.
-/docs/verification/native-query-20261117/** -text
-/docs/physical/native-query-20261117/** -text
 
 # Retain the exact selected startup-sequence references and their license.
 /docs/research/aidoku-startup-sequence-20261117/** -text
 
-# Preserve the startup-sequence software records and physical projections.
-/docs/verification/startup-sequence-20261117/** -text
-/docs/physical/startup-sequence-20261117/** -text
-
 # Retain the exact selected native Library entry reference and its license.
 /docs/research/aidoku-native-library-entry-20261117/** -text
-
-# Preserve the formal Library entry verification and device evidence bytes.
-/docs/verification/native-library-entry-20261117/** -text
-/docs/physical/native-library-entry-20261117/** -text
-/docs/physical/native-library-entry-20261118/** -text
-
-# Keep the native card-click projections and their pinned evidence readers byte-exact.
-/docs/physical/library-to-shelf-20261119/** -text
-
-# Keep the paired comparison plan, readers and source-only handoff templates portable.
-/docs/physical/startup-optimization-20261119/** -text
-
-/docs/verification/startup-*/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
