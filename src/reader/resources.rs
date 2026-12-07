@@ -8,7 +8,7 @@
 //! byte total.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
@@ -242,10 +242,25 @@ enum ProcessedCacheKey {
     CpuTriangle(CpuResizeKey),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ProcessedLruKey {
+    sha256: String,
+    byte_len: u64,
+    width: u32,
+    height: u32,
+    version: u32,
+}
+
 impl ProcessedCacheKey {
-    fn proof(&self) -> &ValidatedImage {
+    fn lru_key(&self) -> ProcessedLruKey {
         match self {
-            Self::CpuTriangle(key) => &key.proof,
+            Self::CpuTriangle(key) => ProcessedLruKey {
+                sha256: key.proof.sha256().to_owned(),
+                byte_len: key.proof.byte_len(),
+                width: key.geometry.width,
+                height: key.geometry.height,
+                version: key.version,
+            },
         }
     }
 
@@ -256,75 +271,109 @@ impl ProcessedCacheKey {
     }
 }
 
-struct ProcessedEntry {
-    key: ProcessedCacheKey,
-    source: Arc<GrayImage>,
-    bytes: usize,
-}
-
-/// A separate bounded LRU with distinct native and CPU preparation identities.
-/// Resized pixels never enter the canonical source cache.
+/// A separate bounded $O(1)$ LRU backed by `kindle_hw::weighted_lru::WeightedLru`
+/// with distinct native and CPU preparation identities. Resized pixels never
+/// enter the canonical source cache.
 struct ProcessedSourceCache {
-    entries: VecDeque<ProcessedEntry>,
-    retained_bytes: usize,
-    byte_budget: usize,
+    cache: WeightedLru<ProcessedLruKey, (ProcessedCacheKey, Arc<GrayImage>)>,
+    by_digest: HashMap<String, Vec<ProcessedLruKey>>,
 }
 
 impl ProcessedSourceCache {
     fn new(byte_budget: usize) -> Self {
-        Self { entries: VecDeque::new(), retained_bytes: 0, byte_budget }
+        Self {
+            cache: WeightedLru::new(byte_budget, Some(MAX_PROCESSED_CACHE_ENTRIES)),
+            by_digest: HashMap::new(),
+        }
     }
 
-    fn lookup(&mut self, matches: impl Fn(&ProcessedCacheKey) -> bool) -> Option<Arc<GrayImage>> {
-        let position = self.entries.iter().position(|entry| matches(&entry.key))?;
-        let entry = self.entries.remove(position)?;
-        self.retained_bytes -= entry.bytes;
-        if !entry.key.valid_source(&entry.source) { return None; }
-        let pixels = entry.source.clone();
-        self.retained_bytes += entry.bytes;
-        self.entries.push_back(entry);
-        Some(pixels)
+    fn track_digest(&mut self, key: &ProcessedLruKey) {
+        let keys = self.by_digest.entry(key.sha256.clone()).or_default();
+        if !keys.contains(key) {
+            keys.push(key.clone());
+        }
+    }
+
+    fn untrack_digest(&mut self, key: &ProcessedLruKey) {
+        if let Some(keys) = self.by_digest.get_mut(&key.sha256) {
+            keys.retain(|existing| existing != key);
+            if keys.is_empty() {
+                self.by_digest.remove(&key.sha256);
+            }
+        }
+    }
+
+    fn lookup_key(&mut self, key: &ProcessedCacheKey) -> Option<Arc<GrayImage>> {
+        let lru_key = key.lru_key();
+        let valid = match self.cache.peek(&lru_key) {
+            Some((stored_key, source)) => stored_key == key && stored_key.valid_source(source),
+            None => return None,
+        };
+        if !valid {
+            if let Some(((_, source), _)) = self.cache.remove(&lru_key) {
+                recycle_arc_gray(source);
+            }
+            self.untrack_digest(&lru_key);
+            return None;
+        }
+        self.cache.get(&lru_key).map(|(_, source)| source.clone())
     }
 
     fn insert(&mut self, key: ProcessedCacheKey, source: Arc<GrayImage>) -> bool {
-        if let Some(position) = self.entries.iter().position(|entry| entry.key == key) {
-            if let Some(entry) = self.entries.remove(position) { self.retained_bytes -= entry.bytes; }
+        let lru_key = key.lru_key();
+        if !key.valid_source(&source) {
+            if let Some(((_, old), _)) = self.cache.remove(&lru_key) {
+                recycle_arc_gray(old);
+            }
+            self.untrack_digest(&lru_key);
+            return false;
         }
-        if !key.valid_source(&source) { return false; }
         let bytes = source.as_raw().capacity();
-        if bytes > self.byte_budget { return false; }
-        while bytes > self.byte_budget - self.retained_bytes
-            || self.entries.len() >= MAX_PROCESSED_CACHE_ENTRIES
-        {
-            let Some(entry) = self.entries.pop_front() else { return false; };
-            self.retained_bytes -= entry.bytes;
-            recycle_arc_gray(entry.source);
+        let outcome = self.cache.insert(
+            lru_key.clone(),
+            (key, source),
+            bytes,
+            OversizePolicy::RemoveExisting,
+        );
+        if let Some((_, old_source)) = outcome.replaced {
+            recycle_arc_gray(old_source);
+            if !outcome.inserted {
+                self.untrack_digest(&lru_key);
+            }
         }
-        self.retained_bytes += bytes;
-        self.entries.push_back(ProcessedEntry { key, source, bytes });
-        true
+        for (evicted_key, (_, evicted_source)) in outcome.evicted {
+            self.untrack_digest(&evicted_key);
+            recycle_arc_gray(evicted_source);
+        }
+        if outcome.inserted {
+            self.track_digest(&lru_key);
+        }
+        outcome.inserted
     }
 
     fn remove_digest(&mut self, digest: &str) -> usize {
+        let Some(keys) = self.by_digest.remove(digest) else { return 0; };
         let mut removed = 0;
-        self.entries.retain(|entry| {
-            if entry.key.proof().sha256() == digest {
-                self.retained_bytes -= entry.bytes;
+        for key in keys {
+            if let Some(((_, source), _)) = self.cache.remove(&key) {
+                recycle_arc_gray(source);
                 removed += 1;
-                false
-            } else { true }
-        });
+            }
+        }
         removed
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
-        self.retained_bytes = 0;
+        self.cache.clear();
+        self.by_digest.clear();
     }
 
     fn usage(&self) -> SourceCacheUsage {
-        SourceCacheUsage { entries: self.entries.len(), retained_bytes: self.retained_bytes,
-            byte_budget: self.byte_budget }
+        SourceCacheUsage {
+            entries: self.cache.len(),
+            retained_bytes: self.cache.total_bytes(),
+            byte_budget: self.cache.max_bytes(),
+        }
     }
 }
 
@@ -387,8 +436,7 @@ impl ReaderResources {
 
     /// Retain only complete Triangle output before final-frame pixel processing.
     pub(super) fn cpu_resized_source(&self, key: &CpuResizeKey) -> Option<Arc<GrayImage>> {
-        self.lock_processed().lookup(|entry| matches!(entry,
-            ProcessedCacheKey::CpuTriangle(retained) if retained == key))
+        self.lock_processed().lookup_key(&ProcessedCacheKey::CpuTriangle(key.clone()))
     }
 
     pub(super) fn insert_cpu_resized_source(&self, key: CpuResizeKey, source: Arc<GrayImage>) -> bool {
