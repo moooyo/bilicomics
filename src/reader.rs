@@ -437,9 +437,6 @@ struct RenderCancellation<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenderWork {
     Boundary,
-    ResizePlan,
-    ResizeWeights,
-    ResizeVertical,
     ResizeHorizontal,
     ResizeCopy,
     CanvasFill,

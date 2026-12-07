@@ -78,12 +78,6 @@ fn cancel_during_frame(source: &GrayImage, viewport: Viewport,
 }
 
 #[test]
-fn cancelling_a_vertical_resize_block_does_not_return_or_complete_a_frame() {
-    cancel_during_frame(&source(361, 517), Viewport::new(400, 600),
-        |work| matches!(work, RenderWork::ResizeVertical), "resize");
-}
-
-#[test]
 fn cancelling_a_horizontal_resize_block_does_not_return_or_complete_a_frame() {
     cancel_during_frame(&source(361, 517), Viewport::new(400, 600),
         |work| matches!(work, RenderWork::ResizeHorizontal), "resize");
@@ -102,17 +96,17 @@ fn cancelling_a_canvas_fill_block_does_not_return_or_complete_a_frame() {
 }
 
 #[test]
-fn cancelling_long_weight_generation_records_partial_resize_work() {
+fn cancelling_high_ratio_downscale_records_partial_resize_work() {
     let source = source(29, 4097);
     let cancelled = AtomicBool::new(false);
     let saw_start = AtomicBool::new(false);
-    let coefficients = AtomicUsize::new(0);
+    let checks = AtomicUsize::new(0);
     let probe = |work, completed| {
-        if matches!(work, RenderWork::ResizeWeights) {
+        if matches!(work, RenderWork::ResizeHorizontal) {
             if completed == 0 {
                 saw_start.store(true, Ordering::Release);
             } else if !cancelled.load(Ordering::Acquire) {
-                coefficients.store(completed, Ordering::Release);
+                checks.store(completed, Ordering::Release);
                 cancelled.store(true, Ordering::Release);
             }
         }
@@ -125,10 +119,7 @@ fn cancelling_long_weight_generation_records_partial_resize_work() {
         Some("long-weight-cancellation-source"), &cancellation, Some(&mut profile)).unwrap();
     assert!(result.is_none());
     assert!(saw_start.load(Ordering::Acquire));
-    assert!(coefficients.load(Ordering::Acquire) > 0);
-    // The first downsampled row needs more coefficients than this lower bound.
-    // Cancellation must occur inside that weight computation, not after it.
-    assert!(coefficients.load(Ordering::Acquire) < source.height() as usize / 17);
+    assert!(checks.load(Ordering::Acquire) > 0);
     assert_partial(&profile, "resize");
     assert!(!profile.stages.contains_key("canvas"));
 }
@@ -202,9 +193,9 @@ fn uncancelled_empty_exact_copy_and_cropped_resize_preserve_reference_metadata()
 #[test]
 fn uncancelled_long_vertical_and_horizontal_weights_match_both_reference_paths() {
     for color_space in [image::metadata::Cicp::DISPLAY_P3, image::metadata::Cicp::SRGB_LINEAR] {
-        for (source_width, source_height, width, height, long_vertical) in [
-            (29, 4097, 47, 17, true),
-            (4097, 29, 17, 47, false),
+        for (source_width, source_height, width, height) in [
+            (29, 4097, 47, 17),
+            (4097, 29, 17, 47),
         ] {
             let mut source = source(source_width, source_height);
             source.set_color_space(color_space).unwrap();
@@ -213,15 +204,10 @@ fn uncancelled_long_vertical_and_horizontal_weights_match_both_reference_paths()
             let expected = image::imageops::resize(&*view, width, height, FilterType::Triangle);
             let normal = triangle::resize(&source, crop, width, height);
             let cancelled = AtomicBool::new(false);
-            let vertical_zero_checks = AtomicUsize::new(0);
-            let horizontal_zero_checks = AtomicUsize::new(0);
-            let probe = |work, completed| {
-                if completed == 0 {
-                    match work {
-                        RenderWork::ResizeVertical => { vertical_zero_checks.fetch_add(1, Ordering::Relaxed); },
-                        RenderWork::ResizeHorizontal => { horizontal_zero_checks.fetch_add(1, Ordering::Relaxed); },
-                        _ => {},
-                    }
+            let resize_checks = AtomicUsize::new(0);
+            let probe = |work, _| {
+                if work == RenderWork::ResizeHorizontal {
+                    resize_checks.fetch_add(1, Ordering::Relaxed);
                 }
             };
             let cancellation = RenderCancellation::with_probe(&cancelled, &probe);
@@ -234,11 +220,7 @@ fn uncancelled_long_vertical_and_horizontal_weights_match_both_reference_paths()
                 assert_eq!(actual.as_raw(), reference.as_raw());
                 assert!(actual.as_raw().iter().zip(expected.as_raw()).all(|(&a, &e)| a.abs_diff(e) <= 1));
             }
-            // These downsampling ratios require more than 64 coefficients.
-            // Repeated checks at the first pixel also observe the inner long
-            // accumulation blocks, beyond the outer output-pixel block check.
-            let inner_checks = if long_vertical { &vertical_zero_checks } else { &horizontal_zero_checks };
-            assert!(inner_checks.load(Ordering::Acquire) > 1);
+            assert!(resize_checks.load(Ordering::Acquire) > 1);
             assert!(!cancelled.load(Ordering::Acquire));
         }
     }

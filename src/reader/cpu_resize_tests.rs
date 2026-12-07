@@ -190,7 +190,7 @@ fn cancellation_inside_resize_never_inserts_partial_gray_pixels() {
     let viewport = Viewport::new(400, 600);
     let cancelled = AtomicBool::new(false);
     let probe = |work, completed| {
-        if work == RenderWork::ResizeVertical && completed > 0 { cancelled.store(true, Ordering::Release); }
+        if work == RenderWork::ResizeHorizontal && completed > 0 { cancelled.store(true, Ordering::Release); }
     };
     let mut profile = ReaderPreparationProfile::default();
     assert!(render(&mut reader, &source, viewport, &resources,
