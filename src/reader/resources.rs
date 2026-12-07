@@ -35,16 +35,27 @@ const MIN_POOLED_BUFFER_BYTES: usize = 256 * 1024;
 const MAX_POOLED_BUFFERS: usize = 4;
 const MAX_POOLED_BYTES: usize = 20 * 1024 * 1024;
 
-static PIXEL_BUFFER_POOL: kindle_imaging::PixelBufferPool =
-    kindle_imaging::PixelBufferPool::new(
-        MAX_POOLED_BUFFERS,
-        MAX_POOLED_BYTES,
-        MIN_POOLED_BUFFER_BYTES,
-    );
+static PIXEL_BUFFER_POOL: OnceLock<Arc<kindle_imaging::PixelBufferPool>> = OnceLock::new();
+
+fn shared_pixel_buffer_pool() -> &'static Arc<kindle_imaging::PixelBufferPool> {
+    PIXEL_BUFFER_POOL.get_or_init(|| {
+        Arc::new(kindle_imaging::PixelBufferPool::new(
+            MAX_POOLED_BUFFERS,
+            MAX_POOLED_BYTES,
+            MIN_POOLED_BUFFER_BYTES,
+        ))
+    })
+}
 
 /// Return the shared bounded pixel buffer pool for direct-luma decoders.
 pub(crate) fn pixel_buffer_pool() -> &'static kindle_imaging::PixelBufferPool {
-    &PIXEL_BUFFER_POOL
+    shared_pixel_buffer_pool()
+}
+
+/// Return a shared `Arc` handle to the bounded pixel buffer pool.
+#[cfg(all(feature = "kindle", target_os = "linux"))]
+pub(crate) fn pixel_buffer_pool_arc() -> Arc<kindle_imaging::PixelBufferPool> {
+    Arc::clone(shared_pixel_buffer_pool())
 }
 
 /// Obtain a `len`-byte pixel buffer for callers that overwrite every byte before
@@ -52,12 +63,12 @@ pub(crate) fn pixel_buffer_pool() -> &'static kindle_imaging::PixelBufferPool {
 /// complete resized intermediates). Reuses a pooled large buffer when available;
 /// falls back to a demand-zeroed allocation without an extra `memset` pass.
 pub(crate) fn take_pixel_buffer(len: usize) -> Vec<u8> {
-    PIXEL_BUFFER_POOL.take_zeroed(len)
+    pixel_buffer_pool().take_zeroed(len)
 }
 
 /// Return a completed large pixel buffer to the bounded pool for reuse.
 pub(crate) fn recycle_pixel_buffer(buffer: Vec<u8>) {
-    PIXEL_BUFFER_POOL.recycle(buffer);
+    pixel_buffer_pool().recycle(buffer);
 }
 
 fn recycle_arc_gray(source: Arc<GrayImage>) {
@@ -68,7 +79,7 @@ fn recycle_arc_gray(source: Arc<GrayImage>) {
 
 /// Release all pooled pixel buffers (used on reader close, sleep, and cache clear).
 pub(crate) fn clear_pixel_buffer_pool() {
-    PIXEL_BUFFER_POOL.clear();
+    pixel_buffer_pool().clear();
 }
 
 type SourceCacheKey = (String, u64);
@@ -725,7 +736,7 @@ mod tests {
         // Tiny buffers bypass the pool completely.
         clear_pixel_buffer_pool();
         recycle_pixel_buffer(vec![1u8; 1024]);
-        assert_eq!(PIXEL_BUFFER_POOL.pooled_count(), 0);
-        assert_eq!(PIXEL_BUFFER_POOL.pooled_bytes(), 0);
+        assert_eq!(pixel_buffer_pool().pooled_count(), 0);
+        assert_eq!(pixel_buffer_pool().pooled_bytes(), 0);
     }
 }
