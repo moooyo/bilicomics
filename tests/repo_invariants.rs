@@ -9,9 +9,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use bilicomics::domain::{ImageIndex, PageDescriptor};
 use bilicomics::native_presentation::NativePortraitDirection;
 use bilicomics::platform::{ReaderRefreshScene, RefreshKind, RefreshReason, RefreshScheduler};
-use bilicomics::reader::{FitMode, ReaderSettings, SpatialDither};
+use bilicomics::reader::{FitMode, ReaderCore, ReaderSettings, SpatialDither, Viewport};
+use bilicomics::source::{BiliClient, PurchaseRequest};
+use image::{GrayImage, Luma};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -491,4 +494,125 @@ fn uiux_baseline_manifests_match_committed_files() {
         checked_manifests >= 2,
         "expected at least 2 manifest-backed UI/UX baselines"
     );
+}
+
+#[test]
+fn legacy_spatial_dither_precedence_and_defaults_stay_consistent() {
+    // Ablation failure-mode guard: legacy `spatial_dither: None` with `dither: true`
+    // and `hardware_dither: false` must NOT silently degrade to `Off`, and
+    // deserializing legacy JSON without `spatial_dither` defaults to `Some(Bayer8)`.
+    let migrated: ReaderSettings = serde_json::from_str(r#"{"dither": true}"#).unwrap();
+    assert_eq!(migrated.spatial_dither, Some(SpatialDither::Bayer8));
+    assert!(!migrated.uses_hardware_dither());
+    assert_eq!(migrated.effective_spatial_dither(), Some(SpatialDither::Bayer8));
+
+    let disabled: ReaderSettings = serde_json::from_str(r#"{"dither": false}"#).unwrap();
+    assert_eq!(disabled.effective_spatial_dither(), Some(SpatialDither::Off));
+    assert!(!disabled.uses_hardware_dither());
+
+    let legacy_y4 = ReaderSettings {
+        spatial_dither: None,
+        dither: true,
+        hardware_dither: true,
+        fast_mode: false,
+        ..ReaderSettings::default()
+    };
+    assert!(legacy_y4.uses_hardware_dither());
+    assert_eq!(legacy_y4.effective_spatial_dither(), None);
+
+    let legacy_sw_off = ReaderSettings {
+        spatial_dither: None,
+        dither: false,
+        hardware_dither: true,
+        fast_mode: false,
+        ..ReaderSettings::default()
+    };
+    assert!(!legacy_sw_off.uses_hardware_dither());
+}
+
+#[test]
+fn named_fit_modes_render_exact_viewport_geometry() {
+    // Ablation failure-mode guard: verify rendered pixel placement directly
+    // through ReaderCore for all four named fits (Original, Page, Height, Width)
+    // so callers cannot drift from fit_geometry semantics.
+    let render = |sw: u32, sh: u32, vw: u32, vh: u32, fit: FitMode| {
+        let index = ImageIndex {
+            episode_id: "inv-ep".into(),
+            revision: "inv-rev".into(),
+            images: vec![PageDescriptor {
+                id: "p0".into(),
+                index: 0,
+                width: sw,
+                height: sh,
+            }],
+            ..Default::default()
+        };
+        let settings = ReaderSettings {
+            fit,
+            landscape_spread: false,
+            dither: false,
+            spatial_dither: Some(SpatialDither::Off),
+            ..ReaderSettings::default()
+        };
+        let mut core = ReaderCore::new(index, settings).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("page.png");
+        GrayImage::from_pixel(sw, sh, Luma([0])).save(&img_path).unwrap();
+        let frame = core
+            .render(
+                &img_path,
+                Viewport {
+                    width: vw,
+                    height: vh,
+                    scale_factor: 1.0,
+                },
+            )
+            .unwrap();
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (vw, vh, 0u32, 0u32);
+        for (i, px) in frame.rgba.chunks_exact(4).enumerate() {
+            if px[0] < 255 {
+                let x = i as u32 % frame.width;
+                let y = i as u32 / frame.width;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+        (max_x - min_x + 1, max_y - min_y + 1)
+    };
+
+    // Original keeps small source at native size, centered.
+    assert_eq!(render(40, 60, 100, 120, FitMode::Original), (40, 60));
+    // Original shrinks large source proportionally.
+    assert_eq!(render(200, 120, 100, 120, FitMode::Original), (100, 60));
+    // Page stretches both axes independently to fill viewport.
+    assert_eq!(render(40, 80, 100, 100, FitMode::Page), (100, 100));
+    // Height fits height uniformly and crops horizontal overflow (fills full width).
+    assert_eq!(render(200, 100, 100, 100, FitMode::Height), (100, 100));
+    // Height leaves horizontal whitespace when narrower than viewport.
+    assert_eq!(render(50, 200, 100, 100, FitMode::Height), (25, 100));
+    // Width fits width uniformly and crops vertical overflow (fills full height).
+    assert_eq!(render(100, 200, 100, 100, FitMode::Width), (100, 100));
+    // Width leaves vertical whitespace when shorter than viewport.
+    assert_eq!(render(200, 50, 100, 100, FitMode::Width), (100, 25));
+}
+
+#[test]
+fn purchase_safety_public_api_and_uncertain_delivery_guards() {
+    // Ablation failure-mode guard: ensure purchase submission APIs remain pub
+    // from bilicomics::source and uncertain delivery states remain unresolved
+    // in the account journal rather than optimistically completing.
+    let _buy_ep = BiliClient::buy_episode;
+    let _buy_acct = BiliClient::buy_episode_for_account;
+    let _req_type: Option<PurchaseRequest> = None;
+
+    let account_rs = fs::read_to_string(repo_root().join("src/app/account.rs")).unwrap();
+    let unresolved = extract_brace_block(&account_rs, "fn unresolved(&self) -> bool");
+    for required_state in ["\"submitting\"", "\"unknown\"", "\"acknowledged\""] {
+        assert!(
+            unresolved.contains(required_state),
+            "PurchaseIntent::unresolved must preserve uncertain state {required_state}"
+        );
+    }
 }
