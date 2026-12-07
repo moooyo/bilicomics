@@ -15,10 +15,14 @@ use anyhow::{Context, Result, bail};
 use bilicomics::{
     app::{App, AppOptions, PreparedApp, PreparedAppMetadata},
     fonts::{Fonts, PreparedFont},
-    native_presentation::{NativeOutputMode, NativePortraitDirection, NativeResumePresentation},
+    native_presentation::{NativeOutputMode, NativePortraitCalibration, NativePortraitDirection},
     performance::startup_profile,
     platform::{self, DeviceProfile, Platform, RefreshReason},
-    power_events::{PowerAck, PowerEvent, SignalBridge},
+    power_events::{
+        LifecycleTick, ManagedDisplayBridge, ManagedLifecycleConfig, ManagedLifecycleController,
+        ManagedSleepHooks, PowerAck, PowerEvent, SignalBridge, SnapshotPortrait, SupervisorContext,
+        WakeSnapshotRecord,
+    },
     ui::{
         AccountModel, AppWindow, AuthModel, CatalogModel, DownloadModel, KindleTheme, PurchaseModel,
         ReaderModel, ShellModel, SleepScreenModel, Theme,
@@ -29,14 +33,12 @@ use serde::Deserialize;
 use slint::{ComponentHandle, Model};
 
 mod runtime_wakeup;
-mod sleep_cover_runtime;
 mod startup_admission;
 #[cfg(all(feature = "kindle", target_os = "linux"))]
 mod prepared_handoff;
 #[cfg(all(feature = "kindle", target_os = "linux"))]
 mod shelf_render_trace;
 use runtime_wakeup::{RuntimeWake, StartupContinuation, TraceMoment, trace_moment};
-use sleep_cover_runtime::{CoverProgress, SleepCoverRuntime};
 use startup_admission::{
     CoverPreparationGate, StartupAdmission, StartupLifetime, StartupUiTurn, complete_after_cover_admission,
 };
@@ -140,147 +142,276 @@ struct RuntimeControl {
     native_epdc_mode: Cell<Option<NativeOutputMode>>,
 }
 
-#[derive(Clone)]
-enum DisplayPower {
-    Desktop,
+enum AppDisplayBridge {
+    Desktop { parked: bool },
     #[cfg(all(feature = "kindle", target_os = "linux"))]
-    Kindle(slint_backend_kindle::DisplayLifecycleHandle),
+    Kindle(slint_backend_kindle::SlintDisplayBridge),
 }
 
-struct NativeResumeFramebuffer {
-    rotation: u32,
-    output_inverted: Option<bool>,
-    holding_direction: Option<NativePortraitDirection>,
-}
-
-impl DisplayPower {
+impl AppDisplayBridge {
     fn supports_sleep_cover(&self) -> bool {
         match self {
-            Self::Desktop => false,
+            Self::Desktop { .. } => false,
             #[cfg(all(feature = "kindle", target_os = "linux"))]
             Self::Kindle(_) => true,
         }
     }
+}
 
-    fn request_sleep_presentation(&self) -> Result<u64> {
+impl ManagedDisplayBridge for AppDisplayBridge {
+    fn request_sleep_presentation(&mut self) -> std::io::Result<u64> {
         match self {
-            Self::Desktop => bail!("The desktop display cannot acknowledge a physical sleep cover"),
+            Self::Desktop { .. } => Err(std::io::Error::other(
+                "desktop display does not support physical sleep cover",
+            )),
             #[cfg(all(feature = "kindle", target_os = "linux"))]
-            Self::Kindle(handle) => handle.request_sleep_presentation().map_err(Into::into),
+            Self::Kindle(bridge) => bridge.request_sleep_presentation(),
         }
     }
 
-    fn sleep_presentation_completed(&self, token: u64) -> Result<bool> {
+    fn sleep_presentation_completed(&mut self, token: u64) -> std::io::Result<bool> {
         match self {
-            Self::Desktop => {
+            Self::Desktop { .. } => {
                 let _ = token;
-                bail!("The desktop display cannot acknowledge a physical sleep cover")
+                Ok(false)
             }
             #[cfg(all(feature = "kindle", target_os = "linux"))]
-            Self::Kindle(handle) => handle.sleep_presentation_completed(token).map_err(Into::into),
+            Self::Kindle(bridge) => bridge.sleep_presentation_completed(token),
         }
     }
 
-    fn probe_native_resume_framebuffer(
-        &self,
-        framebuffer_scanout: bool,
-    ) -> Result<(u32, NativeResumeFramebuffer)> {
+    fn begin_pause(&mut self) -> std::io::Result<()> {
         match self {
-            Self::Desktop => {
-                let _ = framebuffer_scanout;
-                bail!("Native framebuffer observation requires the Kindle display backend")
+            Self::Desktop { parked } => {
+                *parked = true;
+                Ok(())
             }
             #[cfg(all(feature = "kindle", target_os = "linux"))]
-            Self::Kindle(handle) => {
-                let observation = handle.probe_native_framebuffer()?;
-                let holding_direction = if framebuffer_scanout {
-                    handle.probe_native_portrait_pose()?.map(|orientation| match orientation {
-                        slint_backend_kindle::NativePortraitOrientation::Up => NativePortraitDirection::Up,
-                        slint_backend_kindle::NativePortraitOrientation::Down => NativePortraitDirection::Down,
-                    })
-                } else {
-                    None
-                };
-                Ok((observation.rotation, NativeResumeFramebuffer {
-                    rotation: observation.rotation,
-                    output_inverted: Some(observation.inverted_gray8()),
-                    holding_direction,
-                }))
-            }
+            Self::Kindle(bridge) => bridge.begin_pause(),
         }
-    }
-    #[cfg(all(feature = "kindle", target_os = "linux"))]
-    fn set_native_portrait_direction(
-        &self,
-        direction: NativePortraitDirection,
-        raw_rotation: u32,
-        framebuffer_scanout: bool,
-    ) -> Result<()> {
-        self.set_native_portrait_presentation(direction, direction, raw_rotation, framebuffer_scanout)
     }
 
-    fn set_native_portrait_presentation(
-        &self,
-        holding_direction: NativePortraitDirection,
-        scanout_direction: NativePortraitDirection,
-        raw_rotation: u32,
-        framebuffer_scanout: bool,
-    ) -> Result<()> {
+    fn is_parked(&self) -> bool {
         match self {
-            Self::Desktop => {
-                let _ = (holding_direction, scanout_direction, raw_rotation, framebuffer_scanout);
+            Self::Desktop { parked } => *parked,
+            #[cfg(all(feature = "kindle", target_os = "linux"))]
+            Self::Kindle(bridge) => bridge.is_parked(),
+        }
+    }
+
+    fn apply_wake_snapshot(&mut self, snapshot: &WakeSnapshotRecord) -> std::io::Result<()> {
+        match self {
+            Self::Desktop { .. } => {
+                let _ = snapshot;
                 Ok(())
             }
             #[cfg(all(feature = "kindle", target_os = "linux"))]
-            Self::Kindle(handle) => {
-                let orientation = |direction| match direction {
-                    NativePortraitDirection::Up => {
-                        slint_backend_kindle::NativePortraitOrientation::Up
-                    }
-                    NativePortraitDirection::Down => {
-                        slint_backend_kindle::NativePortraitOrientation::Down
-                    }
-                };
-                let staged = if framebuffer_scanout {
-                    let observed = handle.probe_native_framebuffer()?;
-                    anyhow::ensure!(
-                        observed.rotation == raw_rotation,
-                        "Native framebuffer rotation changed before portrait calibration"
-                    );
-                    handle.set_native_framebuffer_portrait_calibration(
-                        orientation(holding_direction),
-                        orientation(scanout_direction),
-                        observed,
-                    )
-                } else {
-                    handle.set_native_portrait_orientation(orientation(scanout_direction))
-                };
-                staged.map_err(Into::into)
-            }
+            Self::Kindle(bridge) => bridge.apply_wake_snapshot(snapshot),
         }
     }
-    fn set_output_inverted(&self, inverted: bool) -> Result<()> {
+
+    fn resume(&mut self) -> std::io::Result<()> {
         match self {
-            Self::Desktop => {
-                let _ = inverted;
+            Self::Desktop { parked } => {
+                *parked = false;
                 Ok(())
             }
             #[cfg(all(feature = "kindle", target_os = "linux"))]
-            Self::Kindle(handle) => handle.set_output_inverted(inverted).map_err(Into::into),
+            Self::Kindle(bridge) => bridge.resume(),
         }
     }
-    fn suspend(&self) -> Result<()> {
-        match self {
-            Self::Desktop => Ok(()),
-            #[cfg(all(feature = "kindle", target_os = "linux"))]
-            Self::Kindle(handle) => handle.suspend().map_err(Into::into),
+}
+
+struct BilicomicsSleepHooks {
+    control: Rc<RuntimeControl>,
+    ui: slint::Weak<AppWindow>,
+    wake: RuntimeWake,
+    supports_cover: bool,
+    last_checkpoint_ok: bool,
+}
+
+impl ManagedSleepHooks for BilicomicsSleepHooks {
+    fn present_cover(&mut self) -> bool {
+        if !self.supports_cover {
+            return false;
+        }
+        self.control.suspended.set(true);
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<ShellModel>().set_suspended(true);
+        }
+        let app = self.control.application.borrow().clone();
+        let Some(app) = app else {
+            return false;
+        };
+        app.borrow_mut().begin_suspend_intent_gate();
+        if !app.borrow().sleep_cover_enabled() {
+            return false;
+        }
+        match app.borrow_mut().show_sleep_screen() {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("bilicomics: sleep cover unavailable; retaining native screensaver handoff: {error:#}");
+                app.borrow_mut().hide_sleep_screen();
+                false
+            }
         }
     }
-    fn resume(&self) -> Result<()> {
-        match self {
-            Self::Desktop => Ok(()),
-            #[cfg(all(feature = "kindle", target_os = "linux"))]
-            Self::Kindle(handle) => handle.resume().map_err(Into::into),
+
+    fn hide_cover(&mut self) {
+        if let Some(app) = self.control.application.borrow().clone() {
+            app.borrow_mut().hide_sleep_screen();
+        }
+    }
+
+    fn prepare_sleep(&mut self) -> std::io::Result<()> {
+        self.control.suspended.set(true);
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<ShellModel>().set_suspended(true);
+        }
+        if let Some(app) = self.control.application.borrow().clone() {
+            app.borrow_mut().begin_suspend_intent_gate();
+            match app.borrow_mut().suspend() {
+                Ok(()) => self.last_checkpoint_ok = true,
+                Err(error) => {
+                    self.last_checkpoint_ok = false;
+                    eprintln!("bilicomics: sleep checkpoint failed: {error:#}");
+                }
+            }
+        } else {
+            self.last_checkpoint_ok = true;
+        }
+        Ok(())
+    }
+
+    fn resume_after_sleep(&mut self) -> std::io::Result<()> {
+        self.control.suspended.set(false);
+        if let Some(app) = self.control.application.borrow().clone() {
+            match app.borrow_mut().resume() {
+                Ok(()) => self.last_checkpoint_ok = true,
+                Err(error) => {
+                    self.last_checkpoint_ok = false;
+                    eprintln!("bilicomics: resume preparation failed: {error:#}");
+                }
+            }
+        } else {
+            self.last_checkpoint_ok = true;
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<ShellModel>().set_suspended(false);
+        }
+        self.wake.request();
+        Ok(())
+    }
+}
+
+struct ManagedLifecycleRuntime {
+    controller: Option<ManagedLifecycleController>,
+    display: AppDisplayBridge,
+    hooks: BilicomicsSleepHooks,
+    control: Rc<RuntimeControl>,
+    ui: slint::Weak<AppWindow>,
+    trace_path: Option<PathBuf>,
+}
+
+impl ManagedLifecycleRuntime {
+    fn tick(&mut self) {
+        let pending = SignalBridge::take_pending();
+        if let Some(ctrl) = self.controller.as_mut() {
+            match ctrl.tick(pending, Instant::now(), &mut self.display, &mut self.hooks) {
+                Ok(LifecycleTick::Idle | LifecycleTick::ActiveTransition) => {}
+                Ok(LifecycleTick::Suspended { cover_presented }) => {
+                    if let (Some(path), Some(ui)) = (self.trace_path.as_deref(), self.ui.upgrade()) {
+                        let ack = if self.hooks.last_checkpoint_ok {
+                            PowerAck::saved().with_sleep_cover(cover_presented)
+                        } else {
+                            PowerAck::checkpoint_error()
+                        };
+                        let snapshot = self
+                            .control
+                            .application
+                            .borrow()
+                            .as_ref()
+                            .and_then(|app| app.borrow().reader_lifecycle_snapshot());
+                        if let Err(error) = append_power_trace(
+                            path,
+                            PowerEvent::Suspend,
+                            ack,
+                            &ui,
+                            snapshot,
+                            self.control.native_epdc_mode.get(),
+                            &[],
+                        ) {
+                            eprintln!("bilicomics: power trace could not be saved: {error:#}");
+                        }
+                    }
+                }
+                Ok(LifecycleTick::Resumed) => {
+                    if let (Some(path), Some(ui)) = (self.trace_path.as_deref(), self.ui.upgrade()) {
+                        let ack = if self.hooks.last_checkpoint_ok {
+                            PowerAck::saved()
+                        } else {
+                            PowerAck::checkpoint_error()
+                        };
+                        let snapshot = self
+                            .control
+                            .application
+                            .borrow()
+                            .as_ref()
+                            .and_then(|app| app.borrow().reader_lifecycle_snapshot());
+                        if let Err(error) = append_power_trace(
+                            path,
+                            PowerEvent::Resume,
+                            ack,
+                            &ui,
+                            snapshot,
+                            self.control.native_epdc_mode.get(),
+                            &[],
+                        ) {
+                            eprintln!("bilicomics: power trace could not be saved: {error:#}");
+                        }
+                    }
+                }
+                Ok(LifecycleTick::TerminateRequested) => {
+                    self.request_quit();
+                }
+                Err(error) => {
+                    eprintln!("bilicomics: managed lifecycle tick failed: {error:#}");
+                }
+            }
+        } else if pending.terminate {
+            self.request_quit();
+        }
+    }
+
+    fn request_quit(&mut self) {
+        self.hooks.hide_cover();
+        self.control.quitting.set(true);
+        if let Some(app) = self.control.application.borrow().clone() {
+            app.borrow_mut().request_quit();
+        }
+        if let (Some(path), Some(ui)) = (self.trace_path.as_deref(), self.ui.upgrade()) {
+            let snapshot = self
+                .control
+                .application
+                .borrow()
+                .as_ref()
+                .and_then(|app| app.borrow().reader_lifecycle_snapshot());
+            let _ = append_power_trace(
+                path,
+                PowerEvent::Quit,
+                PowerAck::saved(),
+                &ui,
+                snapshot,
+                self.control.native_epdc_mode.get(),
+                &[],
+            );
+        }
+        let _ = slint::quit_event_loop();
+    }
+
+    fn write_ordinary_exit(&self) {
+        if let Some(ctrl) = self.controller.as_ref() {
+            let _ = ctrl.context().write_ordinary_exit();
         }
     }
 }
@@ -530,30 +661,31 @@ fn run(arguments: Arguments) -> Result<()> {
         .clone()
         .map(Ok)
         .unwrap_or_else(default_data_dir)?;
-    let mut signals = SignalBridge::install().context("Install lifecycle signal delivery")?;
-    let native_presentation = if arguments.kindle {
-        Some(
-            signals
-                .native_presentation_context()
-                .context("Native output requires an owned launcher mode snapshot")?,
-        )
-    } else {
-        None
-    };
-    let native_context = startup_profile::span("native_context");
-    let startup_native_mode = native_presentation
-        .as_ref()
-        .map(|context| context.startup_mode())
-        .transpose()
-        .context("Read the native startup output mode before acquiring display or input")?;
-    if let Some(context) = native_presentation.as_ref() {
-        context
-            .startup_portrait_calibration()
-            .context("Require a protected startup portrait calibration before native I/O")?;
+    SignalBridge::install(None).context("Install lifecycle signal delivery")?;
+    let sup_ctx = SupervisorContext::from_env().context("Attach to supervisor context")?;
+    if arguments.kindle && sup_ctx.is_none() {
+        bail!("Native output requires an owned supervisor context");
     }
+    if let Some(ctx) = sup_ctx.as_ref()
+        && ctx.wait_display_ready_enabled()
+    {
+        ctx.wait_for_display_ready(Duration::from_secs(5))
+            .context("Wait for supervisor display-ready signal")?;
+    }
+    let native_context = startup_profile::span("native_context");
+    let startup_snapshot = sup_ctx
+        .as_ref()
+        .map(|ctx| ctx.read_native_snapshot())
+        .transpose()
+        .context("Read the native startup snapshot before acquiring display or input")?
+        .flatten();
+    let startup_native_mode = startup_snapshot
+        .as_ref()
+        .and_then(|snap| snap.epdc.to_output_mode());
     let platform = Arc::new(Platform::new(arguments.device, arguments.kindle)?);
     startup_profile::finish(native_context, "ok");
     let backend_setup = startup_profile::span("backend_setup");
+    #[cfg(all(feature = "kindle", target_os = "linux"))]
     let framebuffer_portrait = platform.uses_calibrated_framebuffer_portrait();
     if arguments.kindle {
         bilicomics::performance::startup("backend_install_begin", &());
@@ -616,35 +748,60 @@ fn run(arguments: Arguments) -> Result<()> {
         }
     }
     #[cfg(all(feature = "kindle", target_os = "linux"))]
+    let mut baseline_calibration: Option<NativePortraitCalibration> = None;
+    #[cfg(all(feature = "kindle", target_os = "linux"))]
     let startup_native_mode = if let Some(backend) = native_backend.as_ref() {
         let lifecycle = backend.lifecycle_handle();
-        let context = native_presentation
-            .as_ref()
-            .context("Native presentation context is unavailable")?;
-        let observed = context
-            .observe_startup_portrait(|| {
-                let framebuffer = lifecycle.probe_native_framebuffer()?;
-                Ok((framebuffer.rotation, framebuffer))
-            })
-            .context("Match the pre-takeover portrait calibration to the current framebuffer")?;
-        let framebuffer_mode = Some(observed.framebuffer.inverted_gray8());
-        context
-            .publish_framebuffer_capability(framebuffer_mode.is_some())
-            .context("Publish the native output observation capability")?;
-        let supervised_mode = match observed.presentation {
-            NativeResumePresentation::Observed(mode) => Some(mode),
-            NativeResumePresentation::FramebufferProbe => None,
-        };
-        let mode = framebuffer_mode
-            .map(native_mode_from_inversion)
-            .or(supervised_mode)
-            .context("Native startup output mode is unavailable")?;
-        DisplayPower::Kindle(lifecycle.clone())
-            .set_native_portrait_direction(observed.direction, observed.framebuffer.rotation, framebuffer_portrait)
-            .context("Stage the trusted native startup portrait direction")?;
+        SignalBridge::set_wakeup_fd(Some(lifecycle.signal_wakeup_fd()));
+        let framebuffer = lifecycle
+            .probe_native_framebuffer()
+            .context("Probe native framebuffer before initial I/O")?;
+        let fb_mode = native_mode_from_inversion(framebuffer.inverted_gray8());
+        if let Some(snap) = startup_snapshot.as_ref() {
+            let (dir, cal) = match snap.portrait {
+                SnapshotPortrait::Direction(d) => {
+                    let c = NativePortraitCalibration {
+                        baseline_direction: Some(d),
+                        baseline_rotation: snap.fb_rotate,
+                    };
+                    (c.resolve_direction(framebuffer.rotation).unwrap_or(d), Some(c))
+                }
+                SnapshotPortrait::Fixed => (
+                    NativePortraitDirection::Up,
+                    Some(NativePortraitCalibration {
+                        baseline_direction: None,
+                        baseline_rotation: snap.fb_rotate,
+                    }),
+                ),
+                SnapshotPortrait::Calibrated | SnapshotPortrait::None => {
+                    (NativePortraitDirection::Up, None)
+                }
+            };
+            baseline_calibration = cal;
+            let backend_dir = match dir {
+                NativePortraitDirection::Up => slint_backend_kindle::NativePortraitOrientation::Up,
+                NativePortraitDirection::Down => {
+                    slint_backend_kindle::NativePortraitOrientation::Down
+                }
+            };
+            if framebuffer_portrait {
+                lifecycle
+                    .set_native_framebuffer_portrait_calibration(backend_dir, backend_dir, framebuffer)
+                    .context("Stage native startup framebuffer portrait calibration")?;
+            } else {
+                lifecycle
+                    .set_native_portrait_orientation(backend_dir)
+                    .context("Stage native startup portrait orientation")?;
+            }
+        }
+        let mode = startup_native_mode.unwrap_or(fb_mode);
         lifecycle
-            .set_output_inverted(mode.inverted())
+            .set_output_inverted(mode.is_inverted())
             .context("Configure native startup output compensation")?;
+        if let Some(ctx) = sup_ctx.as_ref() {
+            ctx.publish_lifecycle_ready(true)
+                .context("Publish unified lifecycle readiness")?;
+        }
         platform.set_refresh_sink(Arc::new(platform::KindleRefreshSink::new(
             backend.refresh_handle(),
         )))?;
@@ -653,8 +810,15 @@ fn run(arguments: Arguments) -> Result<()> {
         )))?;
         Some(mode)
     } else {
+        if let Some(ctx) = sup_ctx.as_ref() {
+            let _ = ctx.publish_lifecycle_ready(false);
+        }
         startup_native_mode
     };
+    #[cfg(not(all(feature = "kindle", target_os = "linux")))]
+    if let Some(ctx) = sup_ctx.as_ref() {
+        let _ = ctx.publish_lifecycle_ready(false);
+    }
     if !arguments.kindle {
         #[cfg(feature = "desktop")]
         slint::BackendSelector::new()
@@ -714,12 +878,17 @@ fn run(arguments: Arguments) -> Result<()> {
         ui.window()
             .set_size(slint::LogicalSize::new(width as f32, height as f32));
     }
-    let display_power = DisplayPower::Desktop;
+    let display_bridge = AppDisplayBridge::Desktop { parked: false };
     #[cfg(all(feature = "kindle", target_os = "linux"))]
-    let display_power = native_backend
+    let display_bridge = native_backend
         .as_ref()
-        .map(|backend| DisplayPower::Kindle(backend.lifecycle_handle()))
-        .unwrap_or(display_power);
+        .map(|backend| {
+            AppDisplayBridge::Kindle(slint_backend_kindle::SlintDisplayBridge::new(
+                backend.lifecycle_handle(),
+                baseline_calibration,
+            ))
+        })
+        .unwrap_or(display_bridge);
 
     let control = Rc::new(RuntimeControl::default());
     control.native_epdc_mode.set(startup_native_mode);
@@ -730,116 +899,31 @@ fn run(arguments: Arguments) -> Result<()> {
             let _ = slint::quit_event_loop();
         }
     });
-    let power_control = control.clone();
-    let power_ui = ui.as_weak();
-    let power_wake = wake.clone();
-    let trace_path = arguments.lifecycle_trace.clone();
-    let sleep_cover_context = signals.sleep_cover_context();
-    let mut sleep_cover = SleepCoverRuntime::default();
-    signals.start(move |event| {
-        // Release the application borrow before native pointer cancellation can
-        // emit widget callbacks. Their application intent gate is already set.
-        let application = power_control.application.borrow().clone();
-        let Some(ui) = power_ui.upgrade() else { return Ok(PowerAck::saved()); };
-        let mut resume_stages = Vec::new();
-        let acknowledgement = match event {
-            PowerEvent::Suspend => {
-                power_control.suspended.set(true);
-                ui.global::<ShellModel>().set_suspended(true);
-                if let Some(app) = &application { app.borrow_mut().begin_suspend_intent_gate(); }
-                let requested_cover = if display_power.supports_sleep_cover()
-                    && application.as_ref().is_some_and(|app| app.borrow().sleep_cover_enabled())
-                {
-                    sleep_cover_context.as_ref().map(|context| context.requested()).transpose()
-                } else {
-                    Ok(None)
-                };
-                let progress = match requested_cover {
-                    Ok(request) => sleep_cover.poll(request.flatten(), Instant::now(), || {
-                        application.as_ref().context("The sleep application is unavailable")?
-                            .borrow_mut().show_sleep_screen()?;
-                        display_power.request_sleep_presentation()
-                    }, |token| display_power.sleep_presentation_completed(token)),
-                    Err(error) => Err(error),
-                };
-                let cover_presented = match progress {
-                    Ok(CoverProgress::Pending) => return Ok(PowerAck::deferred()),
-                    Ok(CoverProgress::Presented(elapsed)) => {
-                        eprintln!("bilicomics: sleep cover presented {} ms after application sleep handling began", elapsed.as_millis());
-                        true
-                    }
-                    Ok(CoverProgress::Stock) => {
-                        if let Some(app) = &application { app.borrow_mut().hide_sleep_screen(); }
-                        false
-                    }
-                    Err(error) => {
-                        eprintln!("bilicomics: sleep cover unavailable; retaining native screensaver handoff: {error:#}");
-                        sleep_cover.cancel();
-                        if let Some(app) = &application { app.borrow_mut().hide_sleep_screen(); }
-                        false
-                    }
-                };
-                display_power.suspend().context("Release native input and display for screensaver")?;
-                let checkpoint = application.as_ref().map(|app| app.borrow_mut().suspend()).transpose();
-                if let Err(error) = &checkpoint { eprintln!("bilicomics: sleep checkpoint failed: {error:#}"); }
-                let ack = if checkpoint.is_ok() { PowerAck::saved() } else { PowerAck::checkpoint_error() };
-                ack.with_sleep_cover(cover_presented)
-            }
-            PowerEvent::Resume => {
-                capture_resume_stage(&mut resume_stages, trace_path.is_some(), "callback_received");
-                sleep_cover.cancel();
-                if let Some(app) = &application { app.borrow_mut().hide_sleep_screen(); }
-                if let Some(context) = native_presentation.as_ref() {
-                    power_control.native_epdc_mode.set(None);
-                    let observed = context.observe_resume_portrait(|| display_power.probe_native_resume_framebuffer(framebuffer_portrait))
-                        .context("Resolve the current portrait resume from a fresh framebuffer observation")?;
-                    let mode = match observed.presentation {
-                        NativeResumePresentation::Observed(mode) => mode,
-                        NativeResumePresentation::FramebufferProbe => {
-                            let inverted = observed.framebuffer.output_inverted
-                                .context("The previously advertised kernel output observation is no longer supported")?;
-                            native_mode_from_inversion(inverted)
-                        }
-                    };
-                    let holding = observed.framebuffer.holding_direction.unwrap_or(observed.direction);
-                    display_power.set_native_portrait_presentation(holding, observed.direction, observed.framebuffer.rotation, framebuffer_portrait)
-                        .context("Stage native portrait direction before reacquiring input")?;
-                    capture_native_portrait_stage(&mut resume_stages, trace_path.is_some(),
-                        holding, observed.direction, observed.framebuffer.holding_direction.is_some());
-                    display_power.set_output_inverted(mode.inverted())
-                        .context("Configure native resume output compensation before reacquiring input")?;
-                    power_control.native_epdc_mode.set(Some(mode));
-                }
-                capture_resume_stage(&mut resume_stages, trace_path.is_some(), "output_mode_ready");
-                display_power.resume().context("Reacquire native display and input")?;
-                capture_resume_stage(&mut resume_stages, trace_path.is_some(), "display_resumed");
-                power_control.suspended.set(false);
-                let restored = application.as_ref().map(|app| app.borrow_mut().resume()).transpose();
-                capture_resume_stage(&mut resume_stages, trace_path.is_some(), "application_work_done");
-                ui.global::<ShellModel>().set_suspended(false);
-                power_wake.request();
-                if let Err(error) = &restored { eprintln!("bilicomics: resume preparation failed: {error:#}"); }
-                if restored.is_ok() { PowerAck::saved() } else { PowerAck::checkpoint_error() }
-            }
-            PowerEvent::Quit => {
-                sleep_cover.cancel();
-                if let Some(app) = &application { app.borrow_mut().hide_sleep_screen(); }
-                power_control.quitting.set(true);
-                if let Some(app) = &application { app.borrow_mut().request_quit(); }
-                let _ = slint::quit_event_loop();
-                PowerAck::saved()
-            }
-        };
-        if let Some(path) = trace_path.as_deref() {
-            let snapshot = application.as_ref().and_then(|app| app.borrow().reader_lifecycle_snapshot());
-            if let Err(error) = append_power_trace(path, event, acknowledgement, &ui, snapshot,
-                power_control.native_epdc_mode.get(), &resume_stages) {
-                eprintln!("bilicomics: power trace could not be saved: {error:#}");
-            }
-        }
-        Ok(acknowledgement)
-    })?;
-    if signals.quit_requested() || control.quitting.get() {
+    let supports_cover = display_bridge.supports_sleep_cover();
+    let lifecycle_runtime = Rc::new(RefCell::new(ManagedLifecycleRuntime {
+        controller: sup_ctx
+            .map(|ctx| ManagedLifecycleController::new(ctx, ManagedLifecycleConfig::default())),
+        display: display_bridge,
+        hooks: BilicomicsSleepHooks {
+            control: control.clone(),
+            ui: ui.as_weak(),
+            wake: wake.clone(),
+            supports_cover,
+            last_checkpoint_ok: true,
+        },
+        control: control.clone(),
+        ui: ui.as_weak(),
+        trace_path: arguments.lifecycle_trace.clone(),
+    }));
+    #[cfg(all(feature = "kindle", target_os = "linux"))]
+    if let Some(backend) = native_backend.as_ref() {
+        let cb_runtime = lifecycle_runtime.clone();
+        backend.set_control_callback(move || {
+            cb_runtime.borrow_mut().tick();
+        });
+    }
+    lifecycle_runtime.borrow_mut().tick();
+    if control.quitting.get() {
         return Ok(());
     }
 
@@ -1226,10 +1310,10 @@ fn run(arguments: Arguments) -> Result<()> {
         backend.lifecycle_handle().enable_fast_initial_startup_du();
     }
 
+    let driver_lifecycle = lifecycle_runtime.clone();
     let driver = Rc::new(RefCell::new(move |source: &'static str| {
-            // A pending cover must reach its checked full-frame completion
-            // before the suspended gate skips ordinary application work.
-            SignalBridge::poll_pending();
+            // Advance unified managed-sleep / signal handling on every UI turn.
+            driver_lifecycle.borrow_mut().tick();
             if performance_first_driver {
                 performance_first_driver = false;
                 if bilicomics::performance::enabled() {
@@ -1680,7 +1764,8 @@ fn run(arguments: Arguments) -> Result<()> {
     timer.stop();
     ui.on_runtime_wakeup(|| {});
     control.quitting.set(true);
-    signals.retire();
+    SignalBridge::set_wakeup_fd(None);
+    lifecycle_runtime.borrow().write_ordinary_exit();
     startup_lifetime.stop();
     let application = control.application.borrow().clone();
     let shutdown = application
@@ -1712,7 +1797,6 @@ fn run(arguments: Arguments) -> Result<()> {
         .map(|app| app.borrow_mut().flush_observed_receipts())
         .transpose();
     drop(application);
-    drop(signals);
     loop_result?;
     shutdown?;
     final_receipts?;
@@ -2087,7 +2171,7 @@ fn startup_frame_path(path: &Path, index: usize) -> PathBuf {
 }
 
 fn native_mode_name(mode: Option<NativeOutputMode>) -> Option<&'static str> {
-    mode.map(|mode| if mode.inverted() { "Y8INV" } else { "Y8" })
+    mode.map(|mode| if mode.is_inverted() { "Y8INV" } else { "Y8" })
 }
 
 fn capture_startup_frame(
@@ -2112,43 +2196,12 @@ fn capture_startup_frame(
     Ok(())
 }
 
+#[cfg(all(feature = "kindle", target_os = "linux"))]
 fn native_mode_from_inversion(inverted: bool) -> NativeOutputMode {
     if inverted {
         NativeOutputMode::Y8Inv
     } else {
         NativeOutputMode::Y8
-    }
-}
-
-fn capture_resume_stage(stages: &mut Vec<serde_json::Value>, enabled: bool, stage: &str) {
-    if !enabled {
-        return;
-    }
-    let uptime = fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|value| value.split_whitespace().next().map(str::to_owned));
-    stages.push(serde_json::json!({"stage": stage, "uptime_seconds": uptime}));
-}
-
-fn capture_native_portrait_stage(
-    stages: &mut Vec<serde_json::Value>,
-    enabled: bool,
-    holding: NativePortraitDirection,
-    scanout: NativePortraitDirection,
-    independent_pose: bool,
-) {
-    if !enabled {
-        return;
-    }
-    capture_resume_stage(stages, true, "portrait_direction_ready");
-    let direction_name = |direction| match direction {
-        NativePortraitDirection::Up => "U",
-        NativePortraitDirection::Down => "D",
-    };
-    if let Some(record) = stages.last_mut().and_then(serde_json::Value::as_object_mut) {
-        record.insert("holding_direction".into(), direction_name(holding).into());
-        record.insert("scanout_direction".into(), direction_name(scanout).into());
-        record.insert("pose_source".into(), if independent_pose { "evdev-native-portrait" } else { "framebuffer-calibration" }.into());
     }
 }
 
