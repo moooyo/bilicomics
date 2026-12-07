@@ -78,7 +78,7 @@ NOTICE_DIRS = {
     "fonts": "assets/fonts",
     "pinyin": "assets/pinyin",
     "jpeg": "third_party/kindle-dev-kit/vendor/zune-jpeg",
-    "image-triangle": "vendor/image-triangle-reference-0.25.10",
+    "image-triangle": "third_party/kindle-dev-kit/vendor/image-triangle-reference-0.25.10",
     "spatial-dither": SPATIAL_DITHER_REFERENCE,
     "aidoku-startup": STARTUP_REFERENCE,
     "aidoku-startup-sequence": STARTUP_SEQUENCE_REFERENCE,

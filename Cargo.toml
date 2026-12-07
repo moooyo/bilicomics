@@ -49,7 +49,10 @@ gif = "=0.14.2"
 image-webp = { path = "third_party/kindle-dev-kit/vendor/image-webp" }
 png = { path = "third_party/kindle-dev-kit/vendor/png" }
 zune-jpeg = { path = "third_party/kindle-dev-kit/vendor/zune-jpeg" }
+i-slint-core = { path = "third_party/kindle-dev-kit/vendor/i-slint-core" }
 i-slint-renderer-software = { path = "third_party/kindle-dev-kit/vendor/i-slint-renderer-software" }
+swash = { path = "third_party/kindle-dev-kit/vendor/swash" }
+zeno = { path = "third_party/kindle-dev-kit/vendor/zeno" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 slint-backend-kindle = { path = "third_party/kindle-dev-kit/crates/slint-backend-kindle", optional = true }
