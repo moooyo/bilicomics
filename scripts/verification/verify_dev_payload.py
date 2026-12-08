@@ -104,8 +104,6 @@ def source_file(root, relative):
 
 
 def selected_source(app_root, release_dir, name):
-    if name == PROFILE:
-        return None  # The official staging script generates this template.
     if name in EXTERNAL_FONT_FILES:
         return source_file(app_root, f"assets/fonts/{Path(name).name}.gz")
     if name in EXTERNAL_DEMO_FILES:
