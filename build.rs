@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, env, fs, io::{Read, Write}, path::PathBuf};
 
 use kindle_fonts::build_support::{format_unicode_ranges_const, write_if_changed};
+use kindle_fonts::otf::repack_otf_for_fast_startup;
 
 #[path = "src/source/native_build.rs"]
 mod native_build;
@@ -32,6 +33,8 @@ fn prepare_startup_subsets(output: &std::path::Path) {
             .expect("Expand a startup subset font at build time");
         assert!(bytes.len() as u64 <= MAX_BUNDLED_FONT_BYTES,
             "Startup subset font exceeds limit: {name}");
+        let bytes = repack_otf_for_fast_startup(&bytes)
+            .unwrap_or_else(|error| panic!("Repack startup subset font {name}: {error}"));
         write_if_changed(&directory.join(name), &bytes)
             .expect("Write generated startup subset font");
     }

@@ -1,7 +1,19 @@
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
-import { KindleDashedRule, KindleDashedOutline } from "@kindle-ui/base/index.slint";
-import { KindleBottomNav, KindlePageBar, KindleSwipeArea, KindleWaitingIndicator } from "@kindle-ui/shell/index.slint";
+import {
+    KindleActionButton,
+    KindleDashedOutline,
+    KindleDashedRule,
+    KindleIconButton,
+    KindleStatusBar,
+} from "@kindle-ui/base/index.slint";
+import {
+    KindleBottomNav,
+    KindleChoiceTile,
+    KindlePageBar,
+    KindleSwipeArea,
+    KindleWaitingIndicator,
+} from "@kindle-ui/shell/index.slint";
 
 export component Icon inherits Image {
     in property <string> kind;
@@ -78,60 +90,14 @@ export component SwipeTouchArea inherits KindleSwipeArea {
     swiped-right => { root.swiped(-1); }
 }
 
-export component ActionButton inherits Rectangle {
-    in property <string> text;
-    in property <bool> primary: false;
-    in property <bool> quiet: false;
-    in property <bool> enabled: true;
-    in property <bool> selected: false;
-    in property <length> text-size: Theme.label-size;
+export component ActionButton inherits KindleActionButton {
     in property <int> text-weight: 500;
     in property <string> label: root.text;
-    callback clicked();
-    property <bool> inverted: root.enabled && (root.primary || root.selected || touch.pressed);
+    accessible-name: root.label;
+    text-size: Theme.label-size;
+    dashed-disabled: true;
     min-width: Theme.touch-size;
-    preferred-width: max(Theme.touch-size, caption.preferred-width + 44px);
     height: Theme.button-height;
-    border-width: root.quiet || !root.enabled ? 0px : 2px;
-    border-color: Theme.ink;
-    background: root.inverted ? Theme.ink : Theme.paper;
-    forward-focus: keyboard;
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if root.enabled { root.clicked(); } }
-    if !root.quiet && !root.enabled: DashedOutline { stroke: 2px; stroke-color: Theme.secondary; }
-    caption := Text {
-        text: root.text;
-        color: !root.enabled ? Theme.muted : root.inverted ? Theme.paper : Theme.ink;
-        font-family: Theme.ui-font;
-        font-size: root.text-size;
-        font-weight: root.text-weight;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        overflow: elide;
-    }
-    if keyboard.has-focus && root.enabled: Rectangle {
-        x: 6px; y: 6px; width: parent.width - 12px; height: parent.height - 12px;
-        border-width: 2px; border-color: root.inverted ? Theme.paper : Theme.ink; background: transparent;
-    }
-    touch := TouchArea {
-        x: 0px; y: min(0px, (root.height - Theme.touch-size) / 2);
-        width: parent.width; height: max(root.height, Theme.touch-size);
-        enabled: root.enabled;
-        pointer-event(event) => {
-            if event.kind == PointerEventKind.down { Theme.refresh("press"); }
-            else if event.kind == PointerEventKind.up { Theme.refresh("release"); }
-        }
-        clicked => { root.clicked(); }
-    }
-    keyboard := FocusScope {
-        x: 0px; width: 0px; enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == " " || event.text == "\n" { root.clicked(); return accept; }
-            return reject;
-        }
-    }
 }
 
 export component WaitingIndicator inherits KindleWaitingIndicator {
@@ -147,17 +113,27 @@ export component ChoiceTile inherits Rectangle {
     in property <bool> selected: false;
     callback clicked();
     property <length> marker-size: Theme.scribe ? 30px : 26px;
-    background: Theme.paper;
-    border-width: !root.enabled ? 0px : root.selected ? 4px : 2px;
-    border-color: Theme.ink;
     forward-focus: keyboard;
     accessible-role: button;
     accessible-enabled: root.enabled;
     accessible-checkable: true;
     accessible-checked: root.selected;
     accessible-action-default => { if root.enabled { root.clicked(); } }
+    KindleChoiceTile {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        selected: root.selected;
+        custom-content: true;
+        background: Theme.paper;
+        border-width: !root.enabled ? 0px : root.selected ? 4px : 2px;
+        border-color: Theme.ink;
+        clicked => { root.clicked(); }
+        @children
+    }
     if !root.enabled: DashedOutline { stroke: 2px; stroke-color: Theme.secondary; }
-    @children
     if root.selected && root.enabled: Rectangle {
         x: parent.width - root.marker-size; y: 0px;
         width: root.marker-size; height: root.marker-size;
@@ -168,14 +144,6 @@ export component ChoiceTile inherits Rectangle {
         x: 7px; y: 7px; width: parent.width - 14px; height: parent.height - 14px;
         border-width: 1px; border-color: Theme.ink;
     }
-    TouchArea {
-        enabled: root.enabled;
-        pointer-event(event) => {
-            if event.kind == PointerEventKind.down { Theme.refresh("press"); }
-            else if event.kind == PointerEventKind.up { Theme.refresh("release"); }
-        }
-        clicked => { root.clicked(); }
-    }
     keyboard := FocusScope {
         x: 0px; y: 0px; width: 0px; height: 0px; enabled: root.enabled;
         key-pressed(event) => {
@@ -185,72 +153,16 @@ export component ChoiceTile inherits Rectangle {
     }
 }
 
-export component IconButton inherits Rectangle {
-    in property <string> icon;
-    in property <string> text;
-    in property <string> label: root.text;
-    in property <bool> enabled: true;
-    in property <bool> selected: false;
-    in property <length> icon-size: Theme.scribe ? 28px : 24px;
+export component IconButton inherits KindleIconButton {
     in property <length> text-size: Theme.body-size;
     in property <string> feedback-down: "press";
     in property <string> feedback-up: "release";
-    callback clicked();
-    property <bool> inverted: root.enabled && (root.selected || touch.pressed);
-    preferred-width: root.text == "" ? Theme.touch-size : max(Theme.touch-size, caption.preferred-width + root.icon-size + 24px);
-    width: root.preferred-width;
+    property <image> empty-icon;
+    icon-size: Theme.scribe ? 28px : 24px;
+    icon-source: root.icon == "locate" ? @image-url("../assets/icons/locate.svg") : root.empty-icon;
+    selected-fill: true;
     height: Theme.touch-size;
-    background: root.inverted ? Theme.ink : Theme.paper;
     horizontal-stretch: 0;
-    forward-focus: keyboard;
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if root.enabled { root.clicked(); } }
-    HorizontalLayout {
-        x: 0px; y: 0px; width: root.width; height: root.height;
-        padding-left: root.text == "" ? 0px : 10px;
-        padding-right: root.text == "" ? 0px : 10px;
-        spacing: root.text == "" ? 0px : 4px;
-        alignment: center;
-        Rectangle {
-            width: root.icon-size; height: parent.height;
-            Icon {
-                x: 0px; y: (parent.height - self.height) / 2;
-                width: parent.width; height: self.width;
-                kind: root.icon; inverted: root.inverted; enabled: root.enabled;
-            }
-        }
-        caption := Text {
-            text: root.text;
-            max-width: root.text == "" ? 0px : 100000px;
-            font-family: Theme.ui-font;
-            font-size: root.text-size;
-            font-weight: 500;
-            color: !root.enabled ? Theme.muted : root.inverted ? Theme.paper : Theme.ink;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-    }
-    if keyboard.has-focus && root.enabled: Rectangle {
-        x: 4px; y: 4px; width: parent.width - 8px; height: parent.height - 8px;
-        border-width: 2px; border-color: root.inverted ? Theme.paper : Theme.ink; background: transparent;
-    }
-    touch := TouchArea {
-        enabled: root.enabled;
-        pointer-event(event) => {
-            if event.kind == PointerEventKind.down { Theme.refresh(root.feedback-down); }
-            else if event.kind == PointerEventKind.up { Theme.refresh(root.feedback-up); }
-        }
-        clicked => { root.clicked(); }
-    }
-    keyboard := FocusScope {
-        x: 0px; width: 0px; enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == " " || event.text == "\n" { root.clicked(); return accept; }
-            return reject;
-        }
-    }
 }
 
 export component NavigationButton inherits Rectangle {
@@ -418,52 +330,13 @@ export component BookCover inherits Rectangle {
     }
 }
 
-export component StatusBar inherits Rectangle {
-    in property <string> clock;
-    in property <string> network;
-    in property <string> battery;
+export component StatusBar inherits KindleStatusBar {
     in property <bool> online: false;
-    in property <length> edge: Theme.scribe ? Theme.margin : 16px;
+    show-icons: true;
+    wifi-connected: root.online;
+    notice: !root.online ? root.network : "";
+    edge: Theme.scribe ? Theme.margin : 16px;
     height: Theme.status-height;
-    HorizontalLayout {
-        x: 0px; y: 0px; width: root.width; height: root.height;
-        padding-left: root.edge;
-        padding-right: root.edge;
-        spacing: Theme.scribe ? 12px : 10px;
-        Text { text: root.clock; font-family: Theme.ui-font; font-size: Theme.minimum-size; color: Theme.ink; vertical-alignment: center; }
-        Rectangle { horizontal-stretch: 1; }
-        if !root.online && root.network != "": Rectangle {
-            width: network-label.preferred-width + (Theme.scribe ? 14px : 12px);
-            height: parent.height;
-            Rectangle {
-                x: 0px; y: (parent.height - self.height) / 2;
-                width: parent.width; height: min(parent.height - 2px, network-label.preferred-height + 2px);
-                border-width: 1.5px; border-color: Theme.ink; background: Theme.paper;
-                network-label := Text {
-                    x: Theme.scribe ? 7px : 6px; y: 0px;
-                    width: parent.width - (Theme.scribe ? 14px : 12px); height: parent.height;
-                    text: root.network; font-family: Theme.ui-font; font-size: Theme.minimum-size;
-                    color: Theme.ink; vertical-alignment: center;
-                }
-            }
-        }
-        if root.online: Rectangle {
-            width: Theme.scribe ? 18px : 16px; height: parent.height;
-            Icon {
-                x: 0px; y: (parent.height - self.height) / 2;
-                kind: "wifi"; width: parent.width; height: self.width;
-                accessible-label: root.network;
-            }
-        }
-        Rectangle {
-            width: Theme.scribe ? 28px : 24px; height: parent.height;
-            Icon {
-                x: 0px; y: (parent.height - self.height) / 2;
-                kind: "battery"; width: parent.width; height: Theme.scribe ? 16px : 14px;
-            }
-        }
-        Text { text: root.battery; font-family: Theme.ui-font; font-size: Theme.minimum-size; color: Theme.ink; vertical-alignment: center; }
-    }
 }
 
 export component BottomNav inherits Rectangle {
