@@ -2,8 +2,11 @@
 //! zero-Slint native E-ink manga client (`bilicomics`).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use kindle_eink_ui::{FrontlightControl, SurfaceGeometry};
 use kindle_hw::frontlight::LightCapabilities;
@@ -190,6 +193,42 @@ pub struct CoreState {
     pub surface_geom: SurfaceGeometry,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DemoAssetIndex {
+    account_name: String,
+    cover_paths: BTreeMap<String, PathBuf>,
+    episode_pages: BTreeMap<String, Vec<PathBuf>>,
+}
+
+fn load_cached_demo_index(demo_dir: &Path) -> Option<DemoAssetIndex> {
+    let raw = fs::read(demo_dir.join("demo-index.json")).ok()?;
+    let index: DemoAssetIndex = serde_json::from_slice(&raw).ok()?;
+    if index.cover_paths.is_empty() && index.episode_pages.is_empty() {
+        return None;
+    }
+    if let Some(first_cover) = index.cover_paths.values().next()
+        && !first_cover.is_file()
+    {
+        return None;
+    }
+    if let Some(first_page) = index.episode_pages.values().flatten().next()
+        && !first_page.is_file()
+    {
+        return None;
+    }
+    Some(index)
+}
+
+fn save_cached_demo_index(demo_dir: &Path, index: &DemoAssetIndex) {
+    if let Ok(bytes) = serde_json::to_vec(index) {
+        let target = demo_dir.join("demo-index.json");
+        let tmp = demo_dir.join("demo-index.json.tmp");
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, &target);
+        }
+    }
+}
+
 impl CoreState {
     pub fn load(config: AppConfig, surface_geom: SurfaceGeometry) -> Self {
         let account_id = if config.demo {
@@ -218,7 +257,27 @@ impl CoreState {
 
         if config.demo {
             let demo_dir = config.data_dir.join("demo");
-            if let Ok(loaded) = demo::load(&demo_dir) {
+            let existing_comics = store
+                .as_ref()
+                .and_then(|st| st.load_comics(&account_id).ok())
+                .unwrap_or_default();
+            if !existing_comics.is_empty()
+                && let Some(cached) = load_cached_demo_index(&demo_dir)
+            {
+                // Idempotent fast path: demo DB and materialized assets are
+                // already seeded — skip PNG SHA-256 verification and SQLite writes.
+                account_name = cached.account_name;
+                comics = existing_comics;
+                cover_paths = cached.cover_paths;
+                episode_pages = cached.episode_pages;
+                if let Some(st) = store.as_ref() {
+                    for comic in &comics {
+                        if let Ok(Some(detail)) = st.load_detail(&account_id, &comic.id) {
+                            details.insert(comic.id.clone(), detail);
+                        }
+                    }
+                }
+            } else if let Ok(loaded) = demo::load(&demo_dir) {
                 account_name = loaded.account_name;
                 comics = loaded.comics;
                 for detail in loaded.details {
@@ -232,6 +291,14 @@ impl CoreState {
                         let _ = st.save_detail(&account_id, detail);
                     }
                 }
+                save_cached_demo_index(
+                    &demo_dir,
+                    &DemoAssetIndex {
+                        account_name: account_name.clone(),
+                        cover_paths: cover_paths.clone(),
+                        episode_pages: episode_pages.clone(),
+                    },
+                );
             } else {
                 // Fallback synthetic catalog if demo assets dir is unavailable.
                 let (fallback_comics, fallback_details) = build_builtin_offline_catalog();
