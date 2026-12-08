@@ -536,18 +536,11 @@ static int run_detached(struct launcher *st) {
     if (st->cache_dir[0] &&
         join_path(cached_exe, st->cache_dir, "bilicomics") &&
         join_path(hot_path, st->cache_dir, "hot-pages.v1")) {
-        prefetch_plan.ioprio = KINDLE_HP_IOPRIO_BE4;
+        prefetch_plan.ioprio = KINDLE_HP_IOPRIO_RT0;
         prefetch_plan.filter_non_resident = true;
-        prefetch_plan.fallback_prefix_bytes = HOT_FALLBACK_BYTES;
+        prefetch_plan.fallback_prefix_bytes = 0;
         prefetch_plan.exe_path = cached_exe;
         prefetch_plan.hot_pages_path = hot_path;
-        if (st->helper_bin[0]) {
-            prefetch_plan.prefixes[prefetch_plan.prefix_count++] = (struct kindle_sup_prefix_item){
-                .path = st->helper_bin,
-                .max_bytes = HOT_HELPER_BYTES,
-                .use_mincore = true,
-            };
-        }
         if (join_path(db_path, st->data_dir, "state.sqlite3")) {
             prefetch_plan.prefixes[prefetch_plan.prefix_count++] = (struct kindle_sup_prefix_item){
                 .path = db_path,
