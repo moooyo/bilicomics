@@ -419,37 +419,6 @@ fn spawn_wake_guard(
     })?)
 }
 
-/// Call after creating the window, before starting its event loop.
-#[cfg(feature = "slint-ui")]
-pub fn configure_window(
-    window: &slint::Window,
-    platform: &Platform,
-) -> Result<(), slint::PlatformError> {
-    window.try_dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
-        scale_factor: platform.scale_factor(),
-    })?;
-    let (width, height) = platform.logical_viewport_size();
-    let size = slint::LogicalSize::new(width as f32, height as f32);
-    if platform.is_kindle {
-        let (width, height) = platform.native_viewport_size().ok_or_else(|| {
-            slint::PlatformError::Other("The native display geometry was not approved".into())
-        })?;
-        window.set_size(slint::PhysicalSize::new(width, height));
-    } else {
-        window.set_size(size);
-    }
-    window.try_dispatch_event(slint::platform::WindowEvent::Resized { size })?;
-    Ok(())
-}
-
-/// Install before creating Tokio runtimes or other application threads.
-#[cfg(all(feature = "kindle", target_os = "linux"))]
-pub fn install_kindle_backend(
-    font_bytes: &[u8],
-) -> Result<slint_backend_kindle::KindleBackend, slint::PlatformError> {
-    slint_backend_kindle::install(font_bytes)
-}
-
 /// Capture one consistent native display record without installing the UI backend.
 /// Returns `ready:<Y8|Y8INV>:<U|D|FIXED>:<0..3>` or `not-active`, without an LF.
 pub fn capture_native_display_record(profile: DeviceProfile) -> Result<String, PlatformError> {
@@ -532,48 +501,8 @@ pub fn native_portrait_framebuffer_record(profile: DeviceProfile) -> Result<Stri
     }
 }
 
-#[cfg(all(feature = "kindle", target_os = "linux"))]
-pub struct KindleRefreshSink(slint_backend_kindle::RefreshHandle);
-
-#[cfg(all(feature = "kindle", target_os = "linux"))]
-pub struct KindleDitheringSink(slint_backend_kindle::DitheringHandle);
-
-#[cfg(all(feature = "kindle", target_os = "linux"))]
-impl KindleDitheringSink {
-    pub fn new(handle: slint_backend_kindle::DitheringHandle) -> Self {
-        Self(handle)
-    }
-}
-
-#[cfg(all(feature = "kindle", target_os = "linux"))]
-impl DitheringSink for KindleDitheringSink {
-    fn hardware_y4_available(&self) -> bool {
-        self.0.hardware_y4_available()
-    }
-
-    fn set_hardware_y4(&self, enabled: bool) -> bool {
-        self.0.set_hardware_y4(enabled)
-    }
-}
-
-#[cfg(all(feature = "kindle", target_os = "linux"))]
-impl KindleRefreshSink {
-    pub fn new(handle: slint_backend_kindle::RefreshHandle) -> Self {
-        Self(handle)
-    }
-}
-
-#[cfg(all(feature = "kindle", target_os = "linux"))]
-impl RefreshSink for KindleRefreshSink {
-    fn submit(&self, plan: RefreshPlan) -> Result<(), PlatformError> {
-        self.0
-            .request(kindle_refresh_request(plan))
-            .map_err(|error| PlatformError::Operation(error.to_string()))
-    }
-}
-
-#[cfg(all(feature = "kindle", target_os = "linux"))]
-fn kindle_refresh_request(plan: RefreshPlan) -> slint_backend_kindle::RefreshRequest {
+#[cfg(test)]
+fn kindle_refresh_request(plan: RefreshPlan) -> kindle_hw::refresh::RefreshRequest {
     plan.to_request(&refresh::bilicomics_refresh_policy_config(), None)
 }
 
@@ -583,10 +512,9 @@ mod tests {
     use std::sync::Condvar;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[cfg(all(feature = "kindle", target_os = "linux"))]
     #[test]
     fn reader_geometry_maps_to_a_complete_gc16_native_presentation() {
-        use slint_backend_kindle::{RefreshArea, RefreshWaveform};
+        use kindle_hw::refresh::{RefreshArea, RefreshWaveform};
         let mut scheduler = RefreshScheduler::default();
         scheduler.set_reader_interval(0).unwrap();
         let request = kindle_refresh_request(
@@ -596,10 +524,9 @@ mod tests {
         assert!(request.flashing);
     }
 
-    #[cfg(all(feature = "kindle", target_os = "linux"))]
     #[test]
     fn keyboard_feedback_maps_to_native_a2_and_dirty_ui_updates() {
-        use slint_backend_kindle::{RefreshArea, RefreshWaveform};
+        use kindle_hw::refresh::{RefreshArea, RefreshWaveform};
         let mut scheduler = RefreshScheduler::default();
         let pressed = kindle_refresh_request(
             scheduler

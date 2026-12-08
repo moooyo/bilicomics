@@ -1,4 +1,4 @@
-//! Performance benchmark harness for `bilicomics-eink --bench-perf <json>`.
+//! Performance benchmark harness for `bilicomics --bench-perf <json>`.
 //!
 //! Strictly measures the two canonical Kindle metrics:
 //! 1. First-screen display time (initial Shelf render + EPDC `wait_for_complete`).
@@ -161,7 +161,7 @@ pub fn run_perf_benchmark<B: DisplayBackend>(
     let max = sorted.last().copied().unwrap_or(0.0);
 
     Ok(PerfBenchReport {
-        app: "bilicomics-eink".to_owned(),
+        app: "bilicomics".to_owned(),
         device: device_name,
         backend: backend_name.to_owned(),
         logical_size: [log_w, log_h],

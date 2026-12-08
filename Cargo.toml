@@ -3,19 +3,13 @@ name = "bilicomics"
 version = "0.1.25"
 edition = "2024"
 rust-version = "1.92"
-description = "Independent Bilibili Comics client for Kindle with a Rust core and Slint interface"
+description = "Independent Bilibili Comics client for Kindle with a Rust core and native E-ink interface"
 publish = false
 default-run = "bilicomics"
 
 [[bin]]
 name = "bilicomics"
 path = "src/main.rs"
-required-features = ["slint-ui"]
-
-[[bin]]
-name = "bilicomics-eink"
-path = "src/bin/bilicomics_eink.rs"
-required-features = ["eink-native"]
 
 [[bin]]
 name = "kindle-launcher-helper"
@@ -23,21 +17,17 @@ path = "src/bin/kindle-launcher-helper.rs"
 required-features = ["kindle"]
 
 [features]
-default = ["desktop"]
-slint-ui = ["dep:slint", "dep:bilicomics-ui", "dep:clap"]
-desktop = ["slint-ui", "slint/backend-winit", "slint/renderer-software"]
-kindle = ["slint-ui", "dep:slint-backend-kindle", "kindle-imaging/c-neon"]
-eink-native = ["dep:kindle-eink-ui", "kindle-imaging/c-neon"]
+default = []
+kindle = ["kindle-imaging/c-neon"]
 
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
-bilicomics-ui = { path = "ui/crate", optional = true }
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive"], optional = true }
 flate2 = "1"
+gif = "=0.14.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-kindle-eink-ui = { path = "third_party/kindle-dev-kit/crates/kindle-eink-ui", optional = true }
+kindle-eink-ui = { path = "third_party/kindle-dev-kit/crates/kindle-eink-ui" }
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
 kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages" }
 kindle-hw = { path = "third_party/kindle-dev-kit/crates/kindle-hw" }
@@ -50,25 +40,16 @@ ring = "0.17"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-slint = { version = "=1.17.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "unstable-fontique-010"], optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs"] }
 url = "2"
 zune-core = "=0.5.3"
 zune-jpeg = "=0.5.15"
-gif = "=0.14.2"
 
 [patch.crates-io]
 image-webp = { path = "third_party/kindle-dev-kit/vendor/image-webp" }
 png = { path = "third_party/kindle-dev-kit/vendor/png" }
 zune-jpeg = { path = "third_party/kindle-dev-kit/vendor/zune-jpeg" }
-i-slint-core = { path = "third_party/kindle-dev-kit/vendor/i-slint-core" }
-i-slint-renderer-software = { path = "third_party/kindle-dev-kit/vendor/i-slint-renderer-software" }
-swash = { path = "third_party/kindle-dev-kit/vendor/swash" }
-zeno = { path = "third_party/kindle-dev-kit/vendor/zeno" }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-slint-backend-kindle = { path = "third_party/kindle-dev-kit/crates/slint-backend-kindle", optional = true }
 
 [build-dependencies]
 cc = "1"
@@ -82,13 +63,32 @@ sha2 = "0.10"
 tempfile = "3"
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = true
+panic = "abort"
 
 [profile.release.package."*"]
-opt-level = "s"
+opt-level = "z"
+
+[profile.release.package.kindle-eink-ui]
+opt-level = 3
+
+[profile.release.package.kindle-hw]
+opt-level = 3
+
+[profile.release.package.kindle-imaging]
+opt-level = 3
+
+[profile.release.package.kindle-text-layout]
+opt-level = 3
+
+[profile.release.package.skrifa]
+opt-level = "z"
+
+[profile.release.package.read-fonts]
+opt-level = "z"
 
 [profile.release.package.zune-jpeg]
 opt-level = 3
@@ -100,54 +100,6 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.image]
-opt-level = 3
-
-[profile.release.package.slint-backend-kindle]
-opt-level = 3
-
-[profile.release.package.kindle-eink-ui]
-opt-level = 3
-
-[profile.release.package.kindle-imaging]
-opt-level = 3
-
-[profile.release.package.kindle-hw]
-opt-level = 3
-
-[profile.release.package.i-slint-renderer-software]
-opt-level = 3
-
-[profile.release.package.i-slint-core]
-opt-level = 2
-
-[profile.release.package.swash]
-opt-level = 3
-
-[profile.release.package.zeno]
-opt-level = 3
-
-[profile.release.package.parley]
-opt-level = 3
-
-[profile.release.package.harfrust]
-opt-level = 3
-
-[profile.release.package.skrifa]
-opt-level = "z"
-
-[profile.release.package.read-fonts]
-opt-level = "z"
-
-[profile.release.package.fontique]
-opt-level = 3
-
-[profile.release.package.icu_properties]
-opt-level = 3
-
-[profile.release.package.icu_normalizer]
-opt-level = 3
-
-[profile.release.package.icu_segmenter]
 opt-level = 3
 
 [profile.release.package.png]
@@ -173,18 +125,11 @@ opt-level = 3
 
 # Parallel ThinLTO profile for fast day-to-day UI/feature iteration
 # (`cargo build --profile release-fast`, outputs under `target/<triple>/release-fast/`).
-# Keeping `codegen-units = 1` avoids the ~20% `.text` bloat and hot-kernel regressions of
-# `codegen-units = 16` while still parallelizing ThinLTO across dependency crates.
 # Keep `--release` (fat LTO, codegen-units = 1) for cold-start benchmarks and official bundles.
 [profile.release-fast]
 inherits = "release"
 lto = "thin"
 codegen-units = 1
-
-# Skip heavy LLVM optimization on the generated Slint UI glue crate during day-to-day
-# iteration while keeping hot software-rendering/imaging crates at `opt-level = 3`.
-[profile.release-fast.package.bilicomics-ui]
-opt-level = 0
 
 [profile.dev]
 debug = 0

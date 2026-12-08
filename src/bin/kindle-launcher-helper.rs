@@ -1,8 +1,8 @@
 //! Lightweight standalone helper for Kindle launcher pre-UI roles.
 //!
 //! Keeps D-Bus power observation, pre-takeover display/portrait sampling, and
-//! private sidecar publication out of the main Slint UI executable so `launch.sh`
-//! never spawns the multi-megabyte font/UI binary during startup or resume.
+//! private sidecar publication out of the main UI executable so `launch.sh`
+//! never spawns the full application binary during startup or resume.
 
 use anyhow::{Context, Result, bail};
 use bilicomics::platform::{self, DeviceProfile};

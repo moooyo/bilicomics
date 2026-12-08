@@ -16,7 +16,7 @@ bilicomics/assets/fonts/
 bilicomics/assets/demo/
 bilicomics/app/config/device-profile.example
 bilicomics/app/config/device-allowlist.example
-notices/backend/
+notices/kindle-dev-kit/
 notices/pinyin/
 notices/aidoku-native-library-entry/
 ```

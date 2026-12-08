@@ -2,7 +2,7 @@
 //!
 //! Rules that previously lived only as unstructured prose in AGENTS.md are
 //! enforced here as compile-time exhaustiveness checks, typed assertions,
-//! static Slint/Rust structural lints, and repository hygiene checks so that
+//! static Rust structural lints, and repository hygiene checks so that
 //! `cargo test` catches regressions mechanically.
 
 use std::fs;
@@ -42,30 +42,6 @@ fn collect_files(dir: &Path, ext: &str) -> Vec<PathBuf> {
 
 fn contains_cjk(text: &str) -> bool {
     text.chars().any(|ch| matches!(ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF))
-}
-
-fn extract_brace_block<'a>(source: &'a str, marker: &str) -> &'a str {
-    let start = source
-        .find(marker)
-        .unwrap_or_else(|| panic!("expected marker `{marker}` not found"));
-    let brace_open = source[start..]
-        .find('{')
-        .map(|i| start + i)
-        .unwrap_or_else(|| panic!("expected opening brace after `{marker}`"));
-    let mut depth = 0usize;
-    for (offset, ch) in source[brace_open..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &source[brace_open..=brace_open + offset];
-                }
-            }
-            _ => {}
-        }
-    }
-    panic!("unclosed brace block after `{marker}`");
 }
 
 #[test]
@@ -201,81 +177,62 @@ fn automatic_orientation_is_upright_upside_down_only_and_manual_rotations_preser
 fn no_automatic_brightness_anywhere_and_manual_controls_retained() {
     let root = repo_root();
     let forbidden = ["auto_brightness", "auto-brightness", "AutoBrightness"];
-    for (dir, ext) in [("src", "rs"), ("ui", "slint")] {
-        for path in collect_files(&root.join(dir), ext) {
-            let content = fs::read_to_string(&path).unwrap();
-            for needle in forbidden {
-                assert!(
-                    !content.contains(needle),
-                    "forbidden automatic-brightness symbol `{needle}` found in {}",
-                    path.display()
-                );
-            }
+    for path in collect_files(&root.join("src"), "rs") {
+        let content = fs::read_to_string(&path).unwrap();
+        for needle in forbidden {
+            assert!(
+                !content.contains(needle),
+                "forbidden automatic-brightness symbol `{needle}` found in {}",
+                path.display()
+            );
         }
     }
 
-    let reader_slint = fs::read_to_string(root.join("ui/reader.slint")).unwrap();
-    assert!(reader_slint.contains("in-out property <int> brightness;"));
-    assert!(reader_slint.contains("in-out property <int> warmth;"));
-    assert!(reader_slint.contains("brightness-committed("));
-    assert!(reader_slint.contains("warmth-committed("));
+    let state_rs = fs::read_to_string(root.join("src/eink_ui/state.rs")).unwrap();
+    assert!(state_rs.contains("pub brightness: u8,"));
+    assert!(state_rs.contains("pub warmth: u8,"));
+    let app_rs = fs::read_to_string(root.join("src/eink_ui/app.rs")).unwrap();
+    assert!(app_rs.contains("frontlight.set_brightness("));
+    assert!(app_rs.contains("frontlight.set_warmth("));
 }
 
 #[test]
-fn shared_kindle_visual_rules_inputs_and_switches_are_rectangular() {
+fn zero_slint_cutover_and_rectangular_eink_controls() {
     let root = repo_root();
 
-    // Text/search inputs must use rectangular borders with zero corner radius.
-    let catalog = fs::read_to_string(root.join("ui/catalog.slint")).unwrap();
-    let search_field = extract_brace_block(&catalog, "component CatalogSearchField");
     assert!(
-        search_field.contains("border-width:"),
-        "CatalogSearchField must retain a rectangular border"
+        !root.join("ui").exists(),
+        "legacy Slint ui/ directory must stay deleted after zero-Slint cutover"
     );
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
-        !search_field.contains("border-radius"),
-        "CatalogSearchField must use zero corner radius (no border-radius)"
+        !cargo_toml.to_ascii_lowercase().contains("slint"),
+        "Cargo.toml must contain zero Slint references"
     );
 
-    // Two-state switches must use rectangular tracks and square thumbs.
-    let account = fs::read_to_string(root.join("ui/account.slint")).unwrap();
-    let switch_block = extract_brace_block(&account, "switch := Rectangle");
+    // Search input uses kindle-eink-ui's rectangular bordered text_input widget.
+    let app_rs = fs::read_to_string(root.join("src/eink_ui/app.rs")).unwrap();
     assert!(
-        !switch_block.contains("border-radius"),
-        "two-state switch track and thumb must use zero corner radius"
-    );
-    let thumb_block = extract_brace_block(switch_block, "Rectangle {");
-    assert!(
-        thumb_block.contains("width: 22px; height: 22px;")
-            || thumb_block.contains("height: self.width;"),
-        "two-state switch thumb must be square: {thumb_block}"
+        app_rs.contains("text_input("),
+        "native E-ink search UI must use kindle-eink-ui's rectangular text_input widget"
     );
 }
 
 #[test]
-fn startup_feedback_and_immersive_reader_ui_invariants() {
+fn immersive_reader_ui_invariants() {
     let root = repo_root();
-
-    let startup = fs::read_to_string(root.join("ui/startup.slint")).unwrap();
+    let app_rs = fs::read_to_string(root.join("src/eink_ui/app.rs")).unwrap();
     assert!(
-        startup.contains("WaitingIndicator"),
-        "StartupScreen must render a bounded WaitingIndicator activity animation"
-    );
-
-    let reader = fs::read_to_string(root.join("ui/reader.slint")).unwrap();
-    assert!(
-        reader.contains("export component ReaderDirectoryScreen"),
-        "chapter directory must remain a full-screen view component"
-    );
-    let reader_screen = extract_brace_block(&reader, "export component ReaderScreen");
-    assert!(
-        reader_screen.contains("width: root.width;")
-            && reader_screen.contains("height: root.height;"),
-        "immersive ReaderScreen must render page artwork across the full viewport"
+        app_rs.contains("ReaderOverlay::Episodes"),
+        "chapter directory overlay must remain in src/eink_ui/app.rs"
     );
     assert!(
-        !reader.contains("page-overview") && !reader.contains("PageOverview"),
-        "removed page-overview feature must not reappear in ui/reader.slint"
+        app_rs.contains("ReaderOverlay::Frontlight"),
+        "manual frontlight overlay must remain in src/eink_ui/app.rs"
+    );
+    assert!(
+        !app_rs.contains("page_overview") && !app_rs.contains("PageOverview"),
+        "removed page-overview feature must not reappear in src/eink_ui/app.rs"
     );
 }
 
@@ -290,7 +247,7 @@ fn architecture_layers_remain_separated() {
                 "crate::platform",
                 "crate::reader",
                 "crate::store",
-                "crate::app",
+                "crate::eink_ui",
             ],
         ),
         (
@@ -300,7 +257,7 @@ fn architecture_layers_remain_separated() {
                 "reqwest",
                 "crate::source",
                 "crate::platform",
-                "crate::app",
+                "crate::eink_ui",
             ],
         ),
         (
@@ -310,24 +267,29 @@ fn architecture_layers_remain_separated() {
                 "reqwest",
                 "crate::source",
                 "crate::platform",
-                "crate::app",
+                "crate::eink_ui",
             ],
         ),
         (
             "src/reader",
-            &["reqwest", "crate::source", "crate::store", "crate::app"],
+            &["slint", "reqwest", "crate::source", "crate::store", "crate::eink_ui"],
         ),
         (
             "src/reader.rs",
-            &["reqwest", "crate::source", "crate::store", "crate::app"],
+            &["slint", "reqwest", "crate::source", "crate::store", "crate::eink_ui"],
         ),
         (
             "src/platform",
-            &["reqwest", "crate::source", "crate::store", "crate::app"],
+            &["slint", "reqwest", "crate::source", "crate::store", "crate::eink_ui"],
+        ),
+        (
+            "src/eink_ui",
+            &["slint"],
         ),
         (
             "src/demo.rs",
             &[
+                "slint",
                 "reqwest",
                 "crate::source::client",
                 "crate::source::payments",
@@ -368,21 +330,8 @@ fn architecture_layers_remain_separated() {
 fn chinese_interface_copy_lives_in_localization_resources() {
     let root = repo_root();
 
-    for slint_file in collect_files(&root.join("ui"), "slint") {
-        let content = fs::read_to_string(&slint_file).unwrap();
-        assert!(
-            !contains_cjk(&content),
-            "hardcoded CJK copy found in {}; move UI copy to assets/i18n/",
-            slint_file.display()
-        );
-    }
-
     for rs_file in collect_files(&root.join("src"), "rs") {
         let rel = rs_file.strip_prefix(&root).unwrap().to_string_lossy();
-        if rel == "src/fonts.rs" {
-            // Font glyph probe samples for CJK fallback verification.
-            continue;
-        }
         let content = fs::read_to_string(&rs_file).unwrap();
         assert!(
             !contains_cjk(&content),
@@ -439,7 +388,7 @@ fn repository_secret_hygiene_and_provenance_intact() {
         "-----BEGIN RSA PRIVATE KEY-----",
         "-----BEGIN OPENSSH PRIVATE KEY-----",
     ];
-    for (dir, ext) in [("src", "rs"), ("ui", "slint"), ("scripts", "py"), ("scripts", "sh")] {
+    for (dir, ext) in [("src", "rs"), ("scripts", "py"), ("scripts", "sh")] {
         for path in collect_files(&root.join(dir), ext) {
             let content = fs::read_to_string(&path).unwrap();
             for marker in secret_markers {
@@ -601,18 +550,14 @@ fn named_fit_modes_render_exact_viewport_geometry() {
 #[test]
 fn purchase_safety_public_api_and_uncertain_delivery_guards() {
     // Ablation failure-mode guard: ensure purchase submission APIs remain pub
-    // from bilicomics::source and uncertain delivery states remain unresolved
-    // in the account journal rather than optimistically completing.
+    // from bilicomics::source and uncertain session/delivery states stay guarded.
     let _buy_ep = BiliClient::buy_episode;
     let _buy_acct = BiliClient::buy_episode_for_account;
     let _req_type: Option<PurchaseRequest> = None;
 
-    let account_rs = fs::read_to_string(repo_root().join("src/app/account.rs")).unwrap();
-    let unresolved = extract_brace_block(&account_rs, "fn unresolved(&self) -> bool");
-    for required_state in ["\"submitting\"", "\"unknown\"", "\"acknowledged\""] {
-        assert!(
-            unresolved.contains(required_state),
-            "PurchaseIntent::unresolved must preserve uncertain state {required_state}"
-        );
-    }
+    let client_rs = fs::read_to_string(repo_root().join("src/source/client.rs")).unwrap();
+    assert!(
+        client_rs.contains("session_storage_outcome_unresolved"),
+        "BiliClient must preserve unresolved session storage guard"
+    );
 }

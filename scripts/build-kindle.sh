@@ -74,42 +74,29 @@ if [ "$MODE" = byte-verified ]; then
     done
     mkdir "$STAGING"
 fi
-EINK_NATIVE="${BILICOMICS_EINK_NATIVE:-0}"
-if [ "$EINK_NATIVE" = "1" ]; then
-    STAGING="$ROOT/kindle-eink-package"
-    {
-        CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-feature=+neon" \
-            cargo zigbuild --locked --offline --profile "$CARGO_PROFILE" --target "$TARGET" \
-            --no-default-features --features eink-native --bin bilicomics-eink
-    } > artifacts/verification/kindle-eink-build.log 2>&1 || {
-        cat artifacts/verification/kindle-eink-build.log; exit 1;
-    }
-else
-    RODATA_BUCKETS_LD="$ROOT/app/third_party/kindle-dev-kit/linker/kindle-rodata-buckets.ld"
-    USE_SYMBOL_ORDERING=0
-    if [ "$CARGO_PROFILE" = "release" ] && [ "${BILICOMICS_SYMBOL_ORDERING:-1}" = "1" ]; then
-        USE_SYMBOL_ORDERING=1
-    fi
-    {
-        PATH="$(dirname "$ZIG_BIN"):$PATH" \
-        KINDLE_WORK_DIR="$ROOT/app" \
-        KINDLE_TARGET="$TARGET" \
-        KINDLE_APP_FEATURES="kindle" \
-        KINDLE_CARGO_PROFILE="$CARGO_PROFILE" \
-        CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-        KINDLE_CARGO_OFFLINE=1 \
-        KINDLE_CARGO_EXTRA_ARGS="--bin bilicomics" \
-        KINDLE_SYMBOL_ORDERING="$USE_SYMBOL_ORDERING" \
-        KINDLE_TRACE_SYMBOLS="$ROOT/app/packaging/kindle/startup-trace-symbols.txt" \
-        KINDLE_RODATA_SCRIPT="$RODATA_BUCKETS_LD" \
-            sh "$ROOT/app/third_party/kindle-dev-kit/linker/build-ordered.sh" "$ROOT/app" && \
-        CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-feature=+neon" \
-            cargo zigbuild --locked --offline --profile "$CARGO_PROFILE" --target "$TARGET" \
-            --no-default-features --features kindle --bin kindle-launcher-helper
-    } > artifacts/verification/kindle-build.log 2>&1 || {
-        cat artifacts/verification/kindle-build.log; exit 1;
-    }
+RODATA_BUCKETS_LD="$ROOT/app/third_party/kindle-dev-kit/linker/kindle-rodata-buckets.ld"
+USE_SYMBOL_ORDERING=0
+if [ "$CARGO_PROFILE" = "release" ] && [ "${BILICOMICS_SYMBOL_ORDERING:-1}" = "1" ]; then
+    USE_SYMBOL_ORDERING=1
 fi
+{
+    PATH="$(dirname "$ZIG_BIN"):$PATH" \
+    KINDLE_WORK_DIR="$ROOT/app" \
+    KINDLE_TARGET="$TARGET" \
+    KINDLE_APP_FEATURES="kindle" \
+    KINDLE_CARGO_PROFILE="$CARGO_PROFILE" \
+    CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+    KINDLE_CARGO_OFFLINE="${KINDLE_CARGO_OFFLINE:-1}" \
+    KINDLE_CARGO_EXTRA_ARGS="--bin bilicomics" \
+    KINDLE_SYMBOL_ORDERING="$USE_SYMBOL_ORDERING" \
+    KINDLE_RODATA_SCRIPT="$RODATA_BUCKETS_LD" \
+        sh "$ROOT/app/third_party/kindle-dev-kit/linker/build-ordered.sh" "$ROOT/app" && \
+    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-feature=+neon" \
+        cargo zigbuild --locked --offline --profile "$CARGO_PROFILE" --target "$TARGET" \
+        --no-default-features --features kindle --bin kindle-launcher-helper
+} > artifacts/verification/kindle-build.log 2>&1 || {
+    cat artifacts/verification/kindle-build.log; exit 1;
+}
 "$ZIG_BIN" cc -target arm-linux-musleabihf -Os -static -Wall -Wextra -Werror \
     -I third_party/kindle-dev-kit/c/dbus_lipc \
     -I third_party/kindle-dev-kit/c/native_query \
@@ -130,26 +117,8 @@ fi
     third_party/kindle-dev-kit/c/launcher/kindle_cover_sleep.c \
     third_party/kindle-dev-kit/c/launcher/kindle_supervisor.c \
     third_party/kindle-dev-kit/c/launcher/kindle_supervisor_runner.c
-if [ "$EINK_NATIVE" = "1" ]; then
-    mkdir -p "$STAGING/bilicomics/app" "$STAGING/bilicomics/assets/fonts" "$STAGING/bilicomics/assets/demo/covers" "$STAGING/bilicomics/assets/demo/pages"
-    kindle_stage_binary "$RELEASE/bilicomics-eink" "$STAGING/bilicomics/app/bilicomics-eink"
-    kindle_stage_binary "$RELEASE/bilicomics-launcher" "$STAGING/bilicomics/app/bilicomics-launcher"
-    for font in NotoSansSC-Regular.otf NotoSerifSC-Regular.otf; do
-        gzip -dc "assets/fonts/$font.gz" > "$STAGING/bilicomics/assets/fonts/$font"
-        chmod 644 "$STAGING/bilicomics/assets/fonts/$font"
-    done
-    for demo_file in assets/demo/catalog.json assets/demo/manifest.json assets/demo/qr-login.png assets/demo/covers/*.png assets/demo/pages/*.png; do
-        install -m 644 "$demo_file" "$STAGING/bilicomics/$demo_file"
-    done
-    python3 -B third_party/kindle-dev-kit/tools/arm_elf_check.py \
-        --require-hard-float --require-static \
-        "$STAGING/bilicomics/app/bilicomics-eink" \
-        "$STAGING/bilicomics/app/bilicomics-launcher"
-    printf '%s\n' "Staged zero-Slint ARMv7 native package: $STAGING"
-    exit 0
-fi
 mkdir -p "$STAGING/bilicomics/app/config" "$STAGING/bilicomics/assets/fonts" "$STAGING/bilicomics/assets/demo/covers" "$STAGING/bilicomics/assets/demo/pages" "$STAGING/documents"
-mkdir -p "$STAGING/notices/kindle-dev-kit" "$STAGING/notices/backend" "$STAGING/notices/fonts" "$STAGING/notices/pinyin" "$STAGING/notices/protocol"
+mkdir -p "$STAGING/notices/kindle-dev-kit" "$STAGING/notices/fonts" "$STAGING/notices/pinyin" "$STAGING/notices/protocol"
 mkdir -p "$STAGING/notices/jpeg"
 mkdir -p "$STAGING/notices/image-triangle"
 mkdir -p "$STAGING/notices/spatial-dither"
@@ -161,7 +130,7 @@ kindle_stage_binary "$RELEASE/bilicomics-launcher" "$STAGING/bilicomics/app/bili
 kindle_stage_binary "$RELEASE/kindle-launcher-helper" "$STAGING/bilicomics/app/kindle-launcher-helper"
 cp packaging/kindle/launch.sh "$STAGING/bilicomics/launch.sh"
 install -m 644 packaging/kindle/bilicomics-library-cover.png "$STAGING/bilicomics/assets/bilicomics-library-cover.png"
-for font in NotoSansSC-Regular.otf NotoSansSC-Medium.otf NotoSansSC-Bold.otf NotoSerifSC-Regular.otf NotoSerifSC-Bold.otf; do
+for font in NotoSansSC-Regular.otf NotoSerifSC-Regular.otf; do
     gzip -dc "assets/fonts/$font.gz" > "$STAGING/bilicomics/assets/fonts/$font"
     chmod 644 "$STAGING/bilicomics/assets/fonts/$font"
 done
@@ -175,10 +144,6 @@ cp packaging/kindle/README.md "$STAGING/README.md"
 cp THIRD_PARTY_NOTICES.md "$STAGING/THIRD_PARTY_NOTICES.md"
 cp Cargo.lock "$STAGING/notices/Cargo.lock"
 cp third_party/kindle-dev-kit/LICENSE third_party/kindle-dev-kit/THIRD_PARTY_NOTICES.md "$STAGING/notices/kindle-dev-kit/"
-cp third_party/kindle-dev-kit/crates/slint-backend-kindle/LICENSE-MIT \
-    third_party/kindle-dev-kit/crates/slint-backend-kindle/LICENSE-APACHE \
-    third_party/kindle-dev-kit/crates/slint-backend-kindle/UPSTREAM_REVISION \
-    third_party/kindle-dev-kit/crates/slint-backend-kindle/PATCHES.md "$STAGING/notices/backend/"
 cp assets/fonts/OFL.txt assets/fonts/NOTICES.txt \
     third_party/kindle-dev-kit/assets/fonts/NotoSansCJK-LICENSE.txt \
     third_party/kindle-dev-kit/assets/fonts/NotoSerifCJK-LICENSE.txt "$STAGING/notices/fonts/"

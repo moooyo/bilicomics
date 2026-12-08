@@ -125,10 +125,9 @@ fn a_late_complete_binary_replacement_cannot_force_du_over_gray_controls() {
     assert!(sink.0.lock().unwrap().iter().all(|plan| plan.kind == RefreshKind::Full));
 }
 
-#[cfg(all(feature = "kindle", target_os = "linux"))]
 #[test]
 fn binary_reader_plans_map_to_du_while_overlay_and_manual_clear_keep_gray_waveforms() {
-    use slint_backend_kindle::{RefreshArea, RefreshWaveform};
+    use kindle_hw::refresh::{RefreshArea, RefreshWaveform};
     let (platform, _) = platform_and_sink();
     platform.set_reader_refresh_scene(ReaderRefreshScene::FastContent);
     for reason in [RefreshReason::Content, RefreshReason::ReaderTurn, RefreshReason::ReaderGeometry,

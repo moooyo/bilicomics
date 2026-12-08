@@ -75,7 +75,6 @@ SOURCE_FILES = {
 }
 NOTICE_DIRS = {
     "kindle-dev-kit": "third_party/kindle-dev-kit",
-    "backend": "third_party/kindle-dev-kit/crates/slint-backend-kindle",
     "fonts": "assets/fonts",
     "pinyin": "assets/pinyin",
     "jpeg": "third_party/kindle-dev-kit/vendor/zune-jpeg",

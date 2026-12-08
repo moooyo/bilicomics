@@ -1,5 +1,5 @@
 //! BiliComics-owned native startup/frame observation types decoupled from the
-//! underlying `slint-backend-kindle` implementation.
+//! underlying Kindle display backend implementation.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -89,7 +89,7 @@ pub struct ShelfRenderSample {
     pub submission: Option<ShelfRenderSubmission>,
 }
 
-/// Compact native frame summary captured from `slint_backend_kindle::FrameObserver`.
+/// Compact native frame summary captured from the Kindle display backend.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeFrameSample {
     pub render_sequence: u64,

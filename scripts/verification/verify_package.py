@@ -22,10 +22,7 @@ from arm_elf_check import assert_arm32_le_elf
 
 EXTERNAL_FONT_FILES = frozenset({
     "bilicomics/assets/fonts/NotoSansSC-Regular.otf",
-    "bilicomics/assets/fonts/NotoSansSC-Medium.otf",
-    "bilicomics/assets/fonts/NotoSansSC-Bold.otf",
     "bilicomics/assets/fonts/NotoSerifSC-Regular.otf",
-    "bilicomics/assets/fonts/NotoSerifSC-Bold.otf",
 })
 
 EXTERNAL_DEMO_FILES = frozenset({
@@ -80,10 +77,6 @@ LEGACY_ALLOWED_FILES = frozenset({
     "notices/Cargo.lock",
     "notices/kindle-dev-kit/LICENSE",
     "notices/kindle-dev-kit/THIRD_PARTY_NOTICES.md",
-    "notices/backend/LICENSE-MIT",
-    "notices/backend/LICENSE-APACHE",
-    "notices/backend/UPSTREAM_REVISION",
-    "notices/backend/PATCHES.md",
     "notices/fonts/startup-manifest.json",
     "notices/fonts/OFL.txt",
     "notices/fonts/NotoSansCJK-LICENSE.txt",

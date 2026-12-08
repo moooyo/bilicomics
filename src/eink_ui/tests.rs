@@ -573,6 +573,6 @@ fn perf_benchmark_measures_first_screen_and_six_non_flashing_page_turns() {
         let parsed: PerfBenchReport =
             serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
         assert_eq!(parsed.page_turns_ms.len(), 6);
-        assert_eq!(parsed.app, "bilicomics-eink");
+        assert_eq!(parsed.app, "bilicomics");
     }
 }

@@ -1,5 +1,5 @@
 //! Persistent application state and domain/store/demo bindings for the
-//! zero-Slint native E-ink manga client (`bilicomics-eink`).
+//! zero-Slint native E-ink manga client (`bilicomics`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

@@ -18,10 +18,8 @@ use std::{
 };
 
 use bilicomics::{
-    app::{App, AppOptions},
     domain::ImageIndex,
     downloads::{DownloadManager, DownloadRequest},
-    platform::DeviceProfile,
     reader::{ReaderCore, ReaderSettings, Viewport},
     source::{
         BiliClient, QrLoginState, SessionFile, SourceError,
@@ -40,7 +38,6 @@ const EPISODE: &str = "900002";
 const IMAGE_WIDTH: u32 = 96;
 const IMAGE_HEIGHT: u32 = 144;
 const FLOW_TEST: &str = "source_download_process_crash_recovers_missing_pages_and_offline_anchor";
-const TRANSACTION_TEST: &str = "interrupted_transaction_intents_stay_unknown_after_preparation_restart";
 
 struct FixtureCrypto;
 
@@ -455,69 +452,4 @@ fn source_download_process_crash_recovers_missing_pages_and_offline_anchor() {
         "committed_page_reused":true,"corrupt_receipt_revoked_and_repaired":true,
         "offline_raster_matches":true,"source_paths_persisted":false,"credentials_removed":true,
         "app_fixture_data":"data","expected_comic_id":COMIC,"expected_episode_id":EPISODE,"expected_page_index":1}));
-}
-
-fn transaction_worker(phase: &str, root: &Path) {
-    let data = root.join("data");
-    fs::create_dir_all(&data).unwrap();
-    let store = Store::open(data.join("state.sqlite3")).unwrap();
-    if phase == "intent-durable" {
-        store.set_preference("device", "last_account", &ACCOUNT).unwrap();
-        let purchase = json!({"id":"synthetic-purchase","account":ACCOUNT,"state":"submitting",
-            "created_at":1800000000,"updated_at":1800000000,"attempts":1,"acknowledgement":null,
-            "error_code":null,"entitlement_observed":false,"persistence_pending":false,
-            "quote":{"selection":"single","payment":"coin","account":ACCOUNT,"comic_id":COMIC,
-                "episode_id":EPISODE,"amount":1.0,"original_amount":1.0,"balance":2.0,
-                "request":{"scope":{"kind":"single","episode_id":EPISODE,"comic_id":COMIC},
-                    "method":"currency","pay_amount":1.0,"coupon_id":null,"coupon_ids":[],
-                    "free_gold_card_id":null,"free_gold_amount":null},"expected_ids":[EPISODE],
-                "before_access":[[EPISODE,"locked"]],"raw_offer_index":null,"observed_at":1800000000,
-                "fingerprint":"synthetic-quote-fingerprint"}});
-        store.set_preference(ACCOUNT, "purchase_journal", &vec![purchase]).unwrap();
-        store.set_preference(ACCOUNT, "recharge_intent", &json!({"id":"synthetic-recharge","account":ACCOUNT,
-            "amount_cents":100,"fingerprint":"synthetic-recharge-fingerprint","state":"creating",
-            "created_at":1800000000,"updated_at":1800000000,"order":null,"reconciliation_id":null,
-            "error_code":null,"persistence_pending":false})).unwrap();
-        store.checkpoint().unwrap();
-        write_json(&root.join("intent-ready.json"), &json!({"pid":std::process::id(),"attempts":1}));
-        loop { thread::sleep(Duration::from_secs(1)); }
-    }
-    drop(store);
-    let options = AppOptions { data_dir:data.clone(), profile:DeviceProfile::Paperwhite5, demo:false,
-        offline:true,initial_screen:String::new(),landscape:false };
-    drop(App::prepare(options).unwrap());
-    let store = Store::open(data.join("state.sqlite3")).unwrap();
-    let purchase: Vec<Value> = store.preference(ACCOUNT,"purchase_journal").unwrap().unwrap();
-    let recharge: Value = store.preference(ACCOUNT,"recharge_intent").unwrap().unwrap();
-    assert_eq!(purchase[0]["state"], "unknown");
-    assert_eq!(purchase[0]["attempts"], 1);
-    assert_eq!(purchase[0]["error_code"], "interrupted_after_dispatch_intent");
-    assert!(purchase[0]["acknowledgement"].is_null());
-    assert_eq!(recharge["state"], "unknown");
-    assert_eq!(recharge["error_code"], "interrupted_order_creation");
-    assert!(recharge["order"].is_null());
-    write_json(&root.join(format!("{phase}-result.json")), &json!({"passed":true,"pid":std::process::id(),
-        "evidence_kind":"production_startup_preparation_with_synthetic_durable_intents",
-        "purchase_state":"unknown","purchase_attempts":1,"recharge_state":"unknown",
-        "real_purchase_sent":false,"ui_reconciliation_verified":false}));
-}
-
-#[test]
-fn interrupted_transaction_intents_stay_unknown_after_preparation_restart() {
-    if let Some((phase, root)) = worker_context() { transaction_worker(&phase, &root); return; }
-    let (_temporary, root) = output_root("transaction-startup");
-    let mut initial = spawn_worker(TRANSACTION_TEST,"intent-durable",&root);
-    wait_file(&root.join("intent-ready.json"),&mut initial);
-    initial.0.kill().unwrap();
-    assert_eq!(initial.0.wait().unwrap().signal(),Some(9));
-    run_worker(TRANSACTION_TEST,"first-preparation",&root);
-    run_worker(TRANSACTION_TEST,"second-preparation",&root);
-    let first = read_json(&root.join("first-preparation-result.json"));
-    let second = read_json(&root.join("second-preparation-result.json"));
-    assert_ne!(first["pid"],second["pid"]);
-    write_json(&root.join("result.json"),&json!({"passed":true,"physical_device":false,
-        "evidence_kind":"production_startup_preparation_with_synthetic_durable_intents",
-        "real_account":false,"crash_signal":9,"restart_count":2,
-        "purchase_attempts_unchanged":true,"purchase_state":"unknown","recharge_state":"unknown",
-        "ui_reconciliation_verified":false,"real_service_verified":false}));
 }
