@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kindle_eink_ui::{FontRegistry, SkrifaFace};
-use kindle_fonts::shared_store::{DEFAULT_SHARED_ROOT, MmapSharedAsset, SharedAssetStore};
+use kindle_fonts::shared_store::{
+    DEFAULT_SHARED_ROOT, FONTS_SUBDIR, MmapSharedAsset, SharedAssetStore,
+};
 
 const STARTUP_SANS_EMBEDDED: &[u8] =
     include_bytes!("../../third_party/kindle-dev-kit/assets/fonts/StartupSansSC.otf");
@@ -22,6 +24,44 @@ pub struct SharedFontReport {
     pub sans_reused: bool,
     pub serif_reused: bool,
     pub using_fallback: bool,
+}
+
+/// Fast path: reuse an already-repacked font directly from `SharedAssetStore`
+/// (`<root>/fonts/<stem>.*.otf`) via `MADV_RANDOM` mmap without reading or
+/// re-hashing multi-megabyte staged font files from `/mnt/us`.
+fn find_existing_shared_face(
+    roots: &[&Path],
+    stem: &str,
+) -> Option<(PathBuf, PathBuf, SkrifaFace)> {
+    let prefix = format!("{stem}.");
+    for root in roots {
+        let fonts_dir = root.join(FONTS_SUBDIR);
+        let Ok(entries) = fs::read_dir(&fonts_dir) else {
+            continue;
+        };
+        let mut matches: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| {
+                            name.starts_with(&prefix)
+                                && (name.ends_with(".otf") || name.ends_with(".ttf"))
+                        })
+            })
+            .collect();
+        matches.sort();
+        for path in matches {
+            if MmapSharedAsset::open(&path, true).is_ok()
+                && let Ok(face) = SkrifaFace::from_file(&path, 0)
+            {
+                return Some(((*root).to_path_buf(), path, face));
+            }
+        }
+    }
+    None
 }
 
 /// Load Sans (and optional Serif) fonts through `SharedAssetStore` into a
@@ -46,26 +86,46 @@ pub fn load_shared_fonts(
         ..SharedFontReport::default()
     };
 
-    // 1. Resolve Sans font (full NotoSansSC if staged, else embedded StartupSansSC seed).
-    let sans_candidate = find_staged_font_bytes("NotoSansSC-Regular.otf")
-        .map(|bytes| ("NotoSansSC-Regular", bytes))
-        .unwrap_or_else(|| ("StartupSansSC", STARTUP_SANS_EMBEDDED.to_vec()));
+    let search_roots = [primary_root.as_path(), fallback_root.as_path()];
 
-    if let Some((used_root, path, reused, face)) =
-        install_and_map_face(&primary_root, &fallback_root, sans_candidate.0, &sans_candidate.1)
+    // 1. Resolve Sans font: check SharedAssetStore first (zero-read mmap fast path),
+    //    only reading/repacking staged NotoSansSC.otf on first-ever install.
+    if let Some((used_root, path, face)) =
+        find_existing_shared_face(&search_roots, "NotoSansSC-Regular")
     {
         registry.set_sans(Arc::new(face));
         report.store_root = used_root;
         report.sans_path = Some(path);
-        report.sans_reused = reused;
+        report.sans_reused = true;
         report.using_fallback = false;
-    } else if let Ok(face) = SkrifaFace::from_bytes(Arc::from(STARTUP_SANS_EMBEDDED), 0) {
-        registry.set_sans(Arc::new(face));
-        report.using_fallback = false;
+    } else {
+        let sans_candidate = find_staged_font_bytes("NotoSansSC-Regular.otf")
+            .map(|bytes| ("NotoSansSC-Regular", bytes))
+            .unwrap_or_else(|| ("StartupSansSC", STARTUP_SANS_EMBEDDED.to_vec()));
+
+        if let Some((used_root, path, reused, face)) = install_and_map_face(
+            &primary_root,
+            &fallback_root,
+            sans_candidate.0,
+            &sans_candidate.1,
+        ) {
+            registry.set_sans(Arc::new(face));
+            report.store_root = used_root;
+            report.sans_path = Some(path);
+            report.sans_reused = reused;
+            report.using_fallback = false;
+        } else if let Ok(face) = SkrifaFace::from_bytes(Arc::from(STARTUP_SANS_EMBEDDED), 0) {
+            registry.set_sans(Arc::new(face));
+            report.using_fallback = false;
+        }
     }
 
-    // 2. Optionally resolve Serif font (NotoSerifSC-Regular.otf) if staged on device.
-    if let Some(serif_bytes) = find_staged_font_bytes("NotoSerifSC-Regular.otf")
+    // 2. Optionally resolve Serif font: check SharedAssetStore first (zero-read mmap fast path).
+    if let Some((_, path, face)) = find_existing_shared_face(&search_roots, "NotoSerifSC-Regular") {
+        registry.set_serif(Arc::new(face));
+        report.serif_path = Some(path);
+        report.serif_reused = true;
+    } else if let Some(serif_bytes) = find_staged_font_bytes("NotoSerifSC-Regular.otf")
         && let Some((_, path, reused, face)) =
             install_and_map_face(&primary_root, &fallback_root, "NotoSerifSC-Regular", &serif_bytes)
     {
