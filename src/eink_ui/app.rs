@@ -1641,11 +1641,13 @@ impl EinkApp for BiliEinkApp {
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             BiliAction::ReaderNextPage => {
-                let intent = self.step_reader_page(true, Some(SwipeDirection::Left));
+                // Tap turns skip hardware swipe animation (saves ~68 ms in Normal GC16);
+                // physical swipe gestures still pass explicit SwipeDirection in on_gesture.
+                let intent = self.step_reader_page(true, None);
                 ctx.request_refresh(intent);
             }
             BiliAction::ReaderPrevPage => {
-                let intent = self.step_reader_page(false, Some(SwipeDirection::Right));
+                let intent = self.step_reader_page(false, None);
                 ctx.request_refresh(intent);
             }
             BiliAction::ReaderToggleChrome => {

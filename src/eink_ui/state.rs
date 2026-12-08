@@ -163,7 +163,7 @@ impl Default for EinkPreferences {
             direction: PageDirection::RightToLeft,
             fit: FitMode::Page,
             dither: SpatialDither::Bayer8,
-            refresh_preset: RefreshPreset::Normal,
+            refresh_preset: RefreshPreset::Fast,
             full_refresh_every: 6,
             sleep_cover_enabled: true,
             brightness: 12,
