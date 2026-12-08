@@ -21,9 +21,31 @@ pub struct SharedFontReport {
     pub store_root: PathBuf,
     pub sans_path: Option<PathBuf>,
     pub serif_path: Option<PathBuf>,
+    pub font_fingerprint: u64,
     pub sans_reused: bool,
     pub serif_reused: bool,
     pub using_fallback: bool,
+}
+
+fn compute_font_fingerprint(sans: Option<&Path>, serif: Option<&Path>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for opt in [sans, serif] {
+        match opt {
+            Some(p) => {
+                feed(p.to_string_lossy().as_bytes());
+                let len = fs::metadata(p).map_or(0u64, |m| m.len());
+                feed(&len.to_le_bytes());
+            }
+            None => feed(&[0u8]),
+        }
+    }
+    h
 }
 
 /// Fast path: reuse an already-repacked font directly from `SharedAssetStore`
@@ -132,6 +154,15 @@ pub fn load_shared_fonts(
         registry.set_serif(Arc::new(face));
         report.serif_path = Some(path);
         report.serif_reused = reused;
+    }
+
+    report.font_fingerprint =
+        compute_font_fingerprint(report.sans_path.as_deref(), report.serif_path.as_deref());
+    if report.font_fingerprint != 0 {
+        let _ = registry.load_warm_cache(
+            &data_dir.join("eink-glyph-cache.bin"),
+            report.font_fingerprint,
+        );
     }
 
     (registry, report)

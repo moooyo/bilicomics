@@ -159,10 +159,16 @@ fn run(process_start: Instant) -> Result<()> {
         .data_dir
         .clone()
         .unwrap_or_else(|| default_data_dir(cli.demo));
-    let (fonts, _font_report) = load_shared_fonts(&data_dir, None);
+    let (fonts, font_report) = load_shared_fonts(&data_dir, None);
 
     if cli.kindle {
-        return run_kindle(cli, data_dir, fonts, process_start);
+        return run_kindle(
+            cli,
+            data_dir,
+            fonts,
+            font_report.font_fingerprint,
+            process_start,
+        );
     }
 
     // Headless execution mode (KSC / KPW6 simulator, PNG capture, perf benchmark).
@@ -221,6 +227,7 @@ fn run_kindle(
     cli: CliArgs,
     data_dir: PathBuf,
     fonts: kindle_eink_ui::FontRegistry,
+    font_fingerprint: u64,
     process_start: Instant,
 ) -> Result<()> {
     use kindle_eink_ui::{
@@ -254,6 +261,13 @@ fn run_kindle(
 
     if let Some(bench_path) = cli.bench_perf.as_deref() {
         let report = run_perf_benchmark(&mut rt, "kindle_fb", process_start)?;
+        if font_fingerprint != 0 && rt.fonts().atlas().misses() > 0 {
+            let _ = rt.fonts().save_warm_cache(
+                &rt.app().core.config.data_dir.join("eink-glyph-cache.bin"),
+                font_fingerprint,
+                256,
+            );
+        }
         write_perf_report(bench_path, &report)?;
         println!(
             "bilicomics [kindle_fb {}]: first_screen={:.2}ms gc16_p50={:.2}ms fast_{}_p50={:.2}ms non_flashing={}",
@@ -301,6 +315,19 @@ fn run_kindle(
 
     run_kindle_event_loop(&mut core, touch.as_mut(), supervisor.as_ref())
         .context("run native Kindle event loop")?;
+    if font_fingerprint != 0 && core.runtime().fonts().atlas().misses() > 0 {
+        let _ = core.runtime().fonts().save_warm_cache(
+            &core
+                .runtime()
+                .app()
+                .core
+                .config
+                .data_dir
+                .join("eink-glyph-cache.bin"),
+            font_fingerprint,
+            256,
+        );
+    }
     Ok(())
 }
 
@@ -309,6 +336,7 @@ fn run_kindle(
     _cli: CliArgs,
     _data_dir: PathBuf,
     _fonts: kindle_eink_ui::FontRegistry,
+    _font_fingerprint: u64,
     _process_start: Instant,
 ) -> Result<()> {
     bail!("--kindle requires a Linux Kindle framebuffer target")
