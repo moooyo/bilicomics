@@ -22,6 +22,10 @@ fn bump_page_receipt_generation() {
 }
 
 use anyhow::{Context, Result, ensure};
+use kindle_hw::sqlite_pragma::{
+    JournalMode, MigrationError, SqliteOpenPolicy, SynchronousMode,
+    run_user_version_migrations_with,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -55,6 +59,7 @@ struct CatalogCacheRecency {
 pub struct Store {
     path: PathBuf,
     connection: Connection,
+    journal_mode: JournalMode,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,11 +156,16 @@ impl Store {
         let file_name = requested.file_name().context("The metadata database needs a file name")?;
         let path = parent.join(file_name);
         let connection = Connection::open(&path).context("Open the metadata database")?;
-        connection.busy_timeout(Duration::from_secs(5))?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
-        connection.pragma_update(None, "synchronous", "FULL")?;
-        connection.pragma_update(None, "foreign_keys", "ON")?;
-        let store = Self { path, connection };
+        let policy = SqliteOpenPolicy::for_path(&path)
+            .with_synchronous(SynchronousMode::Full);
+        connection
+            .execute_batch(&policy.pragma_batch_sql())
+            .context("Configure metadata database pragmas")?;
+        let store = Self {
+            path,
+            connection,
+            journal_mode: policy.journal_mode,
+        };
         if store.migrate()? {
             set_private_permissions(&parent, true)?;
             set_private_permissions(&store.path, false)?;
@@ -171,59 +181,37 @@ impl Store {
         let version: i64 = self.connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(version <= SCHEMA_VERSION, "The metadata schema is newer than this application");
         if version == SCHEMA_VERSION { return Ok(false); }
-        let transaction = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        let mut transaction = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
         let version: i64 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(version <= SCHEMA_VERSION, "The metadata schema is newer than this application");
-        if version == SCHEMA_VERSION {
+        let current = if version < 0 {
+            0
+        } else {
+            u32::try_from(version).unwrap_or(u32::MAX)
+        };
+        if current == SCHEMA_VERSION as u32 {
             transaction.commit()?;
             return Ok(false);
         }
-        if version > 0 {
-            migrate_resource_schema(&transaction)?;
-            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            transaction.commit()?;
-            return Ok(true);
-        }
-        transaction.execute_batch(
-            "CREATE TABLE IF NOT EXISTS comics (
-                 account_key TEXT NOT NULL, comic_id TEXT NOT NULL, payload TEXT NOT NULL,
-                 updated_at INTEGER NOT NULL, last_read_at INTEGER NOT NULL,
-                 PRIMARY KEY(account_key,comic_id));
-             CREATE INDEX IF NOT EXISTS comics_recent ON comics(account_key,last_read_at DESC,updated_at DESC);
-             CREATE TABLE IF NOT EXISTS comic_details (
-                 account_key TEXT NOT NULL, comic_id TEXT NOT NULL, payload TEXT NOT NULL,
-                 PRIMARY KEY(account_key,comic_id));
-             CREATE TABLE IF NOT EXISTS catalog_members (
-                 account_key TEXT NOT NULL, scope TEXT NOT NULL, comic_id TEXT NOT NULL,
-                 position INTEGER NOT NULL, PRIMARY KEY(account_key,scope,comic_id));
-             CREATE TABLE IF NOT EXISTS image_indices (
-                 account_key TEXT NOT NULL, episode_id TEXT NOT NULL, revision TEXT NOT NULL,
-                 payload TEXT NOT NULL, created_at INTEGER NOT NULL,
-                 PRIMARY KEY(account_key,episode_id,revision));
-             CREATE TABLE IF NOT EXISTS reading_anchors (
-                 account_key TEXT NOT NULL, comic_id TEXT NOT NULL, episode_id TEXT NOT NULL,
-                 revision TEXT NOT NULL, payload TEXT NOT NULL, updated_at INTEGER NOT NULL,
-                 PRIMARY KEY(account_key,comic_id));
-             CREATE INDEX IF NOT EXISTS anchors_recent ON reading_anchors(account_key,updated_at DESC);
-             CREATE TABLE IF NOT EXISTS preferences (
-                 account_key TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL,
-                 PRIMARY KEY(account_key,key));
-             CREATE TABLE IF NOT EXISTS downloads (
-                 account_key TEXT NOT NULL, task_id TEXT NOT NULL, episode_id TEXT NOT NULL,
-                 revision TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL,
-                 updated_at INTEGER NOT NULL, PRIMARY KEY(account_key,task_id));
-             CREATE INDEX IF NOT EXISTS downloads_episode ON downloads(account_key,episode_id,revision);
-             CREATE TABLE IF NOT EXISTS page_receipts (
-                 account_key TEXT NOT NULL, episode_id TEXT NOT NULL, revision TEXT NOT NULL,
-                 page_id TEXT NOT NULL, page_index INTEGER NOT NULL, payload TEXT NOT NULL,
-                 PRIMARY KEY(account_key,episode_id,revision,page_id));
-             CREATE INDEX IF NOT EXISTS pages_order ON page_receipts(account_key,episode_id,revision,page_index);
-             CREATE TABLE IF NOT EXISTS page_commit_journal (
-                 account_key TEXT NOT NULL, task_id TEXT NOT NULL, page_id TEXT NOT NULL,
-                 generation INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(account_key,task_id,page_id));"
-        ).context("Migrate the metadata schema")?;
-        migrate_resource_schema(&transaction)?;
-        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        let steps: &[(u32, fn(&mut Transaction<'_>) -> Result<()>)] = &[
+            (1, create_base_schema),
+            (SCHEMA_VERSION as u32, migrate_resource_step),
+        ];
+        run_user_version_migrations_with(
+            &mut transaction,
+            current,
+            SCHEMA_VERSION as u32,
+            steps,
+            |tx, target| {
+                tx.pragma_update(None, "user_version", i64::from(target))
+                    .context("Update metadata schema version")
+            },
+        )
+        .map_err(|error| match error {
+            MigrationError::FutureVersion { .. } => {
+                anyhow::anyhow!("The metadata schema is newer than this application")
+            }
+            MigrationError::StepFailed { error, .. } => error,
+        })?;
         transaction.commit()?;
         Ok(true)
     }
@@ -1158,6 +1146,9 @@ impl Store {
     }
 
     pub fn checkpoint(&self) -> Result<()> {
+        if self.journal_mode != JournalMode::Wal {
+            return Ok(());
+        }
         self.connection.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").context("Checkpoint metadata")
     }
 
@@ -1297,6 +1288,53 @@ fn catalog_durable_comic_ids(connection: &Connection, account: &str) -> Result<H
                   OR EXISTS(SELECT 1 FROM page_receipts p WHERE p.account_key=?1 AND p.episode_id=json_extract(e.value,'$.id'))
                   OR EXISTS(SELECT 1 FROM page_commit_journal j WHERE j.account_key=?1 AND json_extract(j.payload,'$.episode_id')=json_extract(e.value,'$.id')))",
         account)
+}
+
+fn create_base_schema(transaction: &mut Transaction<'_>) -> Result<()> {
+    transaction
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS comics (
+                 account_key TEXT NOT NULL, comic_id TEXT NOT NULL, payload TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL, last_read_at INTEGER NOT NULL,
+                 PRIMARY KEY(account_key,comic_id));
+             CREATE INDEX IF NOT EXISTS comics_recent ON comics(account_key,last_read_at DESC,updated_at DESC);
+             CREATE TABLE IF NOT EXISTS comic_details (
+                 account_key TEXT NOT NULL, comic_id TEXT NOT NULL, payload TEXT NOT NULL,
+                 PRIMARY KEY(account_key,comic_id));
+             CREATE TABLE IF NOT EXISTS catalog_members (
+                 account_key TEXT NOT NULL, scope TEXT NOT NULL, comic_id TEXT NOT NULL,
+                 position INTEGER NOT NULL, PRIMARY KEY(account_key,scope,comic_id));
+             CREATE TABLE IF NOT EXISTS image_indices (
+                 account_key TEXT NOT NULL, episode_id TEXT NOT NULL, revision TEXT NOT NULL,
+                 payload TEXT NOT NULL, created_at INTEGER NOT NULL,
+                 PRIMARY KEY(account_key,episode_id,revision));
+             CREATE TABLE IF NOT EXISTS reading_anchors (
+                 account_key TEXT NOT NULL, comic_id TEXT NOT NULL, episode_id TEXT NOT NULL,
+                 revision TEXT NOT NULL, payload TEXT NOT NULL, updated_at INTEGER NOT NULL,
+                 PRIMARY KEY(account_key,comic_id));
+             CREATE INDEX IF NOT EXISTS anchors_recent ON reading_anchors(account_key,updated_at DESC);
+             CREATE TABLE IF NOT EXISTS preferences (
+                 account_key TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL,
+                 PRIMARY KEY(account_key,key));
+             CREATE TABLE IF NOT EXISTS downloads (
+                 account_key TEXT NOT NULL, task_id TEXT NOT NULL, episode_id TEXT NOT NULL,
+                 revision TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL, PRIMARY KEY(account_key,task_id));
+             CREATE INDEX IF NOT EXISTS downloads_episode ON downloads(account_key,episode_id,revision);
+             CREATE TABLE IF NOT EXISTS page_receipts (
+                 account_key TEXT NOT NULL, episode_id TEXT NOT NULL, revision TEXT NOT NULL,
+                 page_id TEXT NOT NULL, page_index INTEGER NOT NULL, payload TEXT NOT NULL,
+                 PRIMARY KEY(account_key,episode_id,revision,page_id));
+             CREATE INDEX IF NOT EXISTS pages_order ON page_receipts(account_key,episode_id,revision,page_index);
+             CREATE TABLE IF NOT EXISTS page_commit_journal (
+                 account_key TEXT NOT NULL, task_id TEXT NOT NULL, page_id TEXT NOT NULL,
+                 generation INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(account_key,task_id,page_id));",
+        )
+        .context("Migrate the metadata schema")
+}
+
+fn migrate_resource_step(transaction: &mut Transaction<'_>) -> Result<()> {
+    migrate_resource_schema(transaction)
 }
 
 fn migrate_resource_schema(transaction: &Transaction<'_>) -> Result<()> {

@@ -1552,8 +1552,15 @@ fn observed_recharge_outcome(intent: &RechargeIntent, result: &source::Result<Re
 
 fn journal_connection(database: &Path) -> Result<Connection> {
     let connection = Connection::open(database)?;
-    connection.busy_timeout(Duration::from_secs(5))?;
-    connection.pragma_update(None, "synchronous", "FULL")?;
+    let policy = kindle_hw::sqlite_pragma::SqliteOpenPolicy::for_path(database)
+        .with_synchronous(kindle_hw::sqlite_pragma::SynchronousMode::Full);
+    connection.busy_timeout(Duration::from_millis(u64::from(policy.busy_timeout_ms)))?;
+    let current_journal_mode: Option<String> = connection
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .ok();
+    connection.execute_batch(
+        &policy.pragma_batch_sql_for_current_journal_mode(current_journal_mode.as_deref()),
+    )?;
     Ok(connection)
 }
 
