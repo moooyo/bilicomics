@@ -576,6 +576,7 @@ static int run_detached(struct launcher *st) {
     }
     cfg.manage_statusbar = true;
     cfg.cover_sleep_enabled = true;
+    cfg.enable_ipc_socket = true;
     cfg.verify_epdc_stable = true;
     cfg.park_with_sigstop = true;
     cfg.cold_restart_on_sleep_timeout = true;

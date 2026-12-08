@@ -1,0 +1,578 @@
+//! Dual-device KSC (930x1240 / 1860x2480) and KPW6 (632x840 / 1272x1696)
+//! `HeadlessBackend` verification suite for the zero-Slint `bilicomics-eink` UI.
+
+use std::time::{Duration, Instant};
+
+use kindle_eink_ui::{
+    AdmissionPolicy, AdmissionRejectReason, DisplayBackend, EinkRuntime, EventLoopCore,
+    HeadlessBackend, KeyboardAction, LifecyclePhase, RefreshIntent, Rotation, SurfaceClass,
+    TextInputState, ThemeMetrics, TouchEvent,
+};
+use kindle_hw::orientation::NativePortraitOrientation;
+use kindle_hw::profile::DeviceProfile as HwProfile;
+use kindle_hw::refresh::RefreshWaveform;
+use kindle_hw::refresh_policy::{RefreshPolicyConfig, RefreshPreset};
+use kindle_hw::supervisor_protocol::{LaunchMode, SnapshotEpdc, SnapshotPortrait};
+use kindle_hw::supervisor_sock::{IpcMessage, IpcMsgType, RecvOutcome, SupervisorSockEndpoint};
+use tempfile::TempDir;
+
+use crate::eink_ui::app::{BiliAction, BiliEinkApp};
+use crate::eink_ui::bench::{PerfBenchReport, run_perf_benchmark, write_perf_report};
+use crate::eink_ui::fonts::load_shared_fonts;
+use crate::eink_ui::imaging::{
+    encode_preencoded_canvas, next_image_generation, render_qr_image,
+};
+use crate::eink_ui::state::{
+    AppConfig, ExploreTab, ReaderOverlay, Screen, ShelfFilter, ShelfSort,
+};
+use crate::platform::DeviceProfile;
+use crate::reader::{FitMode, PageDirection, SpatialDither};
+
+fn make_runtime(
+    profile: DeviceProfile,
+    data_dir: &std::path::Path,
+) -> EinkRuntime<BiliEinkApp, HeadlessBackend> {
+    let hw = profile.to_hw();
+    let backend = match hw {
+        HwProfile::Scribe => HeadlessBackend::new_ksc(),
+        HwProfile::Paperwhite6 => HeadlessBackend::new_kpw6(),
+        other => HeadlessBackend::new_for_profile(other, Rotation::Deg0, false),
+    };
+    let geom = backend.geometry();
+    let theme = ThemeMetrics::for_profile(hw, false);
+    let config = AppConfig {
+        data_dir: data_dir.to_path_buf(),
+        device: profile,
+        demo: true,
+        offline: true,
+        initial_screen: Screen::Shelf,
+    };
+    let app = BiliEinkApp::new(config, geom);
+    EinkRuntime::new(app, backend, theme).with_refresh_policy(RefreshPolicyConfig {
+        preset: RefreshPreset::Normal,
+        reader_full_every: 12,
+        ..RefreshPolicyConfig::default()
+    })
+}
+
+#[test]
+fn dual_device_all_screens_satisfy_min_touch_targets_and_binary_du_audit() {
+    for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
+        let tmp = TempDir::new().unwrap();
+        let mut rt = make_runtime(profile, tmp.path());
+
+        let first_comic = rt.app().core.comics[0].id.clone();
+
+        // 1. Shelf + filter chips + sort popover.
+        let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+        rt.backend().assert_min_touch_targets(rt.arena());
+
+        for filter in [
+            ShelfFilter::Reading,
+            ShelfFilter::Downloaded,
+            ShelfFilter::Favorites,
+            ShelfFilter::All,
+        ] {
+            let _ = rt.dispatch(BiliAction::SetShelfFilter(filter)).unwrap();
+            rt.backend().assert_min_touch_targets(rt.arena());
+        }
+
+        let _ = rt.dispatch(BiliAction::ToggleSortPopover).unwrap();
+        rt.backend().assert_min_touch_targets(rt.arena());
+        let _ = rt.dispatch(BiliAction::SetShelfSort(ShelfSort::Title)).unwrap();
+        rt.backend().assert_min_touch_targets(rt.arena());
+
+        // 2. Explore tabs.
+        let _ = rt.dispatch(BiliAction::Navigate(Screen::Explore)).unwrap();
+        rt.backend().assert_min_touch_targets(rt.arena());
+        for tab in [ExploreTab::Hot, ExploreTab::Completed, ExploreTab::New] {
+            let _ = rt.dispatch(BiliAction::SetExploreTab(tab)).unwrap();
+            rt.backend().assert_min_touch_targets(rt.arena());
+        }
+
+        // 3. Search + touch keyboard.
+        let _ = rt.dispatch(BiliAction::Navigate(Screen::Search)).unwrap();
+        rt.backend().assert_min_touch_targets(rt.arena());
+
+        // 4. Comic Detail.
+        let _ = rt.dispatch(BiliAction::OpenDetail(first_comic.clone())).unwrap();
+        rt.backend().assert_min_touch_targets(rt.arena());
+
+        // 5. Manga Reader + Chrome + all sub-panels (Episodes, Settings, Frontlight, Refresh).
+        let _ = rt
+            .dispatch(BiliAction::OpenReader {
+                comic_id: first_comic,
+                episode_index: Some(0),
+            })
+            .unwrap();
+        rt.backend().assert_min_touch_targets(rt.arena());
+
+        let _ = rt.dispatch(BiliAction::ReaderToggleChrome).unwrap();
+        rt.backend().assert_min_touch_targets(rt.arena());
+
+        for overlay in [
+            ReaderOverlay::Episodes,
+            ReaderOverlay::Settings,
+            ReaderOverlay::Frontlight,
+            ReaderOverlay::RefreshPolicy,
+            ReaderOverlay::None,
+        ] {
+            let _ = rt.dispatch(BiliAction::ReaderSetOverlay(overlay)).unwrap();
+            rt.backend().assert_min_touch_targets(rt.arena());
+        }
+
+        // 6. Downloads, Account/QR Login, Sleep Cover.
+        for screen in [Screen::Downloads, Screen::Account, Screen::Sleep] {
+            let _ = rt.dispatch(BiliAction::Navigate(screen)).unwrap();
+            rt.backend().assert_min_touch_targets(rt.arena());
+        }
+
+        rt.backend().assert_du_updates_strictly_binary();
+    }
+}
+
+#[test]
+fn manga_photoraw_enforces_4px_alignment_gc16_and_preencoded_fast_path() {
+    for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
+        let tmp = TempDir::new().unwrap();
+        let mut rt = make_runtime(profile, tmp.path());
+        let first_comic = rt.app().core.comics[0].id.clone();
+
+        let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+        let _ = rt
+            .dispatch(BiliAction::OpenReader {
+                comic_id: first_comic,
+                episode_index: Some(0),
+            })
+            .unwrap();
+
+        // Active page MUST be PhotoRaw and carry a matching preencoded_spec.
+        let page_ref = rt
+            .app()
+            .current_page_image
+            .as_ref()
+            .expect("reader page image");
+        assert_eq!(page_ref.class, SurfaceClass::PhotoRaw);
+        let spec = page_ref
+            .preencoded_spec
+            .expect("manga page must be pre-encoded for zero-copy scanout");
+        let geom = rt.backend().geometry();
+        assert_eq!(spec.width, geom.fb_width);
+        assert_eq!(spec.height, geom.fb_height);
+        assert_eq!(spec.rotation, geom.rotation.degrees());
+        assert_eq!(spec.invert, geom.inverted_gray8);
+
+        // Verify exact bit-for-bit zero-copy scanout on the framebuffer.
+        assert_eq!(rt.backend().pixels(), page_ref.pixels.as_ref());
+
+        // Turn 4 pages and verify GC16 non-flashing + 4px alignment on every rect.
+        for _ in 0..4 {
+            let plan = rt.dispatch(BiliAction::ReaderNextPage).unwrap();
+            assert_eq!(plan.waveform, RefreshWaveform::Gc16);
+            assert!(!plan.flashing);
+            assert_eq!(plan.max_class, SurfaceClass::PhotoRaw);
+            for rect in plan.active_rects() {
+                assert_eq!(rect.x % 4, 0, "rect.x not 4px aligned: {rect:?}");
+                assert_eq!(rect.y % 4, 0, "rect.y not 4px aligned: {rect:?}");
+                assert_eq!(rect.width % 4, 0, "rect.width not 4px aligned: {rect:?}");
+                assert_eq!(rect.height % 4, 0, "rect.height not 4px aligned: {rect:?}");
+            }
+        }
+
+        // Verify FitMode / SpatialDither switching re-encodes cleanly.
+        let _ = rt.dispatch(BiliAction::SetFitMode(FitMode::Width)).unwrap();
+        let _ = rt
+            .dispatch(BiliAction::SetSpatialDither(SpatialDither::FloydSteinberg))
+            .unwrap();
+        let _ = rt
+            .dispatch(BiliAction::SetSpatialDither(SpatialDither::Off))
+            .unwrap();
+        assert!(rt.app().current_page_image.as_ref().unwrap().preencoded_spec.is_some());
+
+        // Verify RTL vs LTR tap direction.
+        let before = rt.app().reader.as_ref().unwrap().page_index;
+        let _ = rt
+            .dispatch(BiliAction::SetPageDirection(PageDirection::RightToLeft))
+            .unwrap();
+        // Tap left third in RTL mode advances to next page.
+        let _ = rt.tap(40, (rt.theme().logical_height / 2) as i32).unwrap();
+        assert_eq!(rt.app().reader.as_ref().unwrap().page_index, before + 1);
+
+        // Switch to LTR: tap left third goes back one page.
+        let _ = rt
+            .dispatch(BiliAction::SetPageDirection(PageDirection::LeftToRight))
+            .unwrap();
+        let _ = rt.tap(40, (rt.theme().logical_height / 2) as i32).unwrap();
+        assert_eq!(rt.app().reader.as_ref().unwrap().page_index, before);
+    }
+
+    // Also verify rotated Deg90 + Y8INV pre-encoded fast path roundtrip.
+    let fb_w = 32u32;
+    let fb_h = 24u32;
+    let cw = fb_h;
+    let ch = fb_w;
+    let upright: Vec<u8> = (0..(cw * ch) as usize)
+        .map(|i| ((i * 13) & 0xFF) as u8)
+        .collect();
+    let pre = encode_preencoded_canvas(
+        &upright,
+        cw,
+        ch,
+        fb_w,
+        fb_h,
+        Rotation::Deg90,
+        true,
+        next_image_generation(),
+        SurfaceClass::PhotoRaw,
+    );
+    let mut fb = vec![0u8; (fb_w * fb_h) as usize];
+    let mut surf = kindle_eink_ui::PhysicalSurface::new(
+        &mut fb,
+        fb_w,
+        fb_h,
+        fb_w as usize,
+        Rotation::Deg90,
+        true,
+    );
+    let dst = kindle_eink_ui::RectI32::new(0, 0, cw as i32, ch as i32);
+    let src_crop = kindle_eink_ui::RectI32::new(0, 0, fb_w as i32, fb_h as i32);
+    surf.blit_image(dst, src_crop, dst, &pre);
+    // Spot check canonical luma at corner (0, 0) before releasing borrow.
+    assert_eq!(surf.get_luma(0, 0), Some(upright[0]));
+    assert_eq!(fb, pre.pixels.as_ref());
+}
+
+#[test]
+fn reader_chrome_toggle_dirty_under_25_percent_and_restores_exact_manga_pixels() {
+    for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
+        let tmp = TempDir::new().unwrap();
+        let mut rt = make_runtime(profile, tmp.path());
+        let first_comic = rt.app().core.comics[0].id.clone();
+
+        let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+        let _ = rt
+            .dispatch(BiliAction::OpenReader {
+                comic_id: first_comic,
+                episode_index: Some(0),
+            })
+            .unwrap();
+        let baseline = rt.backend().pixels().to_vec();
+        let (phys_w, phys_h) = rt.backend().geometry().canvas_size();
+
+        // Center tap opens reader chrome (reader_header + reader_toolbar).
+        let cx = (rt.theme().logical_width / 2) as i32;
+        let cy = (rt.theme().logical_height / 2) as i32;
+        let open_plan = rt.tap(cx, cy).unwrap().expect("chrome open plan");
+        assert!(rt.app().reader_chrome_visible);
+        assert_eq!(open_plan.rect_count, 2, "expected top and bottom chrome bands");
+        assert!(
+            open_plan.dirty_ratio(phys_w, phys_h) < 0.25,
+            "chrome open dirty ratio {:.3} >= 0.25 on {:?}",
+            open_plan.dirty_ratio(phys_w, phys_h),
+            profile
+        );
+
+        // Center manga band must be bit-for-bit untouched.
+        let mid_y = (phys_h / 2) as usize;
+        for x in (64..(phys_w as usize - 64)).step_by(29) {
+            let idx = mid_y * (phys_w as usize) + x;
+            assert_eq!(rt.backend().pixels()[idx], baseline[idx]);
+        }
+
+        // Center tap closes reader chrome and restores exact baseline manga pixels.
+        let close_plan = rt.tap(cx, cy).unwrap().expect("chrome close plan");
+        assert!(!rt.app().reader_chrome_visible);
+        assert_eq!(close_plan.waveform, RefreshWaveform::Gc16);
+        assert!(
+            close_plan.dirty_ratio(phys_w, phys_h) < 0.25,
+            "chrome close dirty ratio {:.3} >= 0.25 on {:?}",
+            close_plan.dirty_ratio(phys_w, phys_h),
+            profile
+        );
+        assert_eq!(rt.backend().pixels(), baseline.as_slice());
+        rt.backend().assert_du_updates_strictly_binary();
+    }
+}
+
+#[test]
+fn fast_press_and_qr_code_pass_strict_du_binary_audit() {
+    let qr = render_qr_image(
+        "https://manga.bilibili.com/login?client=bilicomics-eink&audit=1",
+        5,
+        2,
+        next_image_generation(),
+    )
+    .expect("render QR image");
+    assert_eq!(qr.class, SurfaceClass::Binary);
+    assert!(
+        qr.pixels.iter().all(|&b| b == 0x00 || b == 0xFF),
+        "QR pixels must be strictly binary 0x00/0xFF"
+    );
+
+    // 1. Account screen: press "Refresh QR" and verify strict DU binary audit.
+    let tmp = TempDir::new().unwrap();
+    let mut rt = make_runtime(DeviceProfile::Paperwhite6, tmp.path());
+    let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+    let _ = rt.dispatch(BiliAction::Navigate(Screen::Account)).unwrap();
+
+    let hb = rt
+        .arena()
+        .hit_boxes()
+        .iter()
+        .find(|h| h.action == BiliAction::RefreshQr)
+        .expect("Refresh QR button hit box")
+        .touch_rect;
+    let px = hb.x + hb.w / 2;
+    let py = hb.y + hb.h / 2;
+
+    let press_plan = rt
+        .handle_touch(TouchEvent::Down {
+            x: px,
+            y: py,
+            time_ms: 10,
+        })
+        .unwrap()
+        .expect("FastPress highlight frame");
+    assert!(!press_plan.flashing);
+    assert!(
+        matches!(press_plan.waveform, RefreshWaveform::Du | RefreshWaveform::Gl16),
+        "expected DU or grayscale-protected GL16 on FastPress, got {:?}",
+        press_plan.waveform
+    );
+
+    let _ = rt
+        .handle_touch(TouchEvent::Up {
+            x: px,
+            y: py,
+            time_ms: 70,
+        })
+        .unwrap();
+    assert_eq!(rt.app().core.qr_revision, 2);
+    rt.backend().assert_du_updates_strictly_binary();
+
+    // 2. Verify a strictly binary FastPress button routes directly to RefreshWaveform::Du
+    //    and passes `assert_du_updates_strictly_binary()`!
+    let mut rt_ksc = make_runtime(DeviceProfile::Scribe, tmp.path());
+    let _ = rt_ksc.render_frame(RefreshIntent::Auto).unwrap();
+    let _ = rt_ksc
+        .dispatch(BiliAction::Navigate(Screen::Account))
+        .unwrap();
+    let exit_hb = rt_ksc
+        .arena()
+        .hit_boxes()
+        .iter()
+        .find(|h| h.action == BiliAction::ClearImageCache)
+        .expect("Clear Page Cache hit box")
+        .touch_rect;
+    let du_plan = rt_ksc
+        .handle_touch(TouchEvent::Down {
+            x: exit_hb.x + exit_hb.w / 2,
+            y: exit_hb.y + exit_hb.h / 2,
+            time_ms: 20,
+        })
+        .unwrap()
+        .expect("binary FastPress frame");
+    assert!(!du_plan.flashing);
+    assert_eq!(du_plan.waveform, RefreshWaveform::Du);
+    rt_ksc.backend().assert_du_updates_strictly_binary();
+}
+
+#[test]
+fn search_text_input_admission_and_pinyin_ime_touch_keyboard() {
+    // 1. Direct AdmissionPolicy byte & scalar enforcement without state corruption.
+    let mut state =
+        TextInputState::new("Search").with_policy(AdmissionPolicy::search_query(9, 4));
+    assert!(state.insert_str("\u{4f60}\u{597d}").is_ok()); // 6 bytes, 2 scalars
+    let err = state.insert_str("\u{4e16}\u{754c}").unwrap_err(); // 12 bytes > 9
+    assert!(matches!(err, AdmissionRejectReason::ExceedsByteLimit { .. }));
+    assert_eq!(state.text(), "\u{4f60}\u{597d}", "rejected insert must not mutate text");
+
+    // 2. Full Search screen + touch_keyboard + bundled Pinyin dictionary.
+    let tmp = TempDir::new().unwrap();
+    let mut rt = make_runtime(DeviceProfile::Scribe, tmp.path());
+    let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+    let _ = rt.dispatch(BiliAction::Navigate(Screen::Search)).unwrap();
+    assert!(rt.app().ime.is_open());
+
+    let _ = rt
+        .dispatch(BiliAction::ImeKey(KeyboardAction::Char('n')))
+        .unwrap();
+    let _ = rt
+        .dispatch(BiliAction::ImeKey(KeyboardAction::Char('i')))
+        .unwrap();
+    assert_eq!(rt.app().ime.input.composition, "ni");
+
+    // Locate candidate U+4F60 rendered on touch_keyboard and tap it.
+    let cand_hb = rt
+        .arena()
+        .hit_boxes()
+        .iter()
+        .find(|hb| {
+            hb.action
+                == BiliAction::ImeKey(KeyboardAction::PickCandidate("\u{4f60}".to_owned()))
+        })
+        .expect("Pinyin candidate U+4F60 hit box on touch_keyboard")
+        .touch_rect;
+    let _ = rt
+        .tap(cand_hb.x + cand_hb.w / 2, cand_hb.y + cand_hb.h / 2)
+        .unwrap();
+    assert_eq!(rt.app().search_input.text(), "\u{4f60}");
+    assert!(rt.app().ime.input.composition.is_empty());
+
+    // Submit closes IME and preserves committed text.
+    let _ = rt
+        .dispatch(BiliAction::ImeKey(KeyboardAction::Submit))
+        .unwrap();
+    assert!(!rt.app().ime.is_open());
+    assert_eq!(rt.app().search_input.text(), "\u{4f60}");
+    rt.backend().assert_min_touch_targets(rt.arena());
+    rt.backend().assert_du_updates_strictly_binary();
+}
+
+#[test]
+fn supervisor_sock_endpoint_sleep_cover_and_wake_lifecycle() {
+    let tmp = TempDir::new().unwrap();
+    let rt = make_runtime(DeviceProfile::Scribe, tmp.path());
+    let (sup, app_sock) = SupervisorSockEndpoint::pair().unwrap();
+
+    let mut core = EventLoopCore::new(rt)
+        .unwrap()
+        .with_sleep_cover_hook(|runtime, allow_cover| {
+            if allow_cover && runtime.app().core.prefs.sleep_cover_enabled {
+                let prev = runtime.app().screen;
+                runtime.app_mut().return_screen = prev;
+                runtime.app_mut().screen = Screen::Sleep;
+                let _ = runtime.render_frame(RefreshIntent::CleanFlash)?;
+                runtime.app_mut().screen = prev;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        });
+
+    core.render_initial_frame().unwrap();
+
+    // 1. HelloSnapshot.
+    let hello = IpcMessage::hello_snapshot(
+        7,
+        SnapshotEpdc::Y8,
+        SnapshotPortrait::Direction(NativePortraitOrientation::Up),
+        0,
+        LaunchMode::Normal,
+        false,
+    );
+    sup.send(&hello).unwrap();
+    let RecvOutcome::Message(rx_hello) = app_sock
+        .recv_timeout(Some(Duration::from_secs(1)))
+        .unwrap()
+    else {
+        panic!("expected HelloSnapshot");
+    };
+    assert!(core.handle_supervisor_message(&rx_hello).unwrap().is_none());
+    assert_eq!(core.supervisor_generation(), 7);
+
+    // 2. SleepReq renders sleep_screen cover, silences touch, sends SleepAck.
+    sup.send(&IpcMessage::sleep_req(7, 2, true)).unwrap();
+    let RecvOutcome::Message(rx_sleep) = app_sock
+        .recv_timeout(Some(Duration::from_secs(1)))
+        .unwrap()
+    else {
+        panic!("expected SleepReq");
+    };
+    let sleep_ack = core
+        .handle_supervisor_message(&rx_sleep)
+        .unwrap()
+        .expect("SleepAck");
+    assert_eq!(sleep_ack.msg_type, IpcMsgType::SleepAck);
+    assert!(sleep_ack.cover_presented() && sleep_ack.is_ok());
+    assert_eq!(core.phase(), LifecyclePhase::Sleeping);
+
+    // Touch events while sleeping MUST be ignored.
+    assert!(
+        core.handle_touch(TouchEvent::Down {
+            x: 100,
+            y: 100,
+            time_ms: 10,
+        })
+        .unwrap()
+        .is_none()
+    );
+
+    // 3. WakeReq rotates to Deg90 + Y8Inv, restores Shelf screen, forces CleanFlash.
+    let wake = IpcMessage::wake_req(
+        7,
+        2,
+        Some((SnapshotEpdc::Y8Inv, SnapshotPortrait::Calibrated, 1)),
+    );
+    sup.send(&wake).unwrap();
+    let RecvOutcome::Message(rx_wake) = app_sock
+        .recv_timeout(Some(Duration::from_secs(1)))
+        .unwrap()
+    else {
+        panic!("expected WakeReq");
+    };
+    let wake_ack = core
+        .handle_supervisor_message(&rx_wake)
+        .unwrap()
+        .expect("WakeAck");
+    assert_eq!(wake_ack.msg_type, IpcMsgType::WakeAck);
+    assert!(wake_ack.is_ok());
+    assert_eq!(core.phase(), LifecyclePhase::Active);
+    assert_eq!(core.runtime().app().screen, Screen::Shelf);
+    assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg90);
+    assert!(core.runtime().backend().geometry().inverted_gray8);
+
+    // 4. Clean quit builds OrdinaryExit.
+    core.runtime_mut().dispatch(BiliAction::Quit).unwrap();
+    assert!(core.should_quit());
+    let exit_msg = core.build_ordinary_exit();
+    assert_eq!(exit_msg.msg_type, IpcMsgType::OrdinaryExit);
+    assert_eq!(exit_msg.generation, 7);
+}
+
+#[test]
+fn shared_asset_store_fonts_dedup_mmap_and_skrifa_cjk_raster() {
+    let tmp = TempDir::new().unwrap();
+    let shared_root = tmp.path().join("kindle-shared");
+    let data_dir = tmp.path().join("data");
+
+    let (mut reg1, rep1) = load_shared_fonts(&data_dir, Some(&shared_root));
+    assert!(!rep1.using_fallback, "expected real SkrifaFace from SharedAssetStore");
+    assert!(rep1.sans_path.as_ref().is_some_and(|p| p.is_file()));
+    assert!(!rep1.sans_reused);
+
+    // Rasterize CJK & ASCII glyphs via FontRegistry + GlyphAtlas.
+    let bmp_a = reg1
+        .glyph(kindle_eink_ui::FontFamily::Sans, 32.0, 'A')
+        .expect("glyph A");
+    assert!(bmp_a.width > 0 && bmp_a.height > 0);
+    let bmp_cjk = reg1
+        .glyph(kindle_eink_ui::FontFamily::Sans, 32.0, '\u{4e2d}')
+        .expect("CJK glyph U+4E2D");
+    assert!(bmp_cjk.width > 0 && bmp_cjk.height > 0);
+
+    // Second load MUST hit O(1) deduplication preserving the exact shared file.
+    let (_reg2, rep2) = load_shared_fonts(&data_dir, Some(&shared_root));
+    assert!(rep2.sans_reused, "second load should reuse shared font inode");
+    assert_eq!(rep2.sans_path, rep1.sans_path);
+}
+
+#[test]
+fn perf_benchmark_measures_first_screen_and_six_non_flashing_page_turns() {
+    for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
+        let tmp = TempDir::new().unwrap();
+        let mut rt = make_runtime(profile, tmp.path());
+        let report = run_perf_benchmark(&mut rt, "headless", Instant::now()).unwrap();
+        assert_eq!(report.page_turns_ms.len(), 6);
+        assert!(report.all_non_flashing);
+        assert!(report.all_gc16_aligned_4px);
+        assert!(report.chrome_toggle_dirty_ratio < 0.25);
+
+        let out_json = tmp.path().join("bench.json");
+        write_perf_report(&out_json, &report).unwrap();
+        let parsed: PerfBenchReport =
+            serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+        assert_eq!(parsed.page_turns_ms.len(), 6);
+        assert_eq!(parsed.app, "bilicomics-eink");
+    }
+}

@@ -1,0 +1,775 @@
+//! Persistent application state and domain/store/demo bindings for the
+//! zero-Slint native E-ink manga client (`bilicomics-eink`).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use kindle_eink_ui::{FrontlightControl, SurfaceGeometry};
+use kindle_hw::frontlight::LightCapabilities;
+use kindle_hw::profile::DeviceProfile as HwProfile;
+use kindle_hw::refresh_policy::RefreshPreset;
+
+use crate::demo;
+use crate::domain::{Comic, ComicDetail, Episode, EpisodeAccess, ReadingAnchor, ReadingMode};
+use crate::platform::DeviceProfile;
+use crate::reader::{FitMode, PageDirection, SpatialDither};
+use crate::store::{DownloadRecord, DownloadStatus, Store};
+
+pub const ACCOUNT_DEMO: &str = "demo";
+pub const ACCOUNT_LOCAL: &str = "local";
+
+/// Launch configuration for [`crate::eink_ui::BiliEinkApp`].
+#[derive(Clone, Debug)]
+pub struct AppConfig {
+    pub data_dir: PathBuf,
+    pub device: DeviceProfile,
+    pub demo: bool,
+    pub offline: bool,
+    pub initial_screen: Screen,
+}
+
+impl AppConfig {
+    pub fn hw_profile(&self) -> HwProfile {
+        self.device.to_hw()
+    }
+}
+
+/// Top-level application screens.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Screen {
+    #[default]
+    Shelf,
+    Explore,
+    Search,
+    Detail,
+    Reader,
+    Downloads,
+    Account,
+    Sleep,
+}
+
+impl Screen {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "shelf" | "bookshelf" => Some(Self::Shelf),
+            "explore" | "discover" => Some(Self::Explore),
+            "search" => Some(Self::Search),
+            "detail" | "comic" => Some(Self::Detail),
+            "reader" | "read" => Some(Self::Reader),
+            "downloads" | "download" | "queue" => Some(Self::Downloads),
+            "account" | "settings" | "login" => Some(Self::Account),
+            "sleep" => Some(Self::Sleep),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shelf => "shelf",
+            Self::Explore => "explore",
+            Self::Search => "search",
+            Self::Detail => "detail",
+            Self::Reader => "reader",
+            Self::Downloads => "downloads",
+            Self::Account => "account",
+            Self::Sleep => "sleep",
+        }
+    }
+}
+
+/// Shelf filter chip selections.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ShelfFilter {
+    #[default]
+    All,
+    Reading,
+    Downloaded,
+    Favorites,
+}
+
+/// Shelf sorting options shown in the sort popover.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ShelfSort {
+    #[default]
+    Recent,
+    Title,
+    Progress,
+}
+
+impl ShelfSort {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "Recent",
+            Self::Title => "Title",
+            Self::Progress => "Progress",
+        }
+    }
+}
+
+/// Explore tab selections (categories & rankings).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ExploreTab {
+    #[default]
+    All,
+    Hot,
+    Completed,
+    New,
+}
+
+/// Active overlay sub-panel inside the Manga Reader.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReaderOverlay {
+    #[default]
+    None,
+    Episodes,
+    Settings,
+    Frontlight,
+    RefreshPolicy,
+}
+
+/// Active reading session state backed by `domain::ComicDetail` and `ReadingAnchor`.
+#[derive(Clone, Debug)]
+pub struct ReaderSession {
+    pub comic_id: String,
+    pub comic_title: String,
+    pub episode_id: String,
+    pub episode_title: String,
+    pub episode_index: usize,
+    pub page_index: usize,
+    pub total_pages: usize,
+    pub page_paths: Vec<PathBuf>,
+}
+
+/// Persistent preferences stored in SQLite `preferences` table.
+#[derive(Clone, Debug)]
+pub struct EinkPreferences {
+    pub direction: PageDirection,
+    pub fit: FitMode,
+    pub dither: SpatialDither,
+    pub refresh_preset: RefreshPreset,
+    pub full_refresh_every: u32,
+    pub sleep_cover_enabled: bool,
+    pub brightness: u8,
+    pub warmth: u8,
+}
+
+impl Default for EinkPreferences {
+    fn default() -> Self {
+        Self {
+            direction: PageDirection::RightToLeft,
+            fit: FitMode::Page,
+            dither: SpatialDither::Bayer8,
+            refresh_preset: RefreshPreset::Normal,
+            full_refresh_every: 6,
+            sleep_cover_enabled: true,
+            brightness: 12,
+            warmth: 8,
+        }
+    }
+}
+
+/// Core data container holding SQLite store, catalog, local asset paths,
+/// downloads, preferences, and frontlight controller.
+pub struct CoreState {
+    pub config: AppConfig,
+    pub account_id: String,
+    pub account_name: String,
+    pub store: Option<Store>,
+    pub comics: Vec<Comic>,
+    pub details: BTreeMap<String, ComicDetail>,
+    pub cover_paths: BTreeMap<String, PathBuf>,
+    pub episode_pages: BTreeMap<String, Vec<PathBuf>>,
+    pub downloads: Vec<DownloadRecord>,
+    pub prefs: EinkPreferences,
+    pub frontlight: FrontlightControl,
+    pub storage_usage_bytes: u64,
+    pub qr_payload: String,
+    pub qr_status: String,
+    pub qr_revision: u64,
+    pub surface_geom: SurfaceGeometry,
+}
+
+impl CoreState {
+    pub fn load(config: AppConfig, surface_geom: SurfaceGeometry) -> Self {
+        let account_id = if config.demo {
+            ACCOUNT_DEMO.to_owned()
+        } else {
+            ACCOUNT_LOCAL.to_owned()
+        };
+        let db_path = if config.demo {
+            config.data_dir.join("demo").join("state.sqlite3")
+        } else {
+            config.data_dir.join("state.sqlite3")
+        };
+
+        let mut store = Store::open(&db_path).ok();
+        let mut comics = Vec::new();
+        let mut details = BTreeMap::new();
+        let mut cover_paths = BTreeMap::new();
+        let mut episode_pages = BTreeMap::new();
+        let mut account_name = if config.demo {
+            "Demo Reader".to_owned()
+        } else if config.offline {
+            "Offline Reader".to_owned()
+        } else {
+            "Guest".to_owned()
+        };
+
+        if config.demo {
+            let demo_dir = config.data_dir.join("demo");
+            if let Ok(loaded) = demo::load(&demo_dir) {
+                account_name = loaded.account_name;
+                comics = loaded.comics;
+                for detail in loaded.details {
+                    details.insert(detail.comic.id.clone(), detail);
+                }
+                cover_paths = loaded.covers;
+                episode_pages = loaded.pages;
+                if let Some(st) = store.as_mut() {
+                    let _ = st.save_comics(&account_id, &comics);
+                    for detail in details.values() {
+                        let _ = st.save_detail(&account_id, detail);
+                    }
+                }
+            } else {
+                // Fallback synthetic catalog if demo assets dir is unavailable.
+                let (fallback_comics, fallback_details) = build_builtin_offline_catalog();
+                comics = fallback_comics;
+                details = fallback_details;
+            }
+        } else if let Some(st) = store.as_ref() {
+            if let Ok(saved) = st.load_comics(&account_id) {
+                comics = saved;
+            }
+            for comic in &comics {
+                if let Ok(Some(detail)) = st.load_detail(&account_id, &comic.id) {
+                    details.insert(comic.id.clone(), detail);
+                }
+            }
+        }
+
+        let downloads = store
+            .as_ref()
+            .and_then(|st| st.downloads(&account_id).ok())
+            .unwrap_or_default();
+
+        let storage_usage_bytes = store
+            .as_ref()
+            .and_then(|st| st.storage_usage(&account_id).ok())
+            .unwrap_or(0);
+
+        let prefs = load_preferences(store.as_ref(), &account_id);
+        let caps = LightCapabilities::from_profile(config.hw_profile().name());
+        let mut frontlight = FrontlightControl::new(caps);
+        frontlight.set_brightness(prefs.brightness);
+        frontlight.set_warmth(prefs.warmth);
+
+        let qr_status = if config.demo {
+            "Demo QR Login (offline)".to_owned()
+        } else if config.offline {
+            "Offline mode — connect to sign in".to_owned()
+        } else {
+            "Scan with Bilibili app to sign in".to_owned()
+        };
+
+        let mut state = Self {
+            config,
+            account_id,
+            account_name,
+            store,
+            comics,
+            details,
+            cover_paths,
+            episode_pages,
+            downloads,
+            prefs,
+            frontlight,
+            storage_usage_bytes,
+            qr_payload: "https://manga.bilibili.com/login?client=bilicomics-eink&v=1".to_owned(),
+            qr_status,
+            qr_revision: 1,
+            surface_geom,
+        };
+
+        // Seed one demo download entry in demo mode if queue is empty so Downloads screen is rich.
+        if state.config.demo && state.downloads.is_empty() && !state.comics.is_empty() {
+            let first = state.comics[0].clone();
+            let ep = state
+                .details
+                .get(&first.id)
+                .and_then(|d| d.episodes.first().cloned());
+            if let Some(ep) = ep {
+                let rec = DownloadRecord {
+                    id: format!("dl-{}-{}", first.id, ep.id),
+                    comic_id: first.id.clone(),
+                    episode_id: ep.id.clone(),
+                    revision: "demo-v1".to_owned(),
+                    title: ep.title.clone(),
+                    comic_title: first.title.clone(),
+                    status: DownloadStatus::Completed,
+                    total_pages: state
+                        .episode_pages
+                        .get(&ep.id)
+                        .map_or(8, |p| p.len() as u32),
+                    completed_pages: state
+                        .episode_pages
+                        .get(&ep.id)
+                        .map_or(8, |p| p.len() as u32),
+                    bytes: 1_240_000,
+                    error_code: None,
+                    generation: 1,
+                    priority: 1,
+                    created_at: unix_now(),
+                    updated_at: unix_now(),
+                    retained: true,
+                    refresh_source: false,
+                    terminal_event: None,
+                };
+                state.persist_download(rec);
+            }
+        }
+
+        state
+    }
+
+    pub fn save_preferences(&self) {
+        let Some(st) = self.store.as_ref() else {
+            return;
+        };
+        let _ = st.set_preference(&self.account_id, "eink_direction", &self.prefs.direction);
+        let _ = st.set_preference(&self.account_id, "eink_fit", &self.prefs.fit);
+        let _ = st.set_preference(&self.account_id, "eink_dither", &self.prefs.dither);
+        let _ = st.set_preference(
+            &self.account_id,
+            "eink_full_every",
+            &self.prefs.full_refresh_every,
+        );
+        let _ = st.set_preference(
+            &self.account_id,
+            "eink_sleep_cover",
+            &self.prefs.sleep_cover_enabled,
+        );
+        let _ = st.set_preference(&self.account_id, "eink_brightness", &self.prefs.brightness);
+        let _ = st.set_preference(&self.account_id, "eink_warmth", &self.prefs.warmth);
+        let preset_name = match self.prefs.refresh_preset {
+            RefreshPreset::HighQuality => "high_quality",
+            RefreshPreset::Fast => "fast",
+            RefreshPreset::Normal | RefreshPreset::KindleSwipe => "normal",
+        };
+        let _ = st.set_preference(&self.account_id, "eink_refresh_preset", &preset_name);
+    }
+
+    pub fn save_reading_anchor(&mut self, session: &ReaderSession) {
+        let now = unix_now();
+        let anchor = ReadingAnchor {
+            episode_id: session.episode_id.clone(),
+            revision: "local".to_owned(),
+            page_id: format!("p-{}", session.page_index),
+            page_index: session.page_index,
+            source_x: 0.0,
+            source_y: 0.0,
+            zoom_ratio: 1.0,
+            rotation: self.surface_geom.rotation.degrees() as u16,
+            mode: ReadingMode::Page,
+            finished: session.page_index + 1 >= session.total_pages,
+            updated_at: now,
+        };
+        if let Some(st) = self.store.as_ref() {
+            let _ = st.save_anchor(&self.account_id, &session.comic_id, &anchor);
+        }
+        if let Some(comic) = self.comics.iter_mut().find(|c| c.id == session.comic_id) {
+            comic.last_episode_id = Some(session.episode_id.clone());
+            comic.last_read_at = now;
+            if session.total_pages > 0 {
+                let pct = (((session.page_index + 1) * 100) / session.total_pages).min(100) as u32;
+                comic.progress = comic.progress.max(pct);
+            }
+            if let Some(st) = self.store.as_mut() {
+                let _ = st.save_comic(&self.account_id, comic);
+            }
+        }
+    }
+
+    pub fn load_reading_anchor(&self, comic_id: &str) -> Option<ReadingAnchor> {
+        self.store
+            .as_ref()
+            .and_then(|st| st.load_anchor(&self.account_id, comic_id).ok().flatten())
+    }
+
+    pub fn toggle_favorite(&mut self, comic_id: &str) -> bool {
+        let mut now_fav = false;
+        if let Some(comic) = self.comics.iter_mut().find(|c| c.id == comic_id) {
+            comic.favorite = !comic.favorite;
+            now_fav = comic.favorite;
+            if let Some(st) = self.store.as_mut() {
+                let _ = st.save_comic(&self.account_id, comic);
+            }
+        }
+        if let Some(detail) = self.details.get_mut(comic_id) {
+            detail.comic.favorite = now_fav;
+        }
+        now_fav
+    }
+
+    pub fn persist_download(&mut self, record: DownloadRecord) {
+        if let Some(st) = self.store.as_ref() {
+            let _ = st.save_download(&self.account_id, &record);
+        }
+        if let Some(slot) = self.downloads.iter_mut().find(|d| d.id == record.id) {
+            *slot = record;
+        } else {
+            self.downloads.insert(0, record);
+        }
+    }
+
+    pub fn queue_episode_download(&mut self, comic: &Comic, episode: &Episode) -> DownloadRecord {
+        let pages = self
+            .episode_pages
+            .get(&episode.id)
+            .map_or(10, |p| p.len() as u32);
+        let status = if self.config.demo {
+            DownloadStatus::Completed
+        } else {
+            DownloadStatus::Queued
+        };
+        let completed_pages = if status == DownloadStatus::Completed {
+            pages
+        } else {
+            0
+        };
+        let rec = DownloadRecord {
+            id: format!("dl-{}-{}", comic.id, episode.id),
+            comic_id: comic.id.clone(),
+            episode_id: episode.id.clone(),
+            revision: "local".to_owned(),
+            title: episode.title.clone(),
+            comic_title: comic.title.clone(),
+            status,
+            total_pages: pages,
+            completed_pages,
+            bytes: u64::from(completed_pages) * 145_000,
+            error_code: None,
+            generation: 1,
+            priority: 1,
+            created_at: unix_now(),
+            updated_at: unix_now(),
+            retained: true,
+            refresh_source: false,
+            terminal_event: None,
+        };
+        self.persist_download(rec.clone());
+        rec
+    }
+
+    pub fn is_comic_downloaded(&self, comic_id: &str) -> bool {
+        self.downloads
+            .iter()
+            .any(|d| d.comic_id == comic_id && d.status == DownloadStatus::Completed)
+    }
+
+    pub fn toggle_download_pause(&mut self, task_id: &str) {
+        if let Some(rec) = self.downloads.iter_mut().find(|d| d.id == task_id) {
+            rec.status = match rec.status {
+                DownloadStatus::Queued | DownloadStatus::Running => DownloadStatus::Paused,
+                DownloadStatus::Paused | DownloadStatus::Failed => DownloadStatus::Queued,
+                other => other,
+            };
+            rec.updated_at = unix_now();
+            if let Some(st) = self.store.as_ref() {
+                let _ = st.update_download_state(
+                    &self.account_id,
+                    &rec.id,
+                    rec.status,
+                    None,
+                    rec.updated_at,
+                );
+            }
+        }
+    }
+
+    pub fn cancel_download(&mut self, task_id: &str) {
+        if let Some(rec) = self.downloads.iter_mut().find(|d| d.id == task_id) {
+            rec.status = DownloadStatus::Cancelled;
+            rec.updated_at = unix_now();
+            if let Some(st) = self.store.as_ref() {
+                let _ = st.update_download_state(
+                    &self.account_id,
+                    &rec.id,
+                    DownloadStatus::Cancelled,
+                    None,
+                    rec.updated_at,
+                );
+            }
+        }
+    }
+
+    pub fn refresh_qr_challenge(&mut self) {
+        self.qr_revision = self.qr_revision.saturating_add(1);
+        self.qr_payload = format!(
+            "https://manga.bilibili.com/login?client=bilicomics-eink&rev={}&ts={}",
+            self.qr_revision,
+            unix_now()
+        );
+        self.qr_status = if self.config.demo {
+            format!("Demo QR #{} ready", self.qr_revision)
+        } else if self.config.offline {
+            "Offline mode — QR preview only".to_owned()
+        } else {
+            format!("QR #{} ready — scan with Bilibili", self.qr_revision)
+        };
+    }
+
+    pub fn filtered_shelf_comics(&self, filter: ShelfFilter, sort: ShelfSort) -> Vec<Comic> {
+        let mut items: Vec<Comic> = self
+            .comics
+            .iter()
+            .filter(|c| match filter {
+                ShelfFilter::All => true,
+                ShelfFilter::Reading => c.progress > 0 && !c.finished,
+                ShelfFilter::Downloaded => self.is_comic_downloaded(&c.id),
+                ShelfFilter::Favorites => c.favorite,
+            })
+            .cloned()
+            .collect();
+
+        match sort {
+            ShelfSort::Recent => {
+                items.sort_by(|a, b| {
+                    b.last_read_at
+                        .cmp(&a.last_read_at)
+                        .then_with(|| b.updated_at.cmp(&a.updated_at))
+                        .then_with(|| a.title.cmp(&b.title))
+                });
+            }
+            ShelfSort::Title => {
+                items.sort_by(|a, b| a.title.cmp(&b.title));
+            }
+            ShelfSort::Progress => {
+                items.sort_by(|a, b| {
+                    b.progress
+                        .cmp(&a.progress)
+                        .then_with(|| a.title.cmp(&b.title))
+                });
+            }
+        }
+        items
+    }
+
+    pub fn explore_comics(&self, tab: ExploreTab) -> Vec<Comic> {
+        let mut items: Vec<Comic> = self
+            .comics
+            .iter()
+            .filter(|c| match tab {
+                ExploreTab::All => true,
+                ExploreTab::Hot => c.favorite || c.chapter_count >= 10,
+                ExploreTab::Completed => c.finished,
+                ExploreTab::New => !c.finished,
+            })
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            items = self.comics.clone();
+        }
+        items
+    }
+
+    pub fn search_comics(&self, query: &str) -> Vec<Comic> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.comics.clone();
+        }
+        let needle = trimmed.to_ascii_lowercase();
+        self.comics
+            .iter()
+            .filter(|c| {
+                c.title.to_ascii_lowercase().contains(&needle)
+                    || c.author.to_ascii_lowercase().contains(&needle)
+                    || c.genre.to_ascii_lowercase().contains(&needle)
+                    || c.description.to_ascii_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn detail_for(&self, comic_id: &str) -> Option<ComicDetail> {
+        if let Some(detail) = self.details.get(comic_id) {
+            return Some(detail.clone());
+        }
+        let comic = self.comics.iter().find(|c| c.id == comic_id)?.clone();
+        Some(ComicDetail {
+            comic: comic.clone(),
+            episodes: vec![Episode {
+                id: format!("{}-ep1", comic.id),
+                comic_id: comic.id,
+                title: "Episode 1".to_owned(),
+                short_title: "1".to_owned(),
+                order: 1.0,
+                access: EpisodeAccess::Free,
+                expires_at: None,
+                pay_gold: None,
+                read: false,
+                extra: serde_json::Value::Null,
+            }],
+            extra: serde_json::Value::Null,
+        })
+    }
+
+    pub fn build_reader_session(
+        &self,
+        comic_id: &str,
+        episode_index: Option<usize>,
+    ) -> Option<ReaderSession> {
+        let detail = self.detail_for(comic_id)?;
+        let anchor = self.load_reading_anchor(comic_id);
+        let ep_idx = episode_index
+            .or_else(|| {
+                anchor.as_ref().and_then(|a| {
+                    detail
+                        .episodes
+                        .iter()
+                        .position(|e| e.id == a.episode_id)
+                })
+            })
+            .unwrap_or(0)
+            .min(detail.episodes.len().saturating_sub(1));
+
+        let episode = detail.episodes.get(ep_idx)?;
+        let page_paths = self
+            .episode_pages
+            .get(&episode.id)
+            .cloned()
+            .unwrap_or_default();
+        let total_pages = page_paths.len().max(12);
+        let page_index = anchor
+            .filter(|a| a.episode_id == episode.id && episode_index.is_none())
+            .map_or(0, |a| a.page_index.min(total_pages.saturating_sub(1)));
+
+        Some(ReaderSession {
+            comic_id: detail.comic.id,
+            comic_title: detail.comic.title,
+            episode_id: episode.id.clone(),
+            episode_title: if episode.title.is_empty() {
+                format!("Ep {}", episode.short_title)
+            } else {
+                episode.title.clone()
+            },
+            episode_index: ep_idx,
+            page_index,
+            total_pages,
+            page_paths,
+        })
+    }
+}
+
+fn load_preferences(store: Option<&Store>, account: &str) -> EinkPreferences {
+    let mut prefs = EinkPreferences::default();
+    let Some(st) = store else {
+        return prefs;
+    };
+    if let Ok(Some(dir)) = st.preference::<PageDirection>(account, "eink_direction") {
+        prefs.direction = dir;
+    }
+    if let Ok(Some(fit)) = st.preference::<FitMode>(account, "eink_fit") {
+        prefs.fit = fit;
+    }
+    if let Ok(Some(dither)) = st.preference::<SpatialDither>(account, "eink_dither") {
+        prefs.dither = dither;
+    }
+    if let Ok(Some(every)) = st.preference::<u32>(account, "eink_full_every") {
+        prefs.full_refresh_every = every.min(20);
+    }
+    if let Ok(Some(cover)) = st.preference::<bool>(account, "eink_sleep_cover") {
+        prefs.sleep_cover_enabled = cover;
+    }
+    if let Ok(Some(b)) = st.preference::<u8>(account, "eink_brightness") {
+        prefs.brightness = b.min(24);
+    }
+    if let Ok(Some(w)) = st.preference::<u8>(account, "eink_warmth") {
+        prefs.warmth = w.min(24);
+    }
+    if let Ok(Some(preset)) = st.preference::<String>(account, "eink_refresh_preset") {
+        prefs.refresh_preset = match preset.as_str() {
+            "high_quality" => RefreshPreset::HighQuality,
+            "fast" => RefreshPreset::Fast,
+            _ => RefreshPreset::Normal,
+        };
+    }
+    prefs
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn build_builtin_offline_catalog() -> (Vec<Comic>, BTreeMap<String, ComicDetail>) {
+    let entries = [
+        ("demo-1", "Ink Sea Chronicles", "Lin Xi", "Fantasy / Adventure", 24, 42, true, false),
+        ("demo-2", "Chang'an Night Tales", "Gu Qing", "Mystery / Historical", 18, 80, true, true),
+        ("demo-3", "Star Dome Voyages", "Shen Zhou", "Sci-Fi / Action", 36, 15, false, false),
+        ("demo-4", "Mountain & Sea Scroll", "Lu Bai", "Mythology / Art", 12, 0, true, false),
+        ("demo-5", "Frost City Journal", "Xu Mo", "Slice of Life", 16, 100, false, true),
+        ("demo-6", "Azure Blade Record", "Jiang Chuan", "Wuxia / Drama", 40, 25, true, false),
+        ("demo-7", "Deep Space Echo", "Zhou Yao", "Sci-Fi / Thriller", 20, 60, false, false),
+        ("demo-8", "Paper & Ink Days", "Su Jin", "Campus / Growth", 14, 0, false, true),
+    ];
+    let mut comics = Vec::new();
+    let mut details = BTreeMap::new();
+    for (idx, (id, title, author, genre, chapters, prog, fav, finished)) in
+        entries.iter().enumerate()
+    {
+        let comic = Comic {
+            id: (*id).to_owned(),
+            title: (*title).to_owned(),
+            author: (*author).to_owned(),
+            cover_url: String::new(),
+            description: format!("{title} - {genre} curated offline manga edition for Kindle E-ink."),
+            genre: (*genre).to_owned(),
+            latest_episode_id: Some(format!("{id}-ep{chapters}")),
+            latest_episode_title: format!("Episode {chapters}"),
+            latest_order: f64::from(*chapters),
+            chapter_count: *chapters,
+            progress: *prog,
+            favorite: *fav,
+            finished: *finished,
+            updated_at: 1_700_000_000 + (idx as i64) * 1000,
+            last_episode_id: if *prog > 0 {
+                Some(format!("{id}-ep1"))
+            } else {
+                None
+            },
+            last_read_at: if *prog > 0 {
+                1_700_010_000 + (idx as i64) * 100
+            } else {
+                0
+            },
+            extra: serde_json::Value::Null,
+        };
+        let episodes: Vec<Episode> = (1..=(*chapters).min(12))
+            .map(|ep| Episode {
+                id: format!("{id}-ep{ep}"),
+                comic_id: (*id).to_owned(),
+                title: format!("Episode {ep}"),
+                short_title: ep.to_string(),
+                order: f64::from(ep),
+                access: EpisodeAccess::Free,
+                expires_at: None,
+                pay_gold: None,
+                read: ep <= (*prog / 15),
+                extra: serde_json::Value::Null,
+            })
+            .collect();
+        details.insert(
+            (*id).to_owned(),
+            ComicDetail {
+                comic: comic.clone(),
+                episodes,
+                extra: serde_json::Value::Null,
+            },
+        );
+        comics.push(comic);
+    }
+    (comics, details)
+}

@@ -124,8 +124,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/i18n");
     println!("cargo:rerun-if-changed=assets/design-tokens.json");
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
-    prepare_bundled_fonts(&output);
-    prepare_startup_subsets(&output);
+    if env::var_os("CARGO_FEATURE_SLINT_UI").is_some() {
+        prepare_bundled_fonts(&output);
+        prepare_startup_subsets(&output);
+    }
     prepare_pinyin_dictionary(&output);
     let mut paths: Vec<_> = fs::read_dir("assets/i18n")
         .expect("Read translation directory")

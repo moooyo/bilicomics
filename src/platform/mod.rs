@@ -420,6 +420,7 @@ fn spawn_wake_guard(
 }
 
 /// Call after creating the window, before starting its event loop.
+#[cfg(feature = "slint-ui")]
 pub fn configure_window(
     window: &slint::Window,
     platform: &Platform,

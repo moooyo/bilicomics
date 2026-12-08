@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER_SRC = ROOT / "packaging" / "kindle" / "bilicomics_launcher.c"
 DBUS_DIR = ROOT / "third_party" / "kindle-dev-kit" / "c" / "dbus_lipc"
 DBUS_SRC = DBUS_DIR / "kindle_dbus.c"
+UPSTART_DBUS_SRC = DBUS_DIR / "kindle_upstart_dbus.c"
 POWER_OBS_SRC = DBUS_DIR / "kindle_power_observer.c"
 NATIVE_QUERY_DIR = ROOT / "third_party" / "kindle-dev-kit" / "c" / "native_query"
 EVDEV_SRC = NATIVE_QUERY_DIR / "kindle_evdev_probe.c"
@@ -26,6 +27,7 @@ HOT_PAGES_DIR = ROOT / "third_party" / "kindle-dev-kit" / "c" / "hot_pages"
 HOT_PAGES_SRC = HOT_PAGES_DIR / "kindle_hot_pages.c"
 LAUNCHER_LIB_DIR = ROOT / "third_party" / "kindle-dev-kit" / "c" / "launcher"
 LAUNCHER_LIB_SRC = LAUNCHER_LIB_DIR / "kindle_launcher.c"
+IPC_SOCK_SRC = LAUNCHER_LIB_DIR / "kindle_ipc_sock.c"
 DISPLAY_CTL_SRC = LAUNCHER_LIB_DIR / "kindle_display_ctl.c"
 COVER_SLEEP_SRC = LAUNCHER_LIB_DIR / "kindle_cover_sleep.c"
 SUPERVISOR_SRC = LAUNCHER_LIB_DIR / "kindle_supervisor.c"
@@ -157,9 +159,9 @@ class NativeLauncherTests(unittest.TestCase):
                 "-I", str(HOT_PAGES_DIR),
                 "-I", str(LAUNCHER_LIB_DIR),
                 "-o", str(cls.binary),
-                str(LAUNCHER_SRC), str(DBUS_SRC), str(POWER_OBS_SRC), str(EVDEV_SRC),
+                str(LAUNCHER_SRC), str(DBUS_SRC), str(UPSTART_DBUS_SRC), str(POWER_OBS_SRC), str(EVDEV_SRC),
                 str(NATIVE_QUERY_SRC), str(SNAPSHOT_SRC),
-                str(HOT_PAGES_SRC), str(LAUNCHER_LIB_SRC),
+                str(HOT_PAGES_SRC), str(LAUNCHER_LIB_SRC), str(IPC_SOCK_SRC),
                 str(DISPLAY_CTL_SRC), str(COVER_SLEEP_SRC), str(SUPERVISOR_SRC),
                 str(SUPERVISOR_RUNNER_SRC),
             ],

@@ -8,23 +8,36 @@ publish = false
 default-run = "bilicomics"
 
 [[bin]]
+name = "bilicomics"
+path = "src/main.rs"
+required-features = ["slint-ui"]
+
+[[bin]]
+name = "bilicomics-eink"
+path = "src/bin/bilicomics_eink.rs"
+required-features = ["eink-native"]
+
+[[bin]]
 name = "kindle-launcher-helper"
 path = "src/bin/kindle-launcher-helper.rs"
 required-features = ["kindle"]
 
 [features]
 default = ["desktop"]
-desktop = ["slint/backend-winit", "slint/renderer-software"]
-kindle = ["dep:slint-backend-kindle", "kindle-imaging/c-neon"]
+slint-ui = ["dep:slint", "dep:bilicomics-ui", "dep:clap"]
+desktop = ["slint-ui", "slint/backend-winit", "slint/renderer-software"]
+kindle = ["slint-ui", "dep:slint-backend-kindle", "kindle-imaging/c-neon"]
+eink-native = ["dep:kindle-eink-ui", "kindle-imaging/c-neon"]
 
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
-bilicomics-ui = { path = "ui/crate" }
+bilicomics-ui = { path = "ui/crate", optional = true }
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+kindle-eink-ui = { path = "third_party/kindle-dev-kit/crates/kindle-eink-ui", optional = true }
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
 kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages" }
 kindle-hw = { path = "third_party/kindle-dev-kit/crates/kindle-hw" }
@@ -37,7 +50,7 @@ ring = "0.17"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-slint = { version = "=1.17.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "unstable-fontique-010"] }
+slint = { version = "=1.17.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "unstable-fontique-010"], optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs"] }
 url = "2"
@@ -92,6 +105,9 @@ opt-level = 3
 [profile.release.package.slint-backend-kindle]
 opt-level = 3
 
+[profile.release.package.kindle-eink-ui]
+opt-level = 3
+
 [profile.release.package.kindle-imaging]
 opt-level = 3
 
@@ -117,10 +133,10 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.skrifa]
-opt-level = 3
+opt-level = "z"
 
 [profile.release.package.read-fonts]
-opt-level = 3
+opt-level = "z"
 
 [profile.release.package.fontique]
 opt-level = 3

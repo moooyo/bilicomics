@@ -7,7 +7,7 @@ pub use kindle_ime::{Candidate, Dictionary, InputIntent, InputLanguage};
 
 const DEFAULT_PAGE_SIZE: usize = 6;
 
-fn bundled_dictionary() -> &'static Dictionary {
+pub fn bundled_dictionary() -> &'static Dictionary {
     static DICTIONARY: OnceLock<Dictionary> = OnceLock::new();
     DICTIONARY.get_or_init(|| {
         use std::io::Read;

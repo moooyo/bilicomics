@@ -451,6 +451,7 @@ dependencies = [
  "flate2",
  "gif",
  "image",
+ "kindle-eink-ui",
  "kindle-fonts",
  "kindle-hot-pages",
  "kindle-hw",
@@ -2703,6 +2704,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "kindle-eink-ui"
+version = "0.1.0"
+dependencies = [
+ "kindle-hw",
+ "kindle-imaging",
+ "kindle-ime",
+ "kindle-text-layout",
+ "libc",
+ "skrifa",
+]
+
+[[package]]
 name = "kindle-fonts"
 version = "0.1.0"
 dependencies = [
@@ -2734,6 +2747,10 @@ dependencies = [
 
 [[package]]
 name = "kindle-ime"
+version = "0.1.0"
+
+[[package]]
+name = "kindle-text-layout"
 version = "0.1.0"
 
 [[package]]

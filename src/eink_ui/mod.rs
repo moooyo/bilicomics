@@ -1,0 +1,23 @@
+//! Zero-Slint native Kindle E-ink manga frontend built directly atop
+//! `kindle-eink-ui`, `kindle-fonts::SharedAssetStore`, `kindle-imaging`,
+//! and `bilicomics`'s Slint-free domain, SQLite store, demo catalog, and reader core.
+
+pub mod app;
+pub mod bench;
+pub mod fonts;
+pub mod imaging;
+pub mod state;
+
+#[cfg(test)]
+mod tests;
+
+pub use app::{BiliAction, BiliEinkApp};
+pub use bench::{PerfBenchReport, run_perf_benchmark};
+pub use fonts::{SharedFontReport, load_shared_fonts};
+pub use imaging::{
+    MangaImagePipeline, decode_image_to_gray8, encode_preencoded_canvas, prepare_cover_thumb,
+    prepare_manga_page, render_qr_image,
+};
+pub use state::{
+    AppConfig, ExploreTab, ReaderOverlay, Screen, ShelfFilter, ShelfSort,
+};
