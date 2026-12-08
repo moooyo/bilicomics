@@ -73,16 +73,28 @@ if [ "$MODE" = byte-verified ]; then
     done
     mkdir "$STAGING"
 fi
-ORDER_PROFILE="$ROOT/app/packaging/kindle/linker-profile.json"
-ORDER_SCRIPT="$CARGO_TARGET_DIR/startup-text-order.ld"
-if [ -f "$ORDER_PROFILE" ]; then
-    python3 "$ROOT/app/third_party/kindle-dev-kit/linker/generate_linker_script.py" \
-        --profile "$ORDER_PROFILE" \
-        --output "$ORDER_SCRIPT"
-    export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-feature=+neon -C link-arg=-Wl,-T,$ORDER_SCRIPT"
+RODATA_BUCKETS_LD="$ROOT/app/third_party/kindle-dev-kit/linker/kindle-rodata-buckets.ld"
+USE_SYMBOL_ORDERING=0
+if [ "$CARGO_PROFILE" = "release" ] && [ "${BILICOMICS_SYMBOL_ORDERING:-1}" = "1" ]; then
+    USE_SYMBOL_ORDERING=1
 fi
-cargo zigbuild --locked --offline --profile "$CARGO_PROFILE" --target "$TARGET" \
-    --no-default-features --features kindle --bins > artifacts/verification/kindle-build.log 2>&1 || {
+{
+    PATH="$(dirname "$ZIG_BIN"):$PATH" \
+    KINDLE_WORK_DIR="$ROOT/app" \
+    KINDLE_TARGET="$TARGET" \
+    KINDLE_APP_FEATURES="kindle" \
+    KINDLE_CARGO_PROFILE="$CARGO_PROFILE" \
+    CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+    KINDLE_CARGO_OFFLINE=1 \
+    KINDLE_CARGO_EXTRA_ARGS="--bin bilicomics" \
+    KINDLE_SYMBOL_ORDERING="$USE_SYMBOL_ORDERING" \
+    KINDLE_TRACE_SYMBOLS="$ROOT/app/packaging/kindle/startup-trace-symbols.txt" \
+    KINDLE_RODATA_SCRIPT="$RODATA_BUCKETS_LD" \
+        sh "$ROOT/app/third_party/kindle-dev-kit/linker/build-ordered.sh" "$ROOT/app" && \
+    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-feature=+neon" \
+        cargo zigbuild --locked --offline --profile "$CARGO_PROFILE" --target "$TARGET" \
+        --no-default-features --features kindle --bin kindle-launcher-helper
+} > artifacts/verification/kindle-build.log 2>&1 || {
     cat artifacts/verification/kindle-build.log; exit 1;
 }
 "$ZIG_BIN" cc -target arm-linux-musleabihf -Os -static -Wall -Wextra -Werror \
