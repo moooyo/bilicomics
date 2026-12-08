@@ -256,11 +256,12 @@ fn run_kindle(
         let report = run_perf_benchmark(&mut rt, "kindle_fb", process_start)?;
         write_perf_report(bench_path, &report)?;
         println!(
-            "bilicomics [kindle_fb {}]: first_screen={:.2}ms avg_turn={:.2}ms p50={:.2}ms non_flashing={}",
+            "bilicomics [kindle_fb {}]: first_screen={:.2}ms gc16_p50={:.2}ms fast_{}_p50={:.2}ms non_flashing={}",
             report.device,
             report.first_screen_ms,
-            report.page_turn_avg_ms,
             report.page_turn_p50_ms,
+            report.fast_waveform,
+            report.fast_page_turn_p50_ms,
             report.all_non_flashing
         );
         return Ok(());

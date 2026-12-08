@@ -33,6 +33,9 @@ pub struct PerfBenchReport {
     pub page_turn_avg_ms: f64,
     pub page_turn_p50_ms: f64,
     pub page_turn_max_ms: f64,
+    pub fast_page_turns_ms: Vec<f64>,
+    pub fast_page_turn_p50_ms: f64,
+    pub fast_waveform: String,
     pub all_non_flashing: bool,
     pub all_gc16_aligned_4px: bool,
     pub chrome_toggle_dirty_ratio: f32,
@@ -143,6 +146,33 @@ pub fn run_perf_benchmark<B: DisplayBackend>(
         }
     }
 
+    // 3b. Measure 6 consecutive Fast-mode (16-level GL16, non-flashing) turns.
+    rt.set_refresh_policy(RefreshPolicyConfig {
+        preset: RefreshPreset::Fast,
+        reader_full_every: 20,
+        ..RefreshPolicyConfig::default()
+    });
+    let mut fast_page_turns_ms = Vec::with_capacity(6);
+    let mut fast_waveform = String::from("None");
+    for _ in 0..6 {
+        let t_turn = Instant::now();
+        let plan = rt
+            .dispatch(BiliAction::ReaderPrevPage)
+            .context("fast manga page turn")?;
+        rt.backend_mut()
+            .wait_for_complete()
+            .context("wait for fast page turn complete")?;
+        fast_page_turns_ms.push(round3(t_turn.elapsed().as_secs_f64() * 1000.0));
+        fast_waveform = format!("{:?}", plan.waveform);
+    }
+    let mut fast_sorted = fast_page_turns_ms.clone();
+    fast_sorted.sort_by(|a, b| a.total_cmp(b));
+    let fast_p50 = if fast_sorted.is_empty() {
+        0.0
+    } else {
+        fast_sorted[fast_sorted.len() / 2]
+    };
+
     // 4. Measure reader chrome overlay toggle dirty ratio.
     let chrome_plan = rt
         .dispatch(BiliAction::ReaderToggleChrome)
@@ -174,6 +204,9 @@ pub fn run_perf_benchmark<B: DisplayBackend>(
         page_turn_avg_ms: round3(avg),
         page_turn_p50_ms: round3(p50),
         page_turn_max_ms: round3(max),
+        fast_page_turns_ms,
+        fast_page_turn_p50_ms: round3(fast_p50),
+        fast_waveform,
         all_non_flashing,
         all_gc16_aligned_4px,
         chrome_toggle_dirty_ratio,

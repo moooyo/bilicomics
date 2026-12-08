@@ -75,6 +75,7 @@ pub enum BiliAction {
     ToggleSleepCover,
     ClearImageCache,
     WarmVisibleCovers,
+    FlushReadingProgress,
     EnterSleepCover,
     ExitSleepCover,
     SyncGeometry(SurfaceGeometry),
@@ -106,7 +107,14 @@ pub struct BiliEinkApp {
     pub reader_episode_page: usize,
     pub downloads_page: usize,
     pub qr_image: Option<GrayImageRef>,
+    pub anchor_dirty: bool,
     pub toast_message: Option<String>,
+}
+
+impl Drop for BiliEinkApp {
+    fn drop(&mut self) {
+        self.flush_reading_progress();
+    }
 }
 
 impl BiliEinkApp {
@@ -143,6 +151,7 @@ impl BiliEinkApp {
             reader_episode_page: 1,
             downloads_page: 1,
             qr_image,
+            anchor_dirty: false,
             toast_message: None,
         };
 
@@ -346,13 +355,21 @@ impl BiliEinkApp {
         if changed {
             self.toast_message = None;
             self.refresh_current_reader_page();
-            self.prewarm_adjacent_pages();
-            if let Some(session) = self.reader.as_ref().cloned() {
-                self.core.save_reading_anchor(&session);
-            }
+            // Defer SQLite anchor persistence off the synchronous page-turn
+            // critical path; flushed on exit/sleep/navigation/drop.
+            self.anchor_dirty = true;
             RefreshIntent::PageTurn { swipe }
         } else {
             RefreshIntent::UiNormal
+        }
+    }
+
+    pub fn flush_reading_progress(&mut self) {
+        if self.anchor_dirty {
+            self.anchor_dirty = false;
+            if let Some(session) = self.reader.as_ref().cloned() {
+                self.core.save_reading_anchor(&session);
+            }
         }
     }
 
@@ -1517,6 +1534,9 @@ impl EinkApp for BiliEinkApp {
     fn update(&mut self, action: BiliAction, ctx: &mut AppContext<BiliAction>) {
         match action {
             BiliAction::Navigate(target) => {
+                if self.screen == Screen::Reader && target != Screen::Reader {
+                    self.flush_reading_progress();
+                }
                 self.sort_popover_open = false;
                 self.toast_message = None;
                 self.screen = target;
@@ -1733,7 +1753,11 @@ impl EinkApp for BiliEinkApp {
                     ctx.request_refresh(RefreshIntent::UiNormal);
                 }
             }
+            BiliAction::FlushReadingProgress => {
+                self.flush_reading_progress();
+            }
             BiliAction::EnterSleepCover => {
+                self.flush_reading_progress();
                 if self.screen != Screen::Sleep {
                     self.return_screen = self.screen;
                 }
