@@ -487,10 +487,76 @@ fn plan_fit_crop(sw: u32, sh: u32, cw: u32, ch: u32, fit: FitMode) -> (SourceRec
     }
 }
 
+const COVER_THUMB_MAGIC: &[u8; 4] = b"KTHM";
+
+fn cover_thumb_cache_path(
+    dir: &Path,
+    src_path: &Path,
+    max_w: u32,
+    max_h: u32,
+) -> Option<std::path::PathBuf> {
+    let meta = std::fs::metadata(src_path).ok()?;
+    let len = meta.len();
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0u64, |d| d.as_secs());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(&mut hash, src_path.to_string_lossy().as_bytes());
+    feed(&mut hash, &len.to_le_bytes());
+    feed(&mut hash, &mtime_secs.to_le_bytes());
+    feed(&mut hash, &max_w.to_le_bytes());
+    feed(&mut hash, &max_h.to_le_bytes());
+    Some(dir.join(format!("{hash:016x}_{max_w}x{max_h}.g8")))
+}
+
+fn read_cached_cover_thumb(path: &Path) -> Option<GrayImageRef> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 12 || &bytes[..4] != COVER_THUMB_MAGIC {
+        return None;
+    }
+    let w = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let h = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let expected = (w as usize).checked_mul(h as usize)?;
+    if w == 0 || h == 0 || bytes.len() != 12 + expected {
+        return None;
+    }
+    Some(GrayImageRef::from_vec(
+        bytes[12..].to_vec(),
+        w,
+        h,
+        next_image_generation(),
+        SurfaceClass::UiGray,
+    ))
+}
+
+fn write_cached_cover_thumb(cache_path: &Path, img: &GrayImageRef) {
+    if let Some(parent) = cache_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut buf = Vec::with_capacity(12 + img.pixels.len());
+    buf.extend_from_slice(COVER_THUMB_MAGIC);
+    buf.extend_from_slice(&img.width.to_le_bytes());
+    buf.extend_from_slice(&img.height.to_le_bytes());
+    buf.extend_from_slice(&img.pixels);
+    let tmp = cache_path.with_extension("g8.tmp");
+    if std::fs::write(&tmp, &buf).is_ok() {
+        let _ = std::fs::rename(&tmp, cache_path);
+    }
+}
+
 /// Bounded in-memory cache of cover thumbnails and pre-encoded manga pages.
 #[derive(Default)]
 pub struct MangaImagePipeline {
     covers: HashMap<String, GrayImageRef>,
+    cover_thumb_dir: Option<std::path::PathBuf>,
     pages: HashMap<(String, usize, &'static str, SpatialDither, Rotation, bool), GrayImageRef>,
     page_order: std::collections::VecDeque<(String, usize, &'static str, SpatialDither, Rotation, bool)>,
     max_cached_pages: usize,
@@ -500,17 +566,29 @@ impl MangaImagePipeline {
     pub fn new(max_cached_pages: usize) -> Self {
         Self {
             covers: HashMap::new(),
+            cover_thumb_dir: None,
             pages: HashMap::new(),
             page_order: std::collections::VecDeque::new(),
             max_cached_pages: max_cached_pages.max(4),
         }
     }
 
+    pub fn with_cover_thumb_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.cover_thumb_dir = Some(dir);
+        self
+    }
+
     pub fn get_cover(&self, comic_id: &str) -> Option<GrayImageRef> {
         self.covers.get(comic_id).cloned()
     }
 
-    pub fn load_or_get_cover(
+    pub fn cached_cover_count(&self) -> usize {
+        self.covers.len()
+    }
+
+    /// Fast Frame #1 cover lookup: checks RAM and pre-resized `.g8` disk cache
+    /// only, never running synchronous PNG/JPEG decoding on the startup path.
+    pub fn load_cached_cover_only(
         &mut self,
         comic_id: &str,
         path: &Path,
@@ -520,7 +598,29 @@ impl MangaImagePipeline {
         if let Some(existing) = self.covers.get(comic_id) {
             return Some(existing.clone());
         }
+        let dir = self.cover_thumb_dir.as_deref()?;
+        let cache_path = cover_thumb_cache_path(dir, path, max_w, max_h)?;
+        let img = read_cached_cover_thumb(&cache_path)?;
+        self.covers.insert(comic_id.to_owned(), img.clone());
+        Some(img)
+    }
+
+    pub fn load_or_get_cover(
+        &mut self,
+        comic_id: &str,
+        path: &Path,
+        max_w: u32,
+        max_h: u32,
+    ) -> Option<GrayImageRef> {
+        if let Some(existing) = self.load_cached_cover_only(comic_id, path, max_w, max_h) {
+            return Some(existing);
+        }
         let img = prepare_cover_thumb(path, max_w, max_h, next_image_generation()).ok()?;
+        if let Some(dir) = self.cover_thumb_dir.as_deref()
+            && let Some(cache_path) = cover_thumb_cache_path(dir, path, max_w, max_h)
+        {
+            write_cached_cover_thumb(&cache_path, &img);
+        }
         self.covers.insert(comic_id.to_owned(), img.clone());
         Some(img)
     }

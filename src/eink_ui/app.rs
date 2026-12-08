@@ -74,6 +74,7 @@ pub enum BiliAction {
     RefreshQr,
     ToggleSleepCover,
     ClearImageCache,
+    WarmVisibleCovers,
     EnterSleepCover,
     ExitSleepCover,
     SyncGeometry(SurfaceGeometry),
@@ -119,9 +120,10 @@ impl BiliEinkApp {
         // first-screen Shelf startup never pays QR encoding overhead.
         let qr_image = None;
 
+        let cover_thumb_dir = core.config.data_dir.join("cover-thumbs");
         let mut app = Self {
             core,
-            pipeline: MangaImagePipeline::new(12),
+            pipeline: MangaImagePipeline::new(12).with_cover_thumb_dir(cover_thumb_dir),
             screen: Screen::Shelf,
             return_screen: Screen::Shelf,
             shelf_filter: ShelfFilter::All,
@@ -144,7 +146,9 @@ impl BiliEinkApp {
             toast_message: None,
         };
 
-        app.prewarm_shelf_covers();
+        // On Frame #1 only load already-cached pre-resized `.g8` thumbnails
+        // from disk; uncached PNG covers decode post-Frame-1 via WarmVisibleCovers.
+        app.prewarm_cached_shelf_covers();
         app.apply_initial_screen(initial_screen);
         app
     }
@@ -198,7 +202,29 @@ impl BiliEinkApp {
         }
     }
 
-    pub fn prewarm_shelf_covers(&mut self) {
+    /// Load only pre-resized `.g8` cached shelf covers without PNG decoding.
+    pub fn prewarm_cached_shelf_covers(&mut self) {
+        let (max_w, max_h) = if self.core.config.device.is_scribe() {
+            (360, 480)
+        } else {
+            (280, 360)
+        };
+        let ids: Vec<String> = self
+            .core
+            .comics
+            .iter()
+            .take(8)
+            .map(|c| c.id.clone())
+            .collect();
+        for id in ids {
+            if let Some(path) = self.core.cover_paths.get(&id).cloned() {
+                let _ = self.pipeline.load_cached_cover_only(&id, &path, max_w, max_h);
+            }
+        }
+    }
+
+    pub fn prewarm_shelf_covers(&mut self) -> usize {
+        let before = self.pipeline.cached_cover_count();
         let max_w = if self.core.config.device.is_scribe() {
             360
         } else {
@@ -221,6 +247,7 @@ impl BiliEinkApp {
                 let _ = self.pipeline.load_or_get_cover(&id, &path, max_w, max_h);
             }
         }
+        self.pipeline.cached_cover_count().saturating_sub(before)
     }
 
     fn cover_for(&self, comic_id: &str) -> Option<GrayImageRef> {
@@ -1700,6 +1727,11 @@ impl EinkApp for BiliEinkApp {
                 self.pipeline.clear_pages();
                 self.toast_message = Some("Page cache cleared".to_owned());
                 ctx.request_refresh(RefreshIntent::UiNormal);
+            }
+            BiliAction::WarmVisibleCovers => {
+                if self.prewarm_shelf_covers() > 0 {
+                    ctx.request_refresh(RefreshIntent::UiNormal);
+                }
             }
             BiliAction::EnterSleepCover => {
                 if self.screen != Screen::Sleep {

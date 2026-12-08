@@ -283,6 +283,11 @@ fn run_kindle(
             }
         });
 
+    // Decode any uncached shelf PNG covers immediately after Frame #1 paints
+    // so first-screen startup is never blocked on image decompression.
+    core.timers_mut()
+        .schedule_after(2, Duration::from_millis(16), BiliAction::WarmVisibleCovers);
+
     if let Some(ms) = cli.exit_after_ms {
         core.timers_mut()
             .schedule_after(1, Duration::from_millis(ms), BiliAction::Quit);
