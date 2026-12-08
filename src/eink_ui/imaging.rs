@@ -1,20 +1,27 @@
 //! Zero-copy E-ink manga page, cover thumbnail, and binary QR imaging pipeline
-//! backed directly by `kindle-imaging` (`turbo-jpeg`, `webp-luma`, `png-luma`,
-//! `triangle_q15`, `spatial_dither`, `render_qr_matrix_gray8`) and pre-encoded
-//! `FrameRenderSpec` physical framebuffer scanout buffers.
+//! backed directly by `kindle-comic-kit` (`CoverThumbStore`, `ComicPrefetchPipeline`),
+//! `kindle-imaging` (`turbo-jpeg`, `webp-luma`, `png-luma`, `triangle_q15`,
+//! `spatial_dither`, `preencode_native_gray`), and `kindle_eink_ui::render_qr_image_gray8`.
 
-use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use kindle_eink_ui::{GrayImageRef, Rotation, SurfaceClass};
-use kindle_hw::epdc::{FrameRenderSpec, encode_native_gray};
+use kindle_comic_kit::{
+    ComicPageDecoder, ComicPrefetchPipeline, CoverThumbConfig, CoverThumbStore, DecodedGrayPage,
+    KPW6_RAM_BUDGET_BYTES, PrefetchPipelineConfig, PreparedComicPage, SCRIBE_RAM_BUDGET_BYTES,
+    SpreadPair, VerticalStripState, ZoomPanState,
+};
+use kindle_eink_ui::{
+    GrayImageRef, Rotation, SurfaceClass, SurfaceGeometry, render_qr_image_gray8,
+};
+use kindle_hw::epdc::FrameRenderSpec;
 use kindle_imaging::{
     ImageAdmissionLimits, SourceRect, apply_spatial_dither, decode_png_direct_luma_with_cancel,
-    decode_turbo_jpeg_gray_with_cancel, decode_webp_direct_luma, render_qr_matrix_gray8,
+    decode_turbo_jpeg_gray_with_cancel, decode_webp_direct_luma, preencode_native_gray,
     resize_gray_triangle_q15, resize_gray_triangle_q15_fused_into_canvas,
 };
 
@@ -51,15 +58,25 @@ pub fn decode_image_to_gray8(path: &Path) -> Result<(Vec<u8>, u32, u32)> {
 
 /// Decode raw encoded image bytes into tightly packed 8-bit grayscale.
 pub fn decode_bytes_to_gray8(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
+    decode_bytes_to_gray8_with_cancel(bytes, || false)
+}
+
+pub fn decode_bytes_to_gray8_with_cancel(
+    bytes: &[u8],
+    is_cancelled: impl Fn() -> bool,
+) -> Result<(Vec<u8>, u32, u32)> {
     if bytes.is_empty() || bytes.len() > MAX_ENCODED_IMAGE_BYTES {
         bail!("image byte length {} out of bounds", bytes.len());
+    }
+    if is_cancelled() {
+        bail!("image decode cancelled");
     }
     let limits = admission_limits();
 
     // Fast path 1: JPEG via libjpeg-turbo direct luma.
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
         if let Ok((w, h, pixels)) =
-            decode_turbo_jpeg_gray_with_cancel(bytes, limits, true, None, || false)
+            decode_turbo_jpeg_gray_with_cancel(bytes, limits, true, None, &is_cancelled)
         {
             return Ok((pixels, w, h));
         }
@@ -80,7 +97,7 @@ pub fn decode_bytes_to_gray8(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
     // Fast path 3: PNG direct luma.
     if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
         if let Ok((w, h, pixels)) =
-            decode_png_direct_luma_with_cancel(bytes, limits, None, || false)
+            decode_png_direct_luma_with_cancel(bytes, limits, None, &is_cancelled)
         {
             return Ok((pixels, w, h));
         }
@@ -110,19 +127,19 @@ pub fn prepare_cover_thumb(
             &src,
             sw,
             sh,
-            SourceRect {
-                x: 0,
-                y: 0,
-                width: sw,
-                height: sh,
-            },
+            SourceRect::full(sw, sh),
             dw,
             dh,
         )
         .map_err(|e| anyhow::anyhow!("cover resize failed: {e}"))?
     };
-    apply_spatial_dither(&mut resized, dw as usize, dh as usize, kindle_imaging::SpatialDither::Bayer8)
-        .map_err(|e| anyhow::anyhow!("cover dither failed: {e}"))?;
+    apply_spatial_dither(
+        &mut resized,
+        dw as usize,
+        dh as usize,
+        kindle_imaging::SpatialDither::Bayer8,
+    )
+    .map_err(|e| anyhow::anyhow!("cover dither failed: {e}"))?;
     Ok(GrayImageRef::from_vec(
         resized,
         dw,
@@ -132,9 +149,41 @@ pub fn prepare_cover_thumb(
     ))
 }
 
+/// Pre-encode an upright canonical Gray8 canvas (`cw x ch`) into exact physical
+/// framebuffer scanout order via `kindle_imaging::preencode_native_gray`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_preencoded_canvas(
+    upright: &[u8],
+    cw: u32,
+    ch: u32,
+    fb_width: u32,
+    fb_height: u32,
+    rotation: Rotation,
+    inverted: bool,
+    generation: u64,
+    class: SurfaceClass,
+) -> GrayImageRef {
+    let native = preencode_native_gray(
+        upright,
+        cw,
+        ch,
+        rotation.degrees() as u16,
+        inverted,
+        fb_width as usize,
+    );
+    let spec = FrameRenderSpec {
+        width: fb_width,
+        height: fb_height,
+        rotation: rotation.degrees(),
+        invert: inverted,
+        black_and_white: false,
+    };
+    GrayImageRef::from_preencoded(Arc::from(native), spec, generation, class)
+}
+
 /// Prepare a full-screen manga page pre-encoded into the exact native physical
 /// framebuffer scanout layout (`FrameRenderSpec`), enabling zero-copy
-/// `copy_from_slice` blits during manga page turns!
+/// `copy_from_slice` blits during manga page turns.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_manga_page(
     path: &Path,
@@ -161,8 +210,6 @@ pub fn prepare_manga_page(
     )
 }
 
-/// Resize, center on white paper, spatially dither, and pre-encode a decoded
-/// Gray8 manga page into native physical framebuffer order (`SurfaceClass::PhotoRaw`).
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_manga_page_from_luma(
     src: &[u8],
@@ -176,18 +223,42 @@ pub fn prepare_manga_page_from_luma(
     dither: SpatialDither,
     generation: u64,
 ) -> Result<GrayImageRef> {
-    let (canvas_w, canvas_h) = match rotation {
-        Rotation::Deg0 | Rotation::Deg180 => (fb_width, fb_height),
-        Rotation::Deg90 | Rotation::Deg270 => (fb_height, fb_width),
-    };
-    let cw = canvas_w.max(1);
-    let ch = canvas_h.max(1);
-    let mut canvas = vec![0xFFu8; (cw as usize) * (ch as usize)];
+    let (cw, ch) = upright_canvas_size(fb_width, fb_height, rotation);
+    let mut canvas = fit_luma_into_canvas(src, sw, sh, cw, ch, fit)?;
+    apply_spatial_dither(&mut canvas, cw as usize, ch as usize, dither.to_imaging())
+        .map_err(|e| anyhow::anyhow!("manga page dither failed: {e}"))?;
+    Ok(encode_preencoded_canvas(
+        &canvas,
+        cw,
+        ch,
+        fb_width,
+        fb_height,
+        rotation,
+        inverted,
+        generation,
+        SurfaceClass::PhotoRaw,
+    ))
+}
 
+fn upright_canvas_size(fb_width: u32, fb_height: u32, rotation: Rotation) -> (u32, u32) {
+    match rotation {
+        Rotation::Deg0 | Rotation::Deg180 => (fb_width.max(1), fb_height.max(1)),
+        Rotation::Deg90 | Rotation::Deg270 => (fb_height.max(1), fb_width.max(1)),
+    }
+}
+
+fn fit_luma_into_canvas(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    cw: u32,
+    ch: u32,
+    fit: FitMode,
+) -> Result<Vec<u8>> {
+    let mut canvas = vec![0xFFu8; (cw as usize) * (ch as usize)];
     let (crop, dst_w, dst_h) = plan_fit_crop(sw, sh, cw, ch, fit);
     let dst_x = ((cw.saturating_sub(dst_w)) / 2) as usize;
     let dst_y = ((ch.saturating_sub(dst_h)) / 2) as usize;
-
     let _ = resize_gray_triangle_q15_fused_into_canvas::<()>(
         src,
         sw,
@@ -207,115 +278,27 @@ pub fn prepare_manga_page_from_luma(
         },
     )
     .map_err(|e| anyhow::anyhow!("manga page resize failed: {e:?}"))?;
-
-    apply_spatial_dither(&mut canvas, cw as usize, ch as usize, dither.to_imaging())
-        .map_err(|e| anyhow::anyhow!("manga page dither failed: {e}"))?;
-
-    Ok(encode_preencoded_canvas(
-        &canvas,
-        cw,
-        ch,
-        fb_width,
-        fb_height,
-        rotation,
-        inverted,
-        generation,
-        SurfaceClass::PhotoRaw,
-    ))
+    Ok(canvas)
 }
 
-/// Pre-encode an upright canonical Gray8 canvas (`cw x ch`) into exact physical
-/// framebuffer scanout order matching `FrameRenderSpec` for zero-copy blitting.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_preencoded_canvas(
-    upright: &[u8],
-    cw: u32,
-    ch: u32,
-    fb_width: u32,
-    fb_height: u32,
-    rotation: Rotation,
-    inverted: bool,
-    generation: u64,
-    class: SurfaceClass,
-) -> GrayImageRef {
-    let fb_w = fb_width as usize;
-    let fb_h = fb_height as usize;
-    let mut native = vec![encode_native_gray(0xFF, inverted); fb_w * fb_h];
-
-    match rotation {
-        Rotation::Deg0 => {
-            if !inverted {
-                native.copy_from_slice(upright);
-            } else {
-                for (dst, &src) in native.iter_mut().zip(upright.iter()) {
-                    *dst = !src;
-                }
-            }
-        }
-        Rotation::Deg90 => {
-            for y in 0..ch as usize {
-                let row = &upright[y * (cw as usize)..(y + 1) * (cw as usize)];
-                let fx = fb_w - 1 - y;
-                for (x, &luma) in row.iter().enumerate() {
-                    native[x * fb_w + fx] = encode_native_gray(luma, inverted);
-                }
-            }
-        }
-        Rotation::Deg180 => {
-            let total = fb_w * fb_h;
-            for (idx, &luma) in upright.iter().enumerate() {
-                native[total - 1 - idx] = encode_native_gray(luma, inverted);
-            }
-        }
-        Rotation::Deg270 => {
-            for y in 0..ch as usize {
-                let row = &upright[y * (cw as usize)..(y + 1) * (cw as usize)];
-                for (x, &luma) in row.iter().enumerate() {
-                    let fy = fb_h - 1 - x;
-                    native[fy * fb_w + y] = encode_native_gray(luma, inverted);
-                }
-            }
-        }
-    }
-
-    let spec = FrameRenderSpec {
-        width: fb_width,
-        height: fb_height,
-        rotation: rotation.degrees(),
-        invert: inverted,
-        black_and_white: false,
-    };
-    GrayImageRef::from_preencoded(Arc::from(native), spec, generation, class)
-}
-
-/// Generate a crisp deterministic synthetic manga page (with panel borders,
-/// screentone halftones, and page index stripes) pre-encoded for zero-copy
-/// scanout when local files are absent or during isolated tests.
-pub fn synthetic_manga_page(
-    fb_width: u32,
-    fb_height: u32,
-    rotation: Rotation,
-    inverted: bool,
-    page_seed: usize,
-    dither: SpatialDither,
-) -> GrayImageRef {
-    let (cw, ch) = match rotation {
-        Rotation::Deg0 | Rotation::Deg180 => (fb_width, fb_height),
-        Rotation::Deg90 | Rotation::Deg270 => (fb_height, fb_width),
-    };
-    let w = cw as usize;
-    let h = ch as usize;
+/// Deterministic upright Gray8 synthetic manga page used when local page files
+/// are absent or in offline demo/headless tests.
+pub fn synthetic_manga_gray8(cw: u32, ch: u32, page_seed: usize) -> Vec<u8> {
+    let w = cw.max(1) as usize;
+    let h = ch.max(1) as usize;
     let mut canvas = vec![0xFFu8; w * h];
-    let margin = (w / 18).max(16);
-    let gutter = (h / 40).max(12);
-    let mid_y = h / 2 + ((page_seed % 5) as usize) * 20;
+    let margin = (w / 18).max(16).min(w / 4);
+    let gutter = (h / 40).max(12).min(h / 8);
+    let mid_y = (h / 2 + ((page_seed % 5) * 20)).min(h.saturating_sub(margin + gutter + 16));
 
-    // Draw two crisp manga panels with subtle halftone tone gradients.
     let panels = [
         (margin, margin, w - margin, mid_y.saturating_sub(gutter)),
         (margin, mid_y + gutter, w - margin, h - margin),
     ];
     for (pidx, &(x0, y0, x1, y1)) in panels.iter().enumerate() {
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
         let base_tone = 155u8.saturating_sub(((page_seed * 17 + pidx * 31) % 90) as u8);
         for y in y0..y1 {
             let row = &mut canvas[y * w..(y + 1) * w];
@@ -331,8 +314,22 @@ pub fn synthetic_manga_page(
             }
         }
     }
+    canvas
+}
 
-    let _ = apply_spatial_dither(&mut canvas, w, h, dither.to_imaging());
+/// Generate a crisp deterministic synthetic manga page pre-encoded for zero-copy
+/// scanout when local files are absent or during isolated tests.
+pub fn synthetic_manga_page(
+    fb_width: u32,
+    fb_height: u32,
+    rotation: Rotation,
+    inverted: bool,
+    page_seed: usize,
+    dither: SpatialDither,
+) -> GrayImageRef {
+    let (cw, ch) = upright_canvas_size(fb_width, fb_height, rotation);
+    let mut canvas = synthetic_manga_gray8(cw, ch, page_seed);
+    let _ = apply_spatial_dither(&mut canvas, cw as usize, ch as usize, dither.to_imaging());
     encode_preencoded_canvas(
         &canvas,
         cw,
@@ -347,7 +344,7 @@ pub fn synthetic_manga_page(
 }
 
 /// Render a strict 0/255 binary QR code [`GrayImageRef`] via `qrcode` and
-/// `kindle_imaging::render_qr_matrix_gray8` tagged as [`SurfaceClass::Binary`].
+/// `kindle_eink_ui::render_qr_image_gray8` tagged as [`SurfaceClass::Binary`].
 pub fn render_qr_image(
     payload: &str,
     module_px: u32,
@@ -361,15 +358,8 @@ pub fn render_qr_image(
         .into_iter()
         .map(|c| matches!(c, qrcode::Color::Dark))
         .collect();
-    let (pixels, out_side) = render_qr_matrix_gray8(&modules, side, module_px.max(2), quiet_modules)
-        .map_err(|e| anyhow::anyhow!("render QR matrix failed: {e}"))?;
-    Ok(GrayImageRef::from_vec(
-        pixels,
-        out_side,
-        out_side,
-        generation,
-        SurfaceClass::Binary,
-    ))
+    render_qr_image_gray8(&modules, side, module_px.max(2), quiet_modules, generation)
+        .map_err(|e| anyhow::anyhow!("render QR matrix failed: {e}"))
 }
 
 fn fit_dimensions(sw: u32, sh: u32, max_w: u32, max_h: u32, fit: FitMode) -> (u32, u32) {
@@ -415,30 +405,12 @@ fn plan_fit_crop(sw: u32, sh: u32, cw: u32, ch: u32, fit: FitMode) -> (SourceRec
     match fit {
         FitMode::Page | FitMode::Original => {
             let (dw, dh) = fit_dimensions(sw, sh, cw, ch, fit);
-            (
-                SourceRect {
-                    x: 0,
-                    y: 0,
-                    width: sw,
-                    height: sh,
-                },
-                dw,
-                dh,
-            )
+            (SourceRect::full(sw, sh), dw, dh)
         }
         FitMode::Width => {
             let scaled_h = ((u64::from(sh) * u64::from(cw)) / u64::from(sw)).max(1) as u32;
             if scaled_h <= ch {
-                (
-                    SourceRect {
-                        x: 0,
-                        y: 0,
-                        width: sw,
-                        height: sh,
-                    },
-                    cw,
-                    scaled_h,
-                )
+                (SourceRect::full(sw, sh), cw, scaled_h)
             } else {
                 let visible_sh = ((u64::from(ch) * u64::from(sw)) / u64::from(cw))
                     .clamp(1, u64::from(sh)) as u32;
@@ -458,16 +430,7 @@ fn plan_fit_crop(sw: u32, sh: u32, cw: u32, ch: u32, fit: FitMode) -> (SourceRec
         FitMode::Height => {
             let scaled_w = ((u64::from(sw) * u64::from(ch)) / u64::from(sh)).max(1) as u32;
             if scaled_w <= cw {
-                (
-                    SourceRect {
-                        x: 0,
-                        y: 0,
-                        width: sw,
-                        height: sh,
-                    },
-                    scaled_w,
-                    ch,
-                )
+                (SourceRect::full(sw, sh), scaled_w, ch)
             } else {
                 let visible_sw = ((u64::from(cw) * u64::from(sh)) / u64::from(ch))
                     .clamp(1, u64::from(sw)) as u32;
@@ -487,204 +450,577 @@ fn plan_fit_crop(sw: u32, sh: u32, cw: u32, ch: u32, fit: FitMode) -> (SourceRec
     }
 }
 
-const COVER_THUMB_MAGIC: &[u8; 4] = b"KTHM";
+/// Shared episode source snapshot consumed by the background `ComicPrefetchPipeline` thread.
+#[derive(Clone, Debug)]
+struct EpisodeSourceSnapshot {
+    episode_id: String,
+    page_paths: Vec<Option<PathBuf>>,
+    fit: FitMode,
+    canvas_w: u32,
+    canvas_h: u32,
+}
 
-fn cover_thumb_cache_path(
-    dir: &Path,
-    src_path: &Path,
-    max_w: u32,
-    max_h: u32,
-) -> Option<std::path::PathBuf> {
-    let meta = std::fs::metadata(src_path).ok()?;
-    let len = meta.len();
-    let mtime_secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0u64, |d| d.as_secs());
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let feed = |h: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+struct BiliPageDecoder {
+    snapshot: RwLock<EpisodeSourceSnapshot>,
+}
+
+impl BiliPageDecoder {
+    fn new(canvas_w: u32, canvas_h: u32, fit: FitMode) -> Self {
+        Self {
+            snapshot: RwLock::new(EpisodeSourceSnapshot {
+                episode_id: String::new(),
+                page_paths: Vec::new(),
+                fit,
+                canvas_w: canvas_w.max(1),
+                canvas_h: canvas_h.max(1),
+            }),
         }
-    };
-    feed(&mut hash, src_path.to_string_lossy().as_bytes());
-    feed(&mut hash, &len.to_le_bytes());
-    feed(&mut hash, &mtime_secs.to_le_bytes());
-    feed(&mut hash, &max_w.to_le_bytes());
-    feed(&mut hash, &max_h.to_le_bytes());
-    Some(dir.join(format!("{hash:016x}_{max_w}x{max_h}.g8")))
-}
+    }
 
-fn read_cached_cover_thumb(path: &Path) -> Option<GrayImageRef> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < 12 || &bytes[..4] != COVER_THUMB_MAGIC {
-        return None;
+    fn update_episode(
+        &self,
+        episode_id: &str,
+        page_paths: Vec<Option<PathBuf>>,
+        canvas_w: u32,
+        canvas_h: u32,
+        fit: FitMode,
+    ) {
+        if let Ok(mut guard) = self.snapshot.write() {
+            guard.episode_id = episode_id.to_owned();
+            guard.page_paths = page_paths;
+            guard.canvas_w = canvas_w.max(1);
+            guard.canvas_h = canvas_h.max(1);
+            guard.fit = fit;
+        }
     }
-    let w = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let h = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let expected = (w as usize).checked_mul(h as usize)?;
-    if w == 0 || h == 0 || bytes.len() != 12 + expected {
-        return None;
-    }
-    Some(GrayImageRef::from_vec(
-        bytes[12..].to_vec(),
-        w,
-        h,
-        next_image_generation(),
-        SurfaceClass::UiGray,
-    ))
-}
 
-fn write_cached_cover_thumb(cache_path: &Path, img: &GrayImageRef) {
-    if let Some(parent) = cache_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut buf = Vec::with_capacity(12 + img.pixels.len());
-    buf.extend_from_slice(COVER_THUMB_MAGIC);
-    buf.extend_from_slice(&img.width.to_le_bytes());
-    buf.extend_from_slice(&img.height.to_le_bytes());
-    buf.extend_from_slice(&img.pixels);
-    let tmp = cache_path.with_extension("g8.tmp");
-    if std::fs::write(&tmp, &buf).is_ok() {
-        let _ = std::fs::rename(&tmp, cache_path);
+    fn set_page_path(&self, episode_id: &str, page_index: usize, path: PathBuf) {
+        if let Ok(mut guard) = self.snapshot.write()
+            && guard.episode_id == episode_id
+        {
+            if guard.page_paths.len() <= page_index {
+                guard.page_paths.resize(page_index + 1, None);
+            }
+            guard.page_paths[page_index] = Some(path);
+        }
     }
 }
 
-/// Bounded in-memory cache of cover thumbnails and pre-encoded manga pages.
-#[derive(Default)]
+impl ComicPageDecoder for BiliPageDecoder {
+    fn decode_gray(
+        &self,
+        page_index: usize,
+        cancelled: &AtomicBool,
+    ) -> std::result::Result<DecodedGrayPage, String> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        let snap = self
+            .snapshot
+            .read()
+            .map_err(|_| "decoder lock poisoned".to_owned())?
+            .clone();
+        let path_opt = snap.page_paths.get(page_index).and_then(Option::as_ref);
+
+        let canvas = if let Some(path) = path_opt
+            && let Ok(bytes) = fs::read(path)
+            && let Ok((src, sw, sh)) =
+                decode_bytes_to_gray8_with_cancel(&bytes, || cancelled.load(Ordering::Acquire))
+        {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            fit_luma_into_canvas(&src, sw, sh, snap.canvas_w, snap.canvas_h, snap.fit)
+                .map_err(|e| e.to_string())?
+        } else {
+            synthetic_manga_gray8(snap.canvas_w, snap.canvas_h, page_index)
+        };
+
+        Ok(DecodedGrayPage {
+            width: snap.canvas_w,
+            height: snap.canvas_h,
+            pixels: canvas,
+        })
+    }
+}
+
+/// Normalize a `PreparedComicPage`'s `FrameRenderSpec.rotation` to degree units
+/// (`0 | 90 | 180 | 270`) matching `kindle_eink_ui::PhysicalSurface::blit_image`
+/// zero-copy fast path with zero pixel copying.
+fn normalize_prepared_image(
+    prepared: &PreparedComicPage,
+    geom: SurfaceGeometry,
+) -> GrayImageRef {
+    let mut img = prepared.image.clone();
+    img.class = SurfaceClass::PhotoRaw;
+    if let Some(spec) = img.preencoded_spec.as_mut() {
+        spec.width = geom.fb_width;
+        spec.height = geom.fb_height;
+        spec.rotation = geom.rotation.degrees();
+        spec.invert = geom.inverted_gray8;
+    }
+    img
+}
+
+/// Bounded cover thumbnail store (`CoverThumbStore`) + prioritized background
+/// manga prefetch pipeline (`ComicPrefetchPipeline`).
 pub struct MangaImagePipeline {
-    covers: HashMap<String, GrayImageRef>,
-    cover_thumb_dir: Option<std::path::PathBuf>,
-    pages: HashMap<(String, usize, &'static str, SpatialDither, Rotation, bool), GrayImageRef>,
-    page_order: std::collections::VecDeque<(String, usize, &'static str, SpatialDither, Rotation, bool)>,
-    max_cached_pages: usize,
+    thumbs: Mutex<CoverThumbStore>,
+    thumb_size: (u32, u32),
+    decoder: Arc<BiliPageDecoder>,
+    prefetch: ComicPrefetchPipeline,
+    geom: SurfaceGeometry,
+    fit: FitMode,
+    dither: SpatialDither,
+    is_scribe: bool,
+    active_episode_id: String,
+    active_total_pages: usize,
 }
 
 impl MangaImagePipeline {
-    pub fn new(max_cached_pages: usize) -> Self {
+    pub fn new(
+        cover_thumb_dir: PathBuf,
+        geom: SurfaceGeometry,
+        fit: FitMode,
+        dither: SpatialDither,
+        is_scribe: bool,
+    ) -> Self {
+        let thumb_cfg = if is_scribe {
+            CoverThumbConfig::for_scribe()
+        } else {
+            CoverThumbConfig::for_kpw6()
+        };
+        let thumb_size = if is_scribe { (360, 480) } else { (280, 360) };
+        let (cw, ch) = upright_canvas_size(geom.fb_width, geom.fb_height, geom.rotation);
+        let decoder = Arc::new(BiliPageDecoder::new(cw, ch, fit));
+        let cfg = Self::build_prefetch_config(geom, dither, is_scribe);
+        let prefetch = ComicPrefetchPipeline::new(Arc::clone(&decoder), cfg);
         Self {
-            covers: HashMap::new(),
-            cover_thumb_dir: None,
-            pages: HashMap::new(),
-            page_order: std::collections::VecDeque::new(),
-            max_cached_pages: max_cached_pages.max(4),
+            thumbs: Mutex::new(CoverThumbStore::new(cover_thumb_dir, thumb_cfg)),
+            thumb_size,
+            decoder,
+            prefetch,
+            geom,
+            fit,
+            dither,
+            is_scribe,
+            active_episode_id: String::new(),
+            active_total_pages: 0,
         }
     }
 
-    pub fn with_cover_thumb_dir(mut self, dir: std::path::PathBuf) -> Self {
-        self.cover_thumb_dir = Some(dir);
-        self
+    fn build_prefetch_config(
+        geom: SurfaceGeometry,
+        dither: SpatialDither,
+        is_scribe: bool,
+    ) -> PrefetchPipelineConfig {
+        let (cw, ch) = upright_canvas_size(geom.fb_width, geom.fb_height, geom.rotation);
+        PrefetchPipelineConfig {
+            viewport_w: cw,
+            viewport_h: ch,
+            rotation_deg: geom.rotation.degrees() as u16,
+            invert_y8: geom.inverted_gray8,
+            dst_stride: geom.fb_width as usize,
+            crop_borders: false,
+            dither: dither.to_imaging(),
+            ram_budget_bytes: if is_scribe {
+                SCRIBE_RAM_BUDGET_BYTES
+            } else {
+                KPW6_RAM_BUDGET_BYTES
+            },
+            max_cached_pages: Some(12),
+            retain_canonical_gray: true,
+            ..if is_scribe {
+                PrefetchPipelineConfig::for_scribe()
+            } else {
+                PrefetchPipelineConfig::for_kpw6()
+            }
+        }
+    }
+
+    pub fn thumb_dimensions(&self) -> (u32, u32) {
+        self.thumb_size
     }
 
     pub fn get_cover(&self, comic_id: &str) -> Option<GrayImageRef> {
-        self.covers.get(comic_id).cloned()
+        let (w, h) = self.thumb_size;
+        self.thumbs.lock().ok()?.get(comic_id, w, h).ok().flatten()
     }
 
     pub fn cached_cover_count(&self) -> usize {
-        self.covers.len()
+        self.thumbs.lock().map_or(0, |t| t.ram_entries())
     }
 
-    /// Fast Frame #1 cover lookup: checks RAM and pre-resized `.g8` disk cache
-    /// only, never running synchronous PNG/JPEG decoding on the startup path.
-    pub fn load_cached_cover_only(
-        &mut self,
-        comic_id: &str,
-        path: &Path,
-        max_w: u32,
-        max_h: u32,
-    ) -> Option<GrayImageRef> {
-        if let Some(existing) = self.covers.get(comic_id) {
-            return Some(existing.clone());
-        }
-        let dir = self.cover_thumb_dir.as_deref()?;
-        let cache_path = cover_thumb_cache_path(dir, path, max_w, max_h)?;
-        let img = read_cached_cover_thumb(&cache_path)?;
-        self.covers.insert(comic_id.to_owned(), img.clone());
-        Some(img)
+    /// Fast Frame #1 cover lookup: checks bounded RAM LRU + `.g8` disk cache
+    /// via `CoverThumbStore` without decoding PNG/JPEG on the startup path.
+    pub fn load_cached_cover_only(&self, comic_id: &str) -> Option<GrayImageRef> {
+        self.get_cover(comic_id)
     }
 
-    pub fn load_or_get_cover(
-        &mut self,
-        comic_id: &str,
-        path: &Path,
-        max_w: u32,
-        max_h: u32,
-    ) -> Option<GrayImageRef> {
-        if let Some(existing) = self.load_cached_cover_only(comic_id, path, max_w, max_h) {
+    pub fn load_or_get_cover(&self, comic_id: &str, path: &Path) -> Option<GrayImageRef> {
+        if let Some(existing) = self.load_cached_cover_only(comic_id) {
             return Some(existing);
         }
-        let img = prepare_cover_thumb(path, max_w, max_h, next_image_generation()).ok()?;
-        if let Some(dir) = self.cover_thumb_dir.as_deref()
-            && let Some(cache_path) = cover_thumb_cache_path(dir, path, max_w, max_h)
-        {
-            write_cached_cover_thumb(&cache_path, &img);
-        }
-        self.covers.insert(comic_id.to_owned(), img.clone());
-        Some(img)
+        let (src, sw, sh) = decode_image_to_gray8(path).ok()?;
+        let (w, h) = self.thumb_size;
+        self.thumbs
+            .lock()
+            .ok()?
+            .prepare_and_put(
+                comic_id,
+                &src,
+                sw,
+                sh,
+                w,
+                h,
+                kindle_imaging::SpatialDither::Bayer8,
+            )
+            .ok()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_or_get_page(
+    /// Bind the background `ComicPrefetchPipeline` to a chapter's page sources
+    /// and immediately schedule `current > +1 > +2 > -1` prefetching.
+    pub fn set_episode(
+        &mut self,
+        episode_id: &str,
+        page_paths: Vec<Option<PathBuf>>,
+        total_pages: usize,
+        initial_page: usize,
+    ) {
+        let (cw, ch) = upright_canvas_size(
+            self.geom.fb_width,
+            self.geom.fb_height,
+            self.geom.rotation,
+        );
+        self.active_episode_id = episode_id.to_owned();
+        self.active_total_pages = total_pages;
+        self.decoder
+            .update_episode(episode_id, page_paths, cw, ch, self.fit);
+        self.prefetch.clear();
+        self.prefetch.set_current_page(initial_page, total_pages);
+    }
+
+    /// Register a newly downloaded online page file into the active episode and
+    /// re-trigger prefetch if it is near the reader's current page.
+    pub fn register_online_page(
         &mut self,
         episode_id: &str,
         page_index: usize,
-        path: Option<&Path>,
-        fb_width: u32,
-        fb_height: u32,
-        rotation: Rotation,
-        inverted: bool,
+        path: PathBuf,
+        current_page: usize,
+        total_pages: usize,
+    ) {
+        if self.active_episode_id != episode_id {
+            return;
+        }
+        self.active_total_pages = total_pages;
+        self.decoder.set_page_path(episode_id, page_index, path);
+        // Clear stale synthetic placeholder if this page was cached before download finished.
+        self.prefetch.clear();
+        self.prefetch.set_current_page(current_page, total_pages);
+    }
+
+    /// Reconfigure surface geometry, fit mode, or spatial dithering, flushing
+    /// stale pre-encoded pages and restarting prefetch around `current_page`.
+    pub fn reconfigure(
+        &mut self,
+        geom: SurfaceGeometry,
         fit: FitMode,
         dither: SpatialDither,
-    ) -> GrayImageRef {
-        let key = (
-            episode_id.to_owned(),
-            page_index,
-            fit.as_str(),
-            dither,
-            rotation,
-            inverted,
-        );
-        if let Some(existing) = self.pages.get(&key) {
-            return existing.clone();
+        current_page: Option<(usize, usize)>,
+    ) {
+        if self.geom == geom && self.fit == fit && self.dither == dither {
+            return;
         }
-        while self.pages.len() >= self.max_cached_pages {
-            if let Some(evicted) = self.page_order.pop_front() {
-                self.pages.remove(&evicted);
-            } else {
-                self.pages.clear();
-                break;
+        self.geom = geom;
+        self.fit = fit;
+        self.dither = dither;
+        let (cw, ch) = upright_canvas_size(geom.fb_width, geom.fb_height, geom.rotation);
+        if let Ok(mut snap) = self.decoder.snapshot.write() {
+            snap.canvas_w = cw;
+            snap.canvas_h = ch;
+            snap.fit = fit;
+        }
+        let cfg = Self::build_prefetch_config(geom, dither, self.is_scribe);
+        self.prefetch.reconfigure(cfg);
+        if let Some((cur, total)) = current_page {
+            self.prefetch.set_current_page(cur, total);
+        }
+    }
+
+    /// Update the active prefetch window (`current > +1 > +2 > -1`) on every page turn.
+    pub fn notify_current_page(&self, page_index: usize, total_pages: usize) {
+        self.prefetch.set_current_page(page_index, total_pages);
+    }
+
+    /// Non-blocking cache probe indicating whether `page_index` is already warm.
+    pub fn is_page_warm(&self, page_index: usize) -> bool {
+        self.prefetch.get_cached(page_index).is_some()
+    }
+
+    /// Retrieve the prepared page (instant RAM hit if prefetched; otherwise waits
+    /// on the prioritized background worker) and schedules `current > +1 > +2 > -1`.
+    /// Returns `(preencoded_image, prepared_page, was_warm_hit)`.
+    pub fn acquire_page(
+        &mut self,
+        page_index: usize,
+        total_pages: usize,
+    ) -> (GrayImageRef, Option<Arc<PreparedComicPage>>, bool) {
+        if let Some(hit) = self.prefetch.get_cached(page_index) {
+            self.prefetch.set_current_page(page_index, total_pages);
+            let img = normalize_prepared_image(&hit, self.geom);
+            return (img, Some(hit), true);
+        }
+        self.prefetch.set_current_page(page_index, total_pages);
+        if let Some(ready) = self
+            .prefetch
+            .wait_for_page(page_index, Duration::from_secs(3))
+        {
+            let img = normalize_prepared_image(&ready, self.geom);
+            return (img, Some(ready), false);
+        }
+        let fallback = synthetic_manga_page(
+            self.geom.fb_width,
+            self.geom.fb_height,
+            self.geom.rotation,
+            self.geom.inverted_gray8,
+            page_index,
+            self.dither,
+        );
+        (fallback, None, false)
+    }
+
+    /// Render a zoomed/panned view of `prepared` directly into native physical
+    /// framebuffer scanout order via `ZoomPanState::rerasterize_for_framebuffer`.
+    pub fn render_zoomed_page(
+        &self,
+        prepared: &PreparedComicPage,
+        zoom_pan: &ZoomPanState,
+    ) -> Option<GrayImageRef> {
+        let gray = prepared.canonical_gray.as_deref()?;
+        let (cw, ch) = upright_canvas_size(
+            self.geom.fb_width,
+            self.geom.fb_height,
+            self.geom.rotation,
+        );
+        let bytes = zoom_pan
+            .rerasterize_for_framebuffer(
+                gray,
+                prepared.display_width,
+                prepared.display_height,
+                cw,
+                ch,
+                self.dither.to_imaging(),
+                self.geom.rotation.degrees() as u16,
+                self.geom.inverted_gray8,
+                self.geom.fb_width as usize,
+            )
+            .ok()?;
+        let spec = FrameRenderSpec {
+            width: self.geom.fb_width,
+            height: self.geom.fb_height,
+            rotation: self.geom.rotation.degrees(),
+            invert: self.geom.inverted_gray8,
+            black_and_white: false,
+        };
+        Some(GrayImageRef::from_preencoded(
+            Arc::from(bytes),
+            spec,
+            next_image_generation(),
+            SurfaceClass::PhotoRaw,
+        ))
+    }
+
+    /// Render a single manga panel box (`x, y, w, h`) from `prepared` zoomed to
+    /// fill the viewport cleanly for `ReadingMode::PanelSplit`.
+    pub fn render_panel_box(
+        &self,
+        prepared: &PreparedComicPage,
+        panel_box: (u32, u32, u32, u32),
+    ) -> Option<GrayImageRef> {
+        let gray = prepared.canonical_gray.as_deref()?;
+        let (cw, ch) = upright_canvas_size(
+            self.geom.fb_width,
+            self.geom.fb_height,
+            self.geom.rotation,
+        );
+        let crop = SourceRect {
+            x: panel_box.0.min(prepared.display_width.saturating_sub(1)),
+            y: panel_box.1.min(prepared.display_height.saturating_sub(1)),
+            width: panel_box.2.max(1).min(prepared.display_width),
+            height: panel_box.3.max(1).min(prepared.display_height),
+        };
+        let (dw, dh) = fit_dimensions(crop.width, crop.height, cw, ch, FitMode::Page);
+        let mut canvas = vec![0xFFu8; (cw as usize) * (ch as usize)];
+        let dst_x = ((cw.saturating_sub(dw)) / 2) as usize;
+        let dst_y = ((ch.saturating_sub(dh)) / 2) as usize;
+        let _ = resize_gray_triangle_q15_fused_into_canvas::<()>(
+            gray,
+            prepared.display_width,
+            prepared.display_height,
+            crop,
+            dw,
+            dh,
+            &mut canvas,
+            cw as usize,
+            dst_x,
+            dst_y,
+            None,
+            || Ok(()),
+            &|_row_idx, src_row, dst_row| {
+                dst_row.copy_from_slice(src_row);
+                0
+            },
+        )
+        .ok()?;
+        let _ = apply_spatial_dither(&mut canvas, cw as usize, ch as usize, self.dither.to_imaging());
+        Some(encode_preencoded_canvas(
+            &canvas,
+            cw,
+            ch,
+            self.geom.fb_width,
+            self.geom.fb_height,
+            self.geom.rotation,
+            self.geom.inverted_gray8,
+            next_image_generation(),
+            SurfaceClass::PhotoRaw,
+        ))
+    }
+
+    /// Render a vertical slice of a webtoon strip for `ReadingMode::VerticalStrip`.
+    pub fn render_vertical_slice(
+        &self,
+        prepared: &PreparedComicPage,
+        strip: &VerticalStripState,
+    ) -> Option<GrayImageRef> {
+        let gray = prepared.canonical_gray.as_deref()?;
+        let (cw, ch) = upright_canvas_size(
+            self.geom.fb_width,
+            self.geom.fb_height,
+            self.geom.rotation,
+        );
+        let (off_y, vis_h) = strip.visible_window();
+        let src_h = prepared.display_height.max(1);
+        let crop_y = ((u64::from(off_y) * u64::from(src_h))
+            / u64::from(strip.total_scaled_height.max(1))) as u32;
+        let crop_h = (((u64::from(vis_h) * u64::from(src_h))
+            / u64::from(strip.total_scaled_height.max(1))) as u32)
+            .clamp(1, src_h.saturating_sub(crop_y).max(1));
+        let crop = SourceRect {
+            x: 0,
+            y: crop_y.min(src_h.saturating_sub(1)),
+            width: prepared.display_width,
+            height: crop_h,
+        };
+        let mut resized = resize_gray_triangle_q15(
+            gray,
+            prepared.display_width,
+            prepared.display_height,
+            crop,
+            cw,
+            ch,
+        )
+        .ok()?;
+        let _ = apply_spatial_dither(
+            &mut resized,
+            cw as usize,
+            ch as usize,
+            self.dither.to_imaging(),
+        );
+        Some(encode_preencoded_canvas(
+            &resized,
+            cw,
+            ch,
+            self.geom.fb_width,
+            self.geom.fb_height,
+            self.geom.rotation,
+            self.geom.inverted_gray8,
+            next_image_generation(),
+            SurfaceClass::PhotoRaw,
+        ))
+    }
+
+    /// Composite a `SpreadPair` (side-by-side portrait pages or solo wide spread)
+    /// into a single pre-encoded physical scanout buffer for `ReadingMode::DoubleSpread`.
+    pub fn render_double_spread(
+        &mut self,
+        spread: SpreadPair,
+        total_pages: usize,
+    ) -> GrayImageRef {
+        match spread {
+            SpreadPair::Single(page_idx) => self.acquire_page(page_idx, total_pages).0,
+            SpreadPair::Pair { left, right, .. } => {
+                let (_, left_p, _) = self.acquire_page(left, total_pages);
+                let (_, right_p, _) = self.acquire_page(right, total_pages);
+                let (cw, ch) = upright_canvas_size(
+                    self.geom.fb_width,
+                    self.geom.fb_height,
+                    self.geom.rotation,
+                );
+                let half_w = (cw / 2).max(1);
+                let mut canvas = vec![0xFFu8; (cw as usize) * (ch as usize)];
+                for (slot_idx, opt) in [left_p, right_p].into_iter().enumerate() {
+                    if let Some(p) = opt
+                        && let Some(gray) = p.canonical_gray.as_deref()
+                    {
+                        let (dw, dh) =
+                            fit_dimensions(p.display_width, p.display_height, half_w, ch, FitMode::Page);
+                        let dx = slot_idx * (half_w as usize)
+                            + ((half_w.saturating_sub(dw)) / 2) as usize;
+                        let dy = ((ch.saturating_sub(dh)) / 2) as usize;
+                        let _ = resize_gray_triangle_q15_fused_into_canvas::<()>(
+                            gray,
+                            p.display_width,
+                            p.display_height,
+                            SourceRect::full(p.display_width, p.display_height),
+                            dw,
+                            dh,
+                            &mut canvas,
+                            cw as usize,
+                            dx,
+                            dy,
+                            None,
+                            || Ok(()),
+                            &|_row_idx, src_row, dst_row| {
+                                dst_row.copy_from_slice(src_row);
+                                0
+                            },
+                        );
+                    }
+                }
+                let _ = apply_spatial_dither(
+                    &mut canvas,
+                    cw as usize,
+                    ch as usize,
+                    self.dither.to_imaging(),
+                );
+                encode_preencoded_canvas(
+                    &canvas,
+                    cw,
+                    ch,
+                    self.geom.fb_width,
+                    self.geom.fb_height,
+                    self.geom.rotation,
+                    self.geom.inverted_gray8,
+                    next_image_generation(),
+                    SurfaceClass::PhotoRaw,
+                )
             }
         }
-        let rendered = path
-            .and_then(|p| {
-                prepare_manga_page(
-                    p,
-                    fb_width,
-                    fb_height,
-                    rotation,
-                    inverted,
-                    fit,
-                    dither,
-                    next_image_generation(),
-                )
-                .ok()
-            })
-            .unwrap_or_else(|| {
-                synthetic_manga_page(fb_width, fb_height, rotation, inverted, page_index, dither)
-            });
-        self.page_order.push_back(key.clone());
-        self.pages.insert(key, rendered.clone());
-        rendered
     }
 
     pub fn clear_pages(&mut self) {
-        self.pages.clear();
-        self.page_order.clear();
+        self.prefetch.clear();
+    }
+
+    pub fn clear_all(&mut self) {
+        self.prefetch.clear();
+        if let Ok(mut thumbs) = self.thumbs.lock() {
+            thumbs.clear_ram();
+        }
     }
 
     pub fn cached_page_count(&self) -> usize {
-        self.pages.len()
+        self.prefetch.cached_page_count()
     }
 }

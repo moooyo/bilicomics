@@ -20,10 +20,7 @@ if str(_KIT_TOOLS) not in sys.path:
 from arm_elf_check import assert_arm32_le_elf
 
 
-EXTERNAL_FONT_FILES = frozenset({
-    "bilicomics/assets/fonts/NotoSansSC-Regular.otf",
-    "bilicomics/assets/fonts/NotoSerifSC-Regular.otf",
-})
+EXTERNAL_FONT_FILES = frozenset()
 
 EXTERNAL_DEMO_FILES = frozenset({
     "bilicomics/assets/demo/catalog.json",
@@ -70,8 +67,8 @@ LEGACY_ALLOWED_FILES = frozenset({
     "THIRD_PARTY_NOTICES.md",
     "bilicomics/app/bilicomics",
     "bilicomics/app/bilicomics-launcher",
-    "bilicomics/app/kindle-launcher-helper",
     "bilicomics/launch.sh",
+    "bilicomics/sh/kindle-launcher-lib.sh",
     "bilicomics/app/config/device-allowlist.example",
     "bilicomics/app/config/device-profile.example",
     "notices/Cargo.lock",
@@ -87,7 +84,6 @@ LEGACY_ALLOWED_FILES = frozenset({
     "notices/protocol/README.md",
     "notices/protocol/wasm3-LICENSE",
     "notices/protocol/cjson-LICENSE",
-    "notices/protocol/mbedtls-LICENSE",
     "notices/jpeg/LICENSE-APACHE",
     "notices/jpeg/LICENSE-MIT",
     "notices/jpeg/LICENSE-ZLIB",
@@ -138,7 +134,6 @@ ALLOWED_FILES = LEGACY_ALLOWED_FILES | {LIBRARY_DOCUMENT, LIBRARY_COVER} | {
 }
 EXECUTABLE_FILES = {"bilicomics/app/bilicomics",
                     "bilicomics/app/bilicomics-launcher",
-                    "bilicomics/app/kindle-launcher-helper",
                     "bilicomics/launch.sh", LIBRARY_DOCUMENT}
 FIXED_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 SPATIAL_DITHER_NOTICES = ("LICENSE.AIDOKU", "README.md", "UPSTREAM_FILES.json")
@@ -455,19 +450,20 @@ def check_library_launcher(archive, app_root, report):
 def check_package(args, report):
     archive_path = args.archive.resolve(strict=True)
     binary = args.binary.resolve(strict=True)
-    helper = (getattr(args, "helper", None) or binary.with_name("kindle-launcher-helper")).resolve(strict=True)
+    raw_helper = getattr(args, "helper", None)
+    helper = raw_helper.resolve(strict=True) if raw_helper else None
     app_root = args.app_root.resolve(strict=True)
     manifest_path = archive_path.with_suffix(".manifest.json")
     require(app_root.is_dir(), "The application source root is not a directory")
-    require(archive_path.is_file() and binary.is_file() and helper.is_file(),
-            "The archive, application, and launcher helper must be regular files")
+    require(archive_path.is_file() and binary.is_file() and (helper is None or helper.is_file()),
+            "The archive and application must be regular files")
     require(manifest_path.is_file() and not manifest_path.is_symlink(), "The archive manifest is unavailable or is a symlink")
     binary_digest = sha256(binary)
-    helper_digest = sha256(helper)
+    helper_digest = sha256(helper) if helper is not None else None
     archive_digest = sha256(archive_path)
     require(binary_digest == args.expected_binary_sha256.lower(), "The ARM binary SHA-256 differs from the selected input")
     expected_helper = getattr(args, "expected_helper_sha256", None)
-    if expected_helper:
+    if expected_helper and helper_digest is not None:
         require(helper_digest == expected_helper.lower(), "The launcher helper SHA-256 differs from the selected input")
     if args.expected_archive_sha256:
         require(archive_digest == args.expected_archive_sha256.lower(), "The archive SHA-256 differs from the selected input")
@@ -480,11 +476,12 @@ def check_package(args, report):
         "binary": str(binary),
         "binary_bytes": binary.stat().st_size,
         "binary_sha256": binary_digest,
-        "helper": str(helper),
-        "helper_bytes": helper.stat().st_size,
-        "helper_sha256": helper_digest,
         "app_root": str(app_root),
     }
+    if helper is not None and helper_digest is not None:
+        report["inputs"]["helper"] = str(helper)
+        report["inputs"]["helper_bytes"] = helper.stat().st_size
+        report["inputs"]["helper_sha256"] = helper_digest
     record(report, "selected_input_digests", archive_digest_explicitly_selected=bool(args.expected_archive_sha256),
            helper_digest_explicitly_selected=bool(expected_helper))
 
@@ -528,11 +525,12 @@ def check_package(args, report):
         require(len(embedded) == binary.stat().st_size and hashlib.sha256(embedded).hexdigest() == binary_digest,
                 "The packaged executable differs from the selected ARM binary")
         record(report, "packaged_binary_matches_selected_binary")
-        embedded_helper = archive.read("bilicomics/app/kindle-launcher-helper")
-        require(len(embedded_helper) == helper.stat().st_size
-                and hashlib.sha256(embedded_helper).hexdigest() == helper_digest,
-                "The packaged launcher helper differs from the selected ARM binary")
-        record(report, "packaged_launcher_helper_matches_selected_binary")
+        if helper is not None and helper_digest is not None and "bilicomics/app/kindle-launcher-helper" in ALLOWED_FILES:
+            embedded_helper = archive.read("bilicomics/app/kindle-launcher-helper")
+            require(len(embedded_helper) == helper.stat().st_size
+                    and hashlib.sha256(embedded_helper).hexdigest() == helper_digest,
+                    "The packaged launcher helper differs from the selected ARM binary")
+            record(report, "packaged_launcher_helper_matches_selected_binary")
         check_spatial_dither_notices(archive, app_root, report)
         check_startup_notices(archive, app_root, report)
         check_startup_sequence_notices(archive, app_root, report)

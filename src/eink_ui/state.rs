@@ -1,4 +1,4 @@
-//! Persistent application state and domain/store/demo bindings for the
+//! Persistent application state and domain/store/demo/online bindings for the
 //! zero-Slint native E-ink manga client (`bilicomics`).
 
 use std::collections::BTreeMap;
@@ -6,15 +6,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
-
+use kindle_comic_kit::ReadingMode as ComicReadingMode;
 use kindle_eink_ui::{FrontlightControl, SurfaceGeometry};
 use kindle_hw::frontlight::LightCapabilities;
 use kindle_hw::profile::DeviceProfile as HwProfile;
-use kindle_hw::refresh_policy::RefreshPreset;
+use kindle_hw::refresh_policy::{RefreshPolicyConfig, RefreshPreset};
+use serde::{Deserialize, Serialize};
 
 use crate::demo;
 use crate::domain::{Comic, ComicDetail, Episode, EpisodeAccess, ReadingAnchor, ReadingMode};
+use crate::i18n;
 use crate::platform::DeviceProfile;
 use crate::reader::{FitMode, PageDirection, SpatialDither};
 use crate::store::{DownloadRecord, DownloadStatus, Store};
@@ -100,16 +101,6 @@ pub enum ShelfSort {
     Progress,
 }
 
-impl ShelfSort {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Recent => "Recent",
-            Self::Title => "Title",
-            Self::Progress => "Progress",
-        }
-    }
-}
-
 /// Explore tab selections (categories & rankings).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ExploreTab {
@@ -141,17 +132,19 @@ pub struct ReaderSession {
     pub episode_index: usize,
     pub page_index: usize,
     pub total_pages: usize,
-    pub page_paths: Vec<PathBuf>,
+    pub page_paths: Vec<Option<PathBuf>>,
 }
 
 /// Persistent preferences stored in SQLite `preferences` table.
 #[derive(Clone, Debug)]
 pub struct EinkPreferences {
+    pub reading_mode: ComicReadingMode,
     pub direction: PageDirection,
     pub fit: FitMode,
     pub dither: SpatialDither,
     pub refresh_preset: RefreshPreset,
     pub full_refresh_every: u32,
+    pub dark_mode: bool,
     pub sleep_cover_enabled: bool,
     pub brightness: u8,
     pub warmth: u8,
@@ -160,11 +153,13 @@ pub struct EinkPreferences {
 impl Default for EinkPreferences {
     fn default() -> Self {
         Self {
+            reading_mode: ComicReadingMode::RightToLeft,
             direction: PageDirection::RightToLeft,
             fit: FitMode::Page,
             dither: SpatialDither::Bayer8,
             refresh_preset: RefreshPreset::Fast,
             full_refresh_every: 6,
+            dark_mode: false,
             sleep_cover_enabled: true,
             brightness: 12,
             warmth: 8,
@@ -172,14 +167,27 @@ impl Default for EinkPreferences {
     }
 }
 
-/// Core data container holding SQLite store, catalog, local asset paths,
+impl EinkPreferences {
+    pub fn to_refresh_policy(&self) -> RefreshPolicyConfig {
+        RefreshPolicyConfig {
+            preset: self.refresh_preset,
+            reader_full_every: self.full_refresh_every,
+            ..RefreshPolicyConfig::default()
+        }
+    }
+}
+
+/// Core data container holding SQLite store, catalog, local/online asset paths,
 /// downloads, preferences, and frontlight controller.
 pub struct CoreState {
     pub config: AppConfig,
     pub account_id: String,
     pub account_name: String,
+    pub signed_in: bool,
     pub store: Option<Store>,
     pub comics: Vec<Comic>,
+    pub online_explore: Vec<Comic>,
+    pub online_search: Option<(String, Vec<Comic>)>,
     pub details: BTreeMap<String, ComicDetail>,
     pub cover_paths: BTreeMap<String, PathBuf>,
     pub episode_pages: BTreeMap<String, Vec<PathBuf>>,
@@ -188,6 +196,7 @@ pub struct CoreState {
     pub frontlight: FrontlightControl,
     pub storage_usage_bytes: u64,
     pub qr_payload: String,
+    pub qr_key: Option<String>,
     pub qr_status: String,
     pub qr_revision: u64,
     pub surface_geom: SurfaceGeometry,
@@ -248,11 +257,11 @@ impl CoreState {
         let mut cover_paths = BTreeMap::new();
         let mut episode_pages = BTreeMap::new();
         let mut account_name = if config.demo {
-            "Demo Reader".to_owned()
+            i18n::text("eink_acct_demo_user")
         } else if config.offline {
-            "Offline Reader".to_owned()
+            i18n::text("eink_acct_offline_user")
         } else {
-            "Guest".to_owned()
+            i18n::text("eink_acct_guest")
         };
 
         if config.demo {
@@ -264,8 +273,6 @@ impl CoreState {
             if !existing_comics.is_empty()
                 && let Some(cached) = load_cached_demo_index(&demo_dir)
             {
-                // Idempotent fast path: demo DB and materialized assets are
-                // already seeded — skip PNG SHA-256 verification and SQLite writes.
                 account_name = cached.account_name;
                 comics = existing_comics;
                 cover_paths = cached.cover_paths;
@@ -300,7 +307,6 @@ impl CoreState {
                     },
                 );
             } else {
-                // Fallback synthetic catalog if demo assets dir is unavailable.
                 let (fallback_comics, fallback_details) = build_builtin_offline_catalog();
                 comics = fallback_comics;
                 details = fallback_details;
@@ -333,19 +339,22 @@ impl CoreState {
         frontlight.set_warmth(prefs.warmth);
 
         let qr_status = if config.demo {
-            "Demo QR Login (offline)".to_owned()
+            i18n::text("eink_qr_demo_status")
         } else if config.offline {
-            "Offline mode — connect to sign in".to_owned()
+            i18n::text("eink_qr_offline_status")
         } else {
-            "Scan with Bilibili app to sign in".to_owned()
+            i18n::text("eink_qr_ready_status")
         };
 
         let mut state = Self {
             config,
             account_id,
             account_name,
+            signed_in: false,
             store,
             comics,
+            online_explore: Vec::new(),
+            online_search: None,
             details,
             cover_paths,
             episode_pages,
@@ -353,13 +362,13 @@ impl CoreState {
             prefs,
             frontlight,
             storage_usage_bytes,
-            qr_payload: "https://manga.bilibili.com/login?client=bilicomics-eink&v=1".to_owned(),
+            qr_payload: String::new(),
+            qr_key: None,
             qr_status,
             qr_revision: 1,
             surface_geom,
         };
 
-        // Seed one demo download entry in demo mode if queue is empty so Downloads screen is rich.
         if state.config.demo && state.downloads.is_empty() && !state.comics.is_empty() {
             let first = state.comics[0].clone();
             let ep = state
@@ -367,6 +376,10 @@ impl CoreState {
                 .get(&first.id)
                 .and_then(|d| d.episodes.first().cloned());
             if let Some(ep) = ep {
+                let total = state
+                    .episode_pages
+                    .get(&ep.id)
+                    .map_or(8, |p| p.len() as u32);
                 let rec = DownloadRecord {
                     id: format!("dl-{}-{}", first.id, ep.id),
                     comic_id: first.id.clone(),
@@ -375,14 +388,8 @@ impl CoreState {
                     title: ep.title.clone(),
                     comic_title: first.title.clone(),
                     status: DownloadStatus::Completed,
-                    total_pages: state
-                        .episode_pages
-                        .get(&ep.id)
-                        .map_or(8, |p| p.len() as u32),
-                    completed_pages: state
-                        .episode_pages
-                        .get(&ep.id)
-                        .map_or(8, |p| p.len() as u32),
+                    total_pages: total,
+                    completed_pages: total,
                     bytes: 1_240_000,
                     error_code: None,
                     generation: 1,
@@ -404,6 +411,14 @@ impl CoreState {
         let Some(st) = self.store.as_ref() else {
             return;
         };
+        let mode_str = match self.prefs.reading_mode {
+            ComicReadingMode::RightToLeft => "rtl",
+            ComicReadingMode::LeftToRight => "ltr",
+            ComicReadingMode::VerticalStrip => "vertical_strip",
+            ComicReadingMode::DoubleSpread => "double_spread",
+            ComicReadingMode::PanelSplit => "panel_split",
+        };
+        let _ = st.set_preference(&self.account_id, "eink_reading_mode", &mode_str);
         let _ = st.set_preference(&self.account_id, "eink_direction", &self.prefs.direction);
         let _ = st.set_preference(&self.account_id, "eink_fit", &self.prefs.fit);
         let _ = st.set_preference(&self.account_id, "eink_dither", &self.prefs.dither);
@@ -412,6 +427,7 @@ impl CoreState {
             "eink_full_every",
             &self.prefs.full_refresh_every,
         );
+        let _ = st.set_preference(&self.account_id, "eink_dark_mode", &self.prefs.dark_mode);
         let _ = st.set_preference(
             &self.account_id,
             "eink_sleep_cover",
@@ -429,6 +445,11 @@ impl CoreState {
 
     pub fn save_reading_anchor(&mut self, session: &ReaderSession) {
         let now = unix_now();
+        let mode = match self.prefs.reading_mode {
+            ComicReadingMode::VerticalStrip => ReadingMode::Strip,
+            ComicReadingMode::PanelSplit => ReadingMode::Panel,
+            _ => ReadingMode::Page,
+        };
         let anchor = ReadingAnchor {
             episode_id: session.episode_id.clone(),
             revision: "local".to_owned(),
@@ -438,7 +459,7 @@ impl CoreState {
             source_y: 0.0,
             zoom_ratio: 1.0,
             rotation: self.surface_geom.rotation.degrees() as u16,
-            mode: ReadingMode::Page,
+            mode,
             finished: session.page_index + 1 >= session.total_pages,
             updated_at: now,
         };
@@ -462,6 +483,30 @@ impl CoreState {
         self.store
             .as_ref()
             .and_then(|st| st.load_anchor(&self.account_id, comic_id).ok().flatten())
+    }
+
+    pub fn apply_synced_comics(&mut self, incoming: Vec<Comic>) {
+        if incoming.is_empty() {
+            return;
+        }
+        for comic in incoming {
+            if let Some(slot) = self.comics.iter_mut().find(|c| c.id == comic.id) {
+                *slot = comic.clone();
+            } else {
+                self.comics.push(comic.clone());
+            }
+            if let Some(st) = self.store.as_mut() {
+                let _ = st.save_comic(&self.account_id, &comic);
+            }
+        }
+    }
+
+    pub fn apply_detail(&mut self, detail: ComicDetail) {
+        let id = detail.comic.id.clone();
+        if let Some(st) = self.store.as_mut() {
+            let _ = st.save_detail(&self.account_id, &detail);
+        }
+        self.details.insert(id, detail);
     }
 
     pub fn toggle_favorite(&mut self, comic_id: &str) -> bool {
@@ -535,11 +580,18 @@ impl CoreState {
             .any(|d| d.comic_id == comic_id && d.status == DownloadStatus::Completed)
     }
 
-    pub fn toggle_download_pause(&mut self, task_id: &str) {
+    pub fn toggle_download_pause(&mut self, task_id: &str) -> Option<bool> {
+        let mut paused_now = None;
         if let Some(rec) = self.downloads.iter_mut().find(|d| d.id == task_id) {
             rec.status = match rec.status {
-                DownloadStatus::Queued | DownloadStatus::Running => DownloadStatus::Paused,
-                DownloadStatus::Paused | DownloadStatus::Failed => DownloadStatus::Queued,
+                DownloadStatus::Queued | DownloadStatus::Running => {
+                    paused_now = Some(true);
+                    DownloadStatus::Paused
+                }
+                DownloadStatus::Paused | DownloadStatus::Failed => {
+                    paused_now = Some(false);
+                    DownloadStatus::Queued
+                }
                 other => other,
             };
             rec.updated_at = unix_now();
@@ -553,6 +605,7 @@ impl CoreState {
                 );
             }
         }
+        paused_now
     }
 
     pub fn cancel_download(&mut self, task_id: &str) {
@@ -571,19 +624,18 @@ impl CoreState {
         }
     }
 
-    pub fn refresh_qr_challenge(&mut self) {
+    pub fn refresh_offline_qr_preview(&mut self) {
         self.qr_revision = self.qr_revision.saturating_add(1);
+        self.qr_key = None;
         self.qr_payload = format!(
             "https://manga.bilibili.com/login?client=bilicomics-eink&rev={}&ts={}",
             self.qr_revision,
             unix_now()
         );
         self.qr_status = if self.config.demo {
-            format!("Demo QR #{} ready", self.qr_revision)
-        } else if self.config.offline {
-            "Offline mode — QR preview only".to_owned()
+            i18n::text("eink_qr_demo_status")
         } else {
-            format!("QR #{} ready — scan with Bilibili", self.qr_revision)
+            i18n::text("eink_qr_offline_status")
         };
     }
 
@@ -624,8 +676,12 @@ impl CoreState {
     }
 
     pub fn explore_comics(&self, tab: ExploreTab) -> Vec<Comic> {
-        let mut items: Vec<Comic> = self
-            .comics
+        let source = if !self.online_explore.is_empty() {
+            &self.online_explore
+        } else {
+            &self.comics
+        };
+        let mut items: Vec<Comic> = source
             .iter()
             .filter(|c| match tab {
                 ExploreTab::All => true,
@@ -636,7 +692,7 @@ impl CoreState {
             .cloned()
             .collect();
         if items.is_empty() {
-            items = self.comics.clone();
+            items = source.clone();
         }
         items
     }
@@ -646,9 +702,15 @@ impl CoreState {
         if trimmed.is_empty() {
             return self.comics.clone();
         }
+        if let Some((ref q, ref results)) = self.online_search
+            && q == trimmed
+        {
+            return results.clone();
+        }
         let needle = trimmed.to_ascii_lowercase();
         self.comics
             .iter()
+            .chain(self.online_explore.iter())
             .filter(|c| {
                 c.title.to_ascii_lowercase().contains(&needle)
                     || c.author.to_ascii_lowercase().contains(&needle)
@@ -663,13 +725,24 @@ impl CoreState {
         if let Some(detail) = self.details.get(comic_id) {
             return Some(detail.clone());
         }
-        let comic = self.comics.iter().find(|c| c.id == comic_id)?.clone();
+        let comic = self
+            .comics
+            .iter()
+            .chain(self.online_explore.iter())
+            .chain(
+                self.online_search
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|(_, v)| v.iter()),
+            )
+            .find(|c| c.id == comic_id)?
+            .clone();
         Some(ComicDetail {
             comic: comic.clone(),
             episodes: vec![Episode {
                 id: format!("{}-ep1", comic.id),
                 comic_id: comic.id,
-                title: "Episode 1".to_owned(),
+                title: i18n::format("common_chapter", &[("episode", "1".to_owned())]),
                 short_title: "1".to_owned(),
                 order: 1.0,
                 access: EpisodeAccess::Free,
@@ -691,23 +764,24 @@ impl CoreState {
         let anchor = self.load_reading_anchor(comic_id);
         let ep_idx = episode_index
             .or_else(|| {
-                anchor.as_ref().and_then(|a| {
-                    detail
-                        .episodes
-                        .iter()
-                        .position(|e| e.id == a.episode_id)
-                })
+                anchor
+                    .as_ref()
+                    .and_then(|a| detail.episodes.iter().position(|e| e.id == a.episode_id))
             })
             .unwrap_or(0)
             .min(detail.episodes.len().saturating_sub(1));
 
         let episode = detail.episodes.get(ep_idx)?;
-        let page_paths = self
+        let local_paths = self
             .episode_pages
             .get(&episode.id)
             .cloned()
             .unwrap_or_default();
-        let total_pages = page_paths.len().max(12);
+        let total_pages = local_paths.len().max(12);
+        let mut page_paths: Vec<Option<PathBuf>> = local_paths.into_iter().map(Some).collect();
+        if page_paths.len() < total_pages {
+            page_paths.resize(total_pages, None);
+        }
         let page_index = anchor
             .filter(|a| a.episode_id == episode.id && episode_index.is_none())
             .map_or(0, |a| a.page_index.min(total_pages.saturating_sub(1)));
@@ -717,7 +791,7 @@ impl CoreState {
             comic_title: detail.comic.title,
             episode_id: episode.id.clone(),
             episode_title: if episode.title.is_empty() {
-                format!("Ep {}", episode.short_title)
+                i18n::format("common_chapter", &[("episode", episode.short_title.clone())])
             } else {
                 episode.title.clone()
             },
@@ -736,6 +810,19 @@ fn load_preferences(store: Option<&Store>, account: &str) -> EinkPreferences {
     };
     if let Ok(Some(dir)) = st.preference::<PageDirection>(account, "eink_direction") {
         prefs.direction = dir;
+        prefs.reading_mode = match dir {
+            PageDirection::RightToLeft => ComicReadingMode::RightToLeft,
+            PageDirection::LeftToRight => ComicReadingMode::LeftToRight,
+        };
+    }
+    if let Ok(Some(mode)) = st.preference::<String>(account, "eink_reading_mode") {
+        prefs.reading_mode = match mode.as_str() {
+            "ltr" => ComicReadingMode::LeftToRight,
+            "vertical_strip" => ComicReadingMode::VerticalStrip,
+            "double_spread" => ComicReadingMode::DoubleSpread,
+            "panel_split" => ComicReadingMode::PanelSplit,
+            _ => ComicReadingMode::RightToLeft,
+        };
     }
     if let Ok(Some(fit)) = st.preference::<FitMode>(account, "eink_fit") {
         prefs.fit = fit;
@@ -745,6 +832,9 @@ fn load_preferences(store: Option<&Store>, account: &str) -> EinkPreferences {
     }
     if let Ok(Some(every)) = st.preference::<u32>(account, "eink_full_every") {
         prefs.full_refresh_every = every.min(20);
+    }
+    if let Ok(Some(dark)) = st.preference::<bool>(account, "eink_dark_mode") {
+        prefs.dark_mode = dark;
     }
     if let Ok(Some(cover)) = st.preference::<bool>(account, "eink_sleep_cover") {
         prefs.sleep_cover_enabled = cover;
@@ -792,10 +882,10 @@ fn build_builtin_offline_catalog() -> (Vec<Comic>, BTreeMap<String, ComicDetail>
             title: (*title).to_owned(),
             author: (*author).to_owned(),
             cover_url: String::new(),
-            description: format!("{title} - {genre} curated offline manga edition for Kindle E-ink."),
+            description: format!("{title} - {genre}"),
             genre: (*genre).to_owned(),
             latest_episode_id: Some(format!("{id}-ep{chapters}")),
-            latest_episode_title: format!("Episode {chapters}"),
+            latest_episode_title: i18n::format("common_chapter", &[("episode", chapters.to_string())]),
             latest_order: f64::from(*chapters),
             chapter_count: *chapters,
             progress: *prog,
@@ -818,7 +908,7 @@ fn build_builtin_offline_catalog() -> (Vec<Comic>, BTreeMap<String, ComicDetail>
             .map(|ep| Episode {
                 id: format!("{id}-ep{ep}"),
                 comic_id: (*id).to_owned(),
-                title: format!("Episode {ep}"),
+                title: i18n::format("common_chapter", &[("episode", ep.to_string())]),
                 short_title: ep.to_string(),
                 order: f64::from(ep),
                 access: EpisodeAccess::Free,

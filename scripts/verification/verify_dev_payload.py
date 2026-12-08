@@ -35,7 +35,6 @@ PROFILE = "bilicomics/app/config/device-profile.example"
 BINARIES = {
     "bilicomics/app/bilicomics",
     "bilicomics/app/bilicomics-launcher",
-    "bilicomics/app/kindle-launcher-helper",
 }
 SCRIPTS = {LAUNCHER, LIBRARY_DOCUMENT}
 TEMPLATES = SCRIPTS | {ALLOWLIST, PROFILE, LIBRARY_COVER}
@@ -55,6 +54,7 @@ SOURCE_FILES = {
     "README.md": "packaging/kindle/README.md",
     "THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
     LAUNCHER: "packaging/kindle/launch.sh",
+    "bilicomics/sh/kindle-launcher-lib.sh": "third_party/kindle-dev-kit/sh/kindle-launcher-lib.sh",
     ALLOWLIST: "packaging/kindle/device-allowlist.example",
     PROFILE: "packaging/kindle/device-profile.example",
     LIBRARY_DOCUMENT: LIBRARY_DOCUMENT_SOURCE,
@@ -63,7 +63,6 @@ SOURCE_FILES = {
     "notices/protocol/README.md": "vendor/bili-protocol/README.md",
     "notices/protocol/wasm3-LICENSE": "vendor/bili-protocol/wasm3/LICENSE",
     "notices/protocol/cjson-LICENSE": "vendor/bili-protocol/cjson/LICENSE",
-    "notices/protocol/mbedtls-LICENSE": "vendor/bili-protocol/legacy_v5/vendor/mbedtls/LICENSE",
     "notices/jpeg/0001-strict-entropy-completeness.patch":
         "third_party/kindle-dev-kit/vendor/zune-jpeg/patches/0001-strict-entropy-completeness.patch",
     "notices/pinyin/LICENSE-AOSP.txt":

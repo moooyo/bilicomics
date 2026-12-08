@@ -1,9 +1,13 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, path::PathBuf};
 
-/// Build the pinned protocol sources for the Cargo target without network access.
+/// Build the pinned Go signing WASM host for the Cargo target without network access.
+/// All symmetric/ECDH/PBKDF2/GCM cryptography is implemented in pure Rust + `ring`
+/// (eliminating the vendored C Mbed TLS 3.6.7 library).
 pub fn build() {
     println!("cargo:rerun-if-changed=src/source/native_build.rs");
-    println!("cargo:rerun-if-changed=vendor/bili-protocol");
+    println!("cargo:rerun-if-changed=vendor/bili-protocol/host");
+    println!("cargo:rerun-if-changed=vendor/bili-protocol/wasm3");
+    println!("cargo:rerun-if-changed=vendor/bili-protocol/cjson");
 
     // The Rust adapter reports a typed capability error on unsupported platforms.
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
@@ -45,29 +49,6 @@ pub fn build() {
         host.file(wasm_source.join(source));
     }
     host.compile("biliwasm");
-
-    let portable = root.join("portable");
-    let primitives = root.join("legacy_v5");
-    let mut crypto = cc::Build::new();
-    crypto
-        .std("c99")
-        .opt_level(2)
-        .warnings(false)
-        .include(&portable)
-        .include(&primitives)
-        .include(primitives.join("vendor/mbedtls/include"))
-        .include(primitives.join("vendor/mbedtls/library"))
-        .define("_GNU_SOURCE", None)
-        .define("MBEDTLS_CONFIG_FILE", Some("\"bili_mbedtls_config.h\""))
-        .flag("-fvisibility=hidden")
-        .flag("-fstack-protector-strong")
-        .file(portable.join("bilicrypto.c"));
-    let source_list = fs::read_to_string(primitives.join("sources.list"))
-        .expect("Pinned Mbed TLS source list must be present");
-    for source in source_list.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        crypto.file(primitives.join(source));
-    }
-    crypto.compile("bilicrypto");
 
     // wasm3 implements the floating-point operations used by the Go module.
     println!("cargo:rustc-link-lib=m");

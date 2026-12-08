@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use kindle_hot_pages::app_cache::{AppCacheSpec, DEFAULT_HOT_PAGES_FILE};
 
-const AUX_BINARIES: [&str; 2] = ["bilicomics-launcher", "kindle-launcher-helper"];
+const AUX_BINARIES: [&str; 1] = ["bilicomics-launcher"];
 const APP_CACHE_SPEC: AppCacheSpec<'static> = AppCacheSpec {
     aux_binaries: &AUX_BINARIES,
     ..AppCacheSpec::new("bilicomics")

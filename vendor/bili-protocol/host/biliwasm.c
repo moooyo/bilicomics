@@ -497,8 +497,62 @@ static Value *complete_callback(Host *h, IM3Function resume, Value *event) {
         checked(m3_CallV(resume));
     }
 }
+typedef struct {
+    uint8_t *wasm_copy;
+    size_t wasm_length;
+    Host *host;
+    IM3Function resume;
+    Allocation *allocations;
+    size_t allocated;
+    int module_loaded;
+} PooledHost;
+static PooledHost pooled_host;
+
+static void destroy_pooled_host(void) {
+    Host *h = pooled_host.host;
+    if (h) {
+        if (h->module && !pooled_host.module_loaded) m3_FreeModule(h->module);
+        if (h->runtime) m3_FreeRuntime(h->runtime);
+        if (h->env) m3_FreeEnvironment(h->env);
+    }
+    Allocation *a = pooled_host.allocations;
+    while (a) {
+        Allocation *next = a->next;
+        free(a->pointer);
+        free(a);
+        a = next;
+    }
+    free(pooled_host.wasm_copy);
+    memset(&pooled_host, 0, sizeof(pooled_host));
+}
+
+static void dispatch_callback(Job *job, Host *h, IM3Function resume, const char *fn_name, const cJSON *args_json) {
+    memset(h->timers, 0, sizeof(h->timers));
+    Value *callback = get(h, h->global, fn_name);
+    if (callback->kind != FUNCTION || strcmp(callback->text, "GoCallback")) fail("WASM callback was not registered");
+    Value *event = value(h, OBJECT);
+    set(h, event, "id", number(h, callback->number));
+    set(h, event, "this", h->global);
+    set(h, event, "args", from_json(h, args_json, 0));
+    set(h, h->go, "_pendingEvent", event);
+    checked(m3_CallV(resume));
+    Value *result = complete_callback(h, resume, event);
+    set(h, h->go, "_pendingEvent", h->values[2]);
+    memset(h->timers, 0, sizeof(h->timers));
+    validate_result(result, 0);
+    cJSON *output = cJSON_CreateObject();
+    job->output = output;
+    if (!output || !cJSON_AddBoolToObject(output, "ok", 1)) fail("result allocation failed");
+    cJSON *result_json = to_json(result, 0);
+    if (!result_json || !cJSON_AddItemToObject(output, "result", result_json)) {
+        cJSON_Delete(result_json); fail("result allocation failed");
+    }
+    job->serialized = cJSON_PrintUnformatted(output);
+    if (!job->serialized) fail("result serialization failed");
+}
+
 static void run_request(Job *job, const char *wasm_path, const uint8_t *wasm_bytes,
-    size_t wasm_length, const char *input) {
+    size_t wasm_length, const char *input, int allow_pool, int *used_pool, IM3Function *out_resume) {
     size_t used = strnlen(input, BILI_MAX_INPUT + 1u);
     if (used > BILI_MAX_INPUT) fail("request input limit exceeded");
     const char *end = NULL;
@@ -509,6 +563,29 @@ static void run_request(Job *job, const char *wasm_path, const uint8_t *wasm_byt
     cJSON *args_json = cJSON_GetObjectItemCaseSensitive(request, "args");
     if (!cJSON_IsString(fn) || !cJSON_IsArray(args_json)) fail("request requires function string and args array");
     if (strcmp(fn->valuestring, "y1_z2w2a3") && strcmp(fn->valuestring, "c1_r9k2m7")) fail("function is not permitted");
+
+    if (allow_pool && wasm_bytes && pooled_host.host &&
+        pooled_host.wasm_length == wasm_length &&
+        !pooled_host.host->exited &&
+        pooled_host.host->value_count < MAX_VALUES - 4096u &&
+        pooled_host.host->property_count < MAX_PROPERTIES - 4096u &&
+        pooled_host.allocated < (MAX_ARENA / 2u) &&
+        memcmp(pooled_host.wasm_copy, wasm_bytes, wasm_length) == 0) {
+        /* Warm path: reuse already parsed, loaded, and Go-initialized runtime. */
+        *used_pool = 1;
+        job->host = pooled_host.host;
+        job->allocations = pooled_host.allocations;
+        job->allocated = pooled_host.allocated;
+        job->module_loaded = pooled_host.module_loaded;
+        *out_resume = pooled_host.resume;
+        dispatch_callback(job, job->host, pooled_host.resume, fn->valuestring, args_json);
+        return;
+    }
+
+    if (allow_pool && pooled_host.host) {
+        destroy_pooled_host();
+    }
+
     Host *h = allocate(sizeof(*h));
     job->host = h;
     initialize_values(h);
@@ -533,25 +610,8 @@ static void run_request(Job *job, const char *wasm_path, const uint8_t *wasm_byt
     memcpy(memory(h, 4096, 3), "js", 3);
     put64(h, 4104, 4096); put64(h, 4112, 0); put64(h, 4120, 0);
     checked(m3_CallV(run, (uint32_t)1, (uint32_t)4104));
-    Value *callback = get(h, h->global, fn->valuestring);
-    if (callback->kind != FUNCTION || strcmp(callback->text, "GoCallback")) fail("WASM callback was not registered");
-    Value *event = value(h, OBJECT);
-    set(h, event, "id", number(h, callback->number));
-    set(h, event, "this", h->global);
-    set(h, event, "args", from_json(h, args_json, 0));
-    set(h, h->go, "_pendingEvent", event);
-    checked(m3_CallV(resume));
-    Value *result = complete_callback(h, resume, event);
-    validate_result(result, 0);
-    cJSON *output = cJSON_CreateObject();
-    job->output = output;
-    if (!output || !cJSON_AddBoolToObject(output, "ok", 1)) fail("result allocation failed");
-    cJSON *result_json = to_json(result, 0);
-    if (!result_json || !cJSON_AddItemToObject(output, "result", result_json)) {
-        cJSON_Delete(result_json); fail("result allocation failed");
-    }
-    job->serialized = cJSON_PrintUnformatted(output);
-    if (!job->serialized) fail("result serialization failed");
+    *out_resume = resume;
+    dispatch_callback(job, h, resume, fn->valuestring, args_json);
 }
 
 static void cleanup(Job *job) {
@@ -576,12 +636,37 @@ static int run_input(const char *wasm_path, const uint8_t *wasm_bytes, size_t wa
     if (wasm_bytes && (wasm_length == 0 || wasm_length > BILI_MAX_INPUT)) return 1;
     Job *job = calloc(1, sizeof(*job));
     if (!job) return 1;
-    /* Keep the same arena admission as read_file without owning its buffer. */
-    if (wasm_bytes) job->allocated = wasm_length;
+    int allow_pool = (wasm_bytes != NULL);
+    int used_pool = 0;
+    uint8_t *cold_copy = NULL;
+    const uint8_t *effective_bytes = wasm_bytes;
+    if (allow_pool) {
+        if (pooled_host.host &&
+            pooled_host.wasm_length == wasm_length &&
+            !pooled_host.host->exited &&
+            pooled_host.host->value_count < MAX_VALUES - 4096u &&
+            pooled_host.host->property_count < MAX_PROPERTIES - 4096u &&
+            pooled_host.allocated < (MAX_ARENA / 2u) &&
+            memcmp(pooled_host.wasm_copy, wasm_bytes, wasm_length) == 0) {
+            effective_bytes = pooled_host.wasm_copy;
+        } else {
+            cold_copy = malloc(wasm_length);
+            if (!cold_copy) {
+                free(job);
+                return 1;
+            }
+            memcpy(cold_copy, wasm_bytes, wasm_length);
+            effective_bytes = cold_copy;
+        }
+        /* Keep the same arena admission as read_file without owning its buffer. */
+        job->allocated = wasm_length;
+    }
+    IM3Function resume_fn = NULL;
     active_job = job;
     int status = setjmp(job->failure);
-    if (status == 0) run_request(job, wasm_path, wasm_bytes, wasm_length, request_json);
-    else {
+    if (status == 0) {
+        run_request(job, wasm_path, effective_bytes, wasm_length, request_json, allow_pool, &used_pool, &resume_fn);
+    } else {
         cJSON *failure = cJSON_CreateObject();
         if (failure && cJSON_AddBoolToObject(failure, "ok", 0) &&
             cJSON_AddStringToObject(failure, "error", job->error))
@@ -589,6 +674,33 @@ static int run_input(const char *wasm_path, const uint8_t *wasm_bytes, size_t wa
         cJSON_Delete(failure);
     }
     *output_json = job->serialized;
+    if (allow_pool) {
+        if (status == 0 && job->host && !job->host->exited && resume_fn) {
+            /* Retain the warm parsed/initialized Go WASM runtime for subsequent calls. */
+            if (!used_pool) {
+                destroy_pooled_host();
+                pooled_host.wasm_copy = cold_copy;
+                pooled_host.wasm_length = wasm_length;
+                cold_copy = NULL;
+            }
+            pooled_host.host = job->host;
+            pooled_host.resume = resume_fn;
+            pooled_host.allocations = job->allocations;
+            pooled_host.allocated = job->allocated;
+            pooled_host.module_loaded = job->module_loaded;
+            /* Detach retained runtime ownership from the per-call Job before cleanup. */
+            job->host = NULL;
+            job->allocations = NULL;
+            job->module_loaded = 0;
+        } else {
+            if (used_pool) {
+                /* Tear down poisoned pooled runtime via job cleanup + clear pool metadata. */
+                free(pooled_host.wasm_copy);
+                memset(&pooled_host, 0, sizeof(pooled_host));
+            }
+            free(cold_copy);
+        }
+    }
     cleanup(job);
     active_job = NULL;
     free(job);

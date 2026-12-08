@@ -5,6 +5,7 @@ mod assets;
 mod catalog;
 mod client;
 pub mod crypto;
+mod crypto_primitives;
 mod images;
 mod normalize;
 mod offline;

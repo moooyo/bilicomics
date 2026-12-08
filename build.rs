@@ -1,32 +1,14 @@
-use std::{collections::BTreeMap, env, fs, io::Write, path::PathBuf};
+use std::{collections::BTreeMap, env, fs, path::PathBuf};
 
 use kindle_fonts::build_support::write_if_changed;
 
 #[path = "src/source/native_build.rs"]
 mod native_build;
 
-fn prepare_pinyin_dictionary(output: &std::path::Path) {
-    let source = "third_party/kindle-dev-kit/assets/pinyin/dictionary.tsv";
-    println!("cargo:rerun-if-changed={source}");
-    let raw = fs::read(source).expect("Read bundled pinyin dictionary");
-    let mut encoder = flate2::GzBuilder::new()
-        .mtime(0)
-        .write(Vec::new(), flate2::Compression::best());
-    encoder
-        .write_all(&raw)
-        .expect("Compress bundled pinyin dictionary");
-    let compressed = encoder
-        .finish()
-        .expect("Finish compressing bundled pinyin dictionary");
-    write_if_changed(&output.join("pinyin-dictionary.tsv.gz"), &compressed)
-        .expect("Write compressed pinyin dictionary");
-}
-
 fn main() {
     native_build::build();
     println!("cargo:rerun-if-changed=assets/i18n");
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
-    prepare_pinyin_dictionary(&output);
     let mut paths: Vec<_> = fs::read_dir("assets/i18n")
         .expect("Read translation directory")
         .map(|entry| entry.expect("Read translation entry").path())

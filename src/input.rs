@@ -10,16 +10,45 @@ const DEFAULT_PAGE_SIZE: usize = 6;
 pub fn bundled_dictionary() -> &'static Dictionary {
     static DICTIONARY: OnceLock<Dictionary> = OnceLock::new();
     DICTIONARY.get_or_init(|| {
-        use std::io::Read;
+        let mut owned_paths: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(env_path) =
+            std::env::var_os("BILICOMICS_PINYIN_DICTIONARY").filter(|v| !v.is_empty())
+        {
+            owned_paths.push(std::path::PathBuf::from(env_path));
+        }
+        owned_paths.push(std::path::PathBuf::from(
+            kindle_ime::DEFAULT_SHARED_DICTIONARY_PATH,
+        ));
+        if let Some(home) = std::env::var_os("BILICOMICS_HOME").filter(|v| !v.is_empty()) {
+            owned_paths.push(
+                std::path::PathBuf::from(home)
+                    .join("assets")
+                    .join("pinyin")
+                    .join("dictionary.tsv"),
+            );
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(app_dir) = exe.parent()
+            && let Some(home_dir) = app_dir.parent()
+        {
+            owned_paths.push(
+                home_dir
+                    .join("assets")
+                    .join("pinyin")
+                    .join("dictionary.tsv"),
+            );
+        }
+        owned_paths.push(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("third_party")
+                .join("kindle-dev-kit")
+                .join("assets")
+                .join("pinyin")
+                .join("dictionary.tsv"),
+        );
 
-        const COMPRESSED: &[u8] =
-            include_bytes!(concat!(env!("OUT_DIR"), "/pinyin-dictionary.tsv.gz"));
-        let mut decoded = String::new();
-        flate2::read::GzDecoder::new(COMPRESSED)
-            .read_to_string(&mut decoded)
-            .expect("Decompress bundled pinyin dictionary");
-        let source: &'static str = Box::leak(decoded.into_boxed_str());
-        Dictionary::from_tsv(source)
+        let refs: Vec<&std::path::Path> = owned_paths.iter().map(|p| p.as_path()).collect();
+        Dictionary::load_shared_or_embedded(&refs, None)
     })
 }
 

@@ -1,11 +1,15 @@
 //! Zero-Slint standalone native Kindle E-ink manga client (`bilicomics`).
 //!
-//! Fast zero-clap CLI supporting both real Kindle `/dev/fb0` + `evdev` +
-//! `SOCK_SEQPACKET` supervisor IPC (`--kindle`) and deterministic headless
-//! rendering/benchmarking (`--capture`, `--bench-perf`, `--exit-after-ms`).
+//! Fast zero-clap CLI supporting:
+//! - Real Kindle `/dev/fb0` + `evdev` + `KIPC` v2 `SCM_RIGHTS` supervisor FD adoption
+//!   + `SysfsFrontlightBackend` + `run_kindle_event_loop_with_stylus` (`--kindle`)
+//! - Interactive desktop HTTP E-ink preview (`--preview`, `--preview-addr`)
+//! - Deterministic headless rendering & honest continuous-turn benchmarking
+//!   (`--capture`, `--bench-perf`, `--exit-after-ms`)
+//! - `KHOT0001` hot-pages recording via `kindle_hot_pages::record_current_exe` on exit.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -16,14 +20,19 @@ use bilicomics::eink_ui::{
 };
 use bilicomics::platform::DeviceProfile;
 use kindle_eink_ui::{
-    DisplayBackend, EinkRuntime, HeadlessBackend, RefreshIntent, Rotation, ThemeMetrics,
+    DisplayBackend, EinkRuntime, HeadlessBackend, PreviewConfig, RefreshIntent, Rotation,
+    ThemeMetrics, serve_preview,
 };
+use kindle_hot_pages::{RecordConfig, record_current_exe};
 use kindle_hw::profile::DeviceProfile as HwProfile;
+
+const DEFAULT_PREVIEW_ADDR: &str = "127.0.0.1:7878";
 
 struct CliArgs {
     kindle: bool,
     demo: bool,
     offline: bool,
+    preview_addr: Option<String>,
     screen: Screen,
     device: DeviceProfile,
     data_dir: Option<PathBuf>,
@@ -39,6 +48,7 @@ impl Default for CliArgs {
             kindle: false,
             demo: false,
             offline: false,
+            preview_addr: None,
             screen: Screen::Shelf,
             device: DeviceProfile::Scribe,
             data_dir: None,
@@ -65,6 +75,14 @@ fn parse_cli_args() -> Result<CliArgs> {
             "--kindle" => args.kindle = true,
             "--demo" => args.demo = true,
             "--offline" => args.offline = true,
+            "--preview" => args.preview_addr = Some(DEFAULT_PREVIEW_ADDR.to_owned()),
+            "--preview-addr" => {
+                let val = iter
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .context("--preview-addr requires a host:port value")?;
+                args.preview_addr = Some(val);
+            }
             "--screen" => {
                 let val = iter
                     .next()
@@ -117,13 +135,15 @@ fn print_usage() {
          Usage:\n  bilicomics [OPTIONS]\n\n\
          Options:\n  \
            --kindle                 Run on native Kindle /dev/fb0 + evdev + supervisor IPC\n  \
+           --preview                Run interactive desktop HTTP preview on {DEFAULT_PREVIEW_ADDR}\n  \
+           --preview-addr <ADDR>    Run interactive desktop HTTP preview on custom host:port\n  \
            --demo                   Load isolated bundled demo manga catalog\n  \
            --offline                Read local metadata/cache without network access\n  \
            --screen <NAME>          Initial screen (shelf|explore|search|detail|reader|downloads|account)\n  \
            --device <PROFILE>       Target profile (scribe|pw6|pw5|scribe2025)\n  \
            --data-dir <DIR>         Data & SQLite directory\n  \
            --capture <PNG>          Export rendered screen to grayscale PNG (headless)\n  \
-           --bench-perf <JSON>      Measure first-screen + 6 non-flashing manga page turns\n  \
+           --bench-perf <JSON>      Measure first-screen + honest continuous manga page turns\n  \
            --exit-after-ms <MS>     Exit automatically after bounded duration\n  \
            -h, --help               Show this help text"
     );
@@ -135,6 +155,15 @@ fn default_data_dir(demo: bool) -> PathBuf {
     }
     let suffix = if demo { "bilicomics-demo" } else { "bilicomics" };
     env::temp_dir().join(suffix)
+}
+
+fn record_hot_pages(data_dir: &Path) {
+    let target_dir = env::var_os("BILICOMICS_APP_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.to_path_buf());
+    let hot_pages_path = target_dir.join("hot-pages.v1");
+    let _ = record_current_exe(&hot_pages_path, None, &RecordConfig::default());
 }
 
 fn main() -> ExitCode {
@@ -161,17 +190,41 @@ fn run(process_start: Instant) -> Result<()> {
         .unwrap_or_else(|| default_data_dir(cli.demo));
     let (fonts, font_report) = load_shared_fonts(&data_dir, None);
 
+    if let Some(bind_addr) = cli.preview_addr.clone() {
+        let hw_profile = cli.device.to_hw();
+        let backend = HeadlessBackend::new_for_profile(hw_profile, Rotation::Deg0, false);
+        let geom = backend.geometry();
+        let config = AppConfig {
+            data_dir: data_dir.clone(),
+            device: cli.device,
+            demo: cli.demo,
+            offline: cli.offline || cli.demo,
+            initial_screen: cli.screen,
+        };
+        let app = BiliEinkApp::new(config, geom);
+        let preview_cfg = PreviewConfig {
+            bind_addr,
+            initial_profile: hw_profile,
+            initial_dark_mode: app.core.prefs.dark_mode,
+            initial_landscape: false,
+        };
+        serve_preview(app, fonts, preview_cfg).context("run desktop E-ink preview server")?;
+        return Ok(());
+    }
+
     if cli.kindle {
-        return run_kindle(
+        let res = run_kindle(
             cli,
-            data_dir,
+            data_dir.clone(),
             fonts,
             font_report.font_fingerprint,
             process_start,
         );
+        record_hot_pages(&data_dir);
+        return res;
     }
 
-    // Headless execution mode (KSC / KPW6 simulator, PNG capture, perf benchmark).
+    // Headless execution mode (KSC / KPW6 simulator, PNG capture, honest perf benchmark).
     let hw_profile = cli.device.to_hw();
     let backend = match hw_profile {
         HwProfile::Scribe | HwProfile::Scribe2 | HwProfile::Scribe3 => HeadlessBackend::new_ksc(),
@@ -179,7 +232,6 @@ fn run(process_start: Instant) -> Result<()> {
         other => HeadlessBackend::new_for_profile(other, Rotation::Deg0, false),
     };
     let geom = backend.geometry();
-    let theme = ThemeMetrics::for_profile(hw_profile, false);
     let config = AppConfig {
         data_dir,
         device: cli.device,
@@ -188,17 +240,23 @@ fn run(process_start: Instant) -> Result<()> {
         initial_screen: cli.screen,
     };
     let app = BiliEinkApp::new(config, geom);
-    let mut rt = EinkRuntime::new(app, backend, theme).with_fonts(fonts);
+    let theme = ThemeMetrics::for_profile(hw_profile, app.core.prefs.dark_mode);
+    let policy = app.core.prefs.to_refresh_policy();
+    let mut rt = EinkRuntime::new(app, backend, theme)
+        .with_fonts(fonts)
+        .with_refresh_policy(policy);
 
     if let Some(bench_path) = cli.bench_perf.as_deref() {
         let report = run_perf_benchmark(&mut rt, "headless", process_start)?;
         write_perf_report(bench_path, &report)?;
         println!(
-            "bilicomics [headless {}]: first_screen={:.2}ms avg_turn={:.2}ms p50={:.2}ms non_flashing={}",
+            "bilicomics [headless {}]: first_screen={:.2}ms p50={:.2}ms p95={:.2}ms warm={} cold={} non_flashing={}",
             report.device,
             report.first_screen_ms,
-            report.page_turn_avg_ms,
             report.page_turn_p50_ms,
+            report.page_turn_p95_ms,
+            report.warm_hit_count,
+            report.cold_miss_count,
             report.all_non_flashing
         );
         return Ok(());
@@ -230,21 +288,25 @@ fn run_kindle(
     font_fingerprint: u64,
     process_start: Instant,
 ) -> Result<()> {
-    use kindle_eink_ui::{
-        EvdevTouchReader, EventLoopCore, KindleFbBackend, run_kindle_event_loop,
-    };
-    use kindle_hw::supervisor_sock::SupervisorSockEndpoint;
+    use std::sync::Arc;
 
-    let backend = KindleFbBackend::open(2).context("open /dev/fb0 KindleFbBackend")?;
-    let obs = backend.observation();
-    let geom = backend.geometry();
+    use kindle_eink_ui::{
+        EventLoopCore, FrontlightControl, KindleRunConfig, SysfsFrontlightBackend,
+        open_hardware_with_supervisor, run_kindle_event_loop_with_stylus,
+    };
+    use kindle_hw::frontlight::LightCapabilities;
+
+    let run_cfg = KindleRunConfig::default();
+    let mut hw =
+        open_hardware_with_supervisor(&run_cfg).context("open Kindle hardware + supervisor IPC")?;
+    let obs = hw.backend.observation();
+    let geom = hw.backend.geometry();
     let detected_profile = if obs.xres.max(obs.yres) >= 2000 {
         HwProfile::Scribe
     } else {
         HwProfile::Paperwhite6
     };
     let landscape = matches!(geom.rotation, Rotation::Deg90 | Rotation::Deg270);
-    let theme = ThemeMetrics::for_profile_oriented(detected_profile, landscape, false);
     let config = AppConfig {
         data_dir,
         device: if detected_profile.is_scribe() {
@@ -257,7 +319,12 @@ fn run_kindle(
         initial_screen: cli.screen,
     };
     let app = BiliEinkApp::new(config, geom);
-    let mut rt = EinkRuntime::new(app, backend, theme).with_fonts(fonts);
+    let dark_mode = app.core.prefs.dark_mode;
+    let policy = app.core.prefs.to_refresh_policy();
+    let theme = ThemeMetrics::for_profile_oriented(detected_profile, landscape, dark_mode);
+    let mut rt = EinkRuntime::new(app, hw.backend, theme)
+        .with_fonts(fonts)
+        .with_refresh_policy(policy);
 
     if let Some(bench_path) = cli.bench_perf.as_deref() {
         let report = run_perf_benchmark(&mut rt, "kindle_fb", process_start)?;
@@ -270,10 +337,11 @@ fn run_kindle(
         }
         write_perf_report(bench_path, &report)?;
         println!(
-            "bilicomics [kindle_fb {}]: first_screen={:.2}ms gc16_p50={:.2}ms fast_{}_p50={:.2}ms non_flashing={}",
+            "bilicomics [kindle_fb {}]: first_screen={:.2}ms gc16_p50={:.2}ms gc16_p95={:.2}ms fast_{}_p50={:.2}ms non_flashing={}",
             report.device,
             report.first_screen_ms,
             report.page_turn_p50_ms,
+            report.page_turn_p95_ms,
             report.fast_waveform,
             report.fast_page_turn_p50_ms,
             report.all_non_flashing
@@ -290,8 +358,6 @@ fn run_kindle(
                 runtime.app_mut().return_screen = prev;
                 runtime.app_mut().screen = Screen::Sleep;
                 let _ = runtime.render_frame(RefreshIntent::CleanFlash)?;
-                // Restore logical screen so EventLoopCore's WakeReq full repaint
-                // immediately returns the user to their pre-sleep screen.
                 runtime.app_mut().screen = prev;
                 Ok(true)
             } else {
@@ -299,8 +365,34 @@ fn run_kindle(
             }
         });
 
-    // Decode any uncached shelf PNG covers immediately after Frame #1 paints
-    // so first-screen startup is never blocked on image decompression.
+    // Attach asynchronous SysfsFrontlightBackend so UI brightness/warmth updates hit hardware.
+    if hw.profile.has_frontlight()
+        && let Some(sysfs_fl) = SysfsFrontlightBackend::discover()
+    {
+        let sys_caps = sysfs_fl.capabilities();
+        let caps = LightCapabilities {
+            brightness: hw.profile.has_frontlight() && sys_caps.brightness,
+            warmth: hw.profile.has_warmth() && sys_caps.warmth,
+        };
+        if let Ok(mut fl) = FrontlightControl::with_worker(caps, Arc::new(sysfs_fl)) {
+            let _ = fl.request_query();
+            core = core.with_frontlight(fl);
+        }
+    }
+
+    // Apply initial HelloSnapshot from supervisor if already received during open.
+    if let Some(hello) = &hw.initial_hello
+        && let Some(reply) = core.handle_supervisor_message(hello)?
+        && let Some(sup) = &hw.supervisor
+    {
+        sup.send(&reply)?;
+    }
+
+    // Wire non-blocking online backend actor via AppProxy (WakePipe).
+    let proxy = core.proxy();
+    core.runtime_mut().app_mut().attach_proxy(proxy);
+
+    // Decode any uncached shelf PNG covers immediately after Frame #1 paints.
     core.timers_mut()
         .schedule_after(2, Duration::from_millis(16), BiliAction::WarmVisibleCovers);
 
@@ -309,13 +401,14 @@ fn run_kindle(
             .schedule_after(1, Duration::from_millis(ms), BiliAction::Quit);
     }
 
-    let mut touch = EvdevTouchReader::discover(obs.xres, obs.yres)
-        .context("discover Kindle evdev touch device")?;
-    let supervisor =
-        SupervisorSockEndpoint::from_env().context("attach supervisor SOCK_SEQPACKET IPC")?;
+    run_kindle_event_loop_with_stylus(
+        &mut core,
+        hw.touch.as_mut(),
+        hw.stylus.as_mut(),
+        hw.supervisor.as_ref(),
+    )
+    .context("run native Kindle event loop")?;
 
-    run_kindle_event_loop(&mut core, touch.as_mut(), supervisor.as_ref())
-        .context("run native Kindle event loop")?;
     if font_fingerprint != 0 && core.runtime().fonts().atlas().misses() > 0 {
         let _ = core.runtime().fonts().save_warm_cache(
             &core

@@ -91,14 +91,11 @@ fi
     KINDLE_SYMBOL_ORDERING="$USE_SYMBOL_ORDERING" \
     KINDLE_TRACE_SYMBOLS="$ROOT/app/packaging/kindle/startup-trace-symbols.txt" \
     KINDLE_RODATA_SCRIPT="$RODATA_BUCKETS_LD" \
-        sh "$ROOT/app/third_party/kindle-dev-kit/linker/build-ordered.sh" "$ROOT/app" && \
-    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-feature=+neon" \
-        cargo zigbuild --locked --offline --profile "$CARGO_PROFILE" --target "$TARGET" \
-        --no-default-features --features kindle --bin kindle-launcher-helper
+        sh "$ROOT/app/third_party/kindle-dev-kit/linker/build-ordered.sh" "$ROOT/app"
 } > artifacts/verification/kindle-build.log 2>&1 || {
     cat artifacts/verification/kindle-build.log; exit 1;
 }
-"$ZIG_BIN" cc -target arm-linux-musleabihf -Os -static -Wall -Wextra -Werror \
+"$ZIG_BIN" cc -target arm-linux-musleabihf -mcpu=cortex_a7 -Os -static -fstack-protector-strong -Wall -Wextra -Werror \
     -I third_party/kindle-dev-kit/c/dbus_lipc \
     -I third_party/kindle-dev-kit/c/native_query \
     -I third_party/kindle-dev-kit/c/hot_pages \
@@ -118,7 +115,7 @@ fi
     third_party/kindle-dev-kit/c/launcher/kindle_cover_sleep.c \
     third_party/kindle-dev-kit/c/launcher/kindle_supervisor.c \
     third_party/kindle-dev-kit/c/launcher/kindle_supervisor_runner.c
-mkdir -p "$STAGING/bilicomics/app/config" "$STAGING/bilicomics/assets/fonts" "$STAGING/bilicomics/assets/demo/covers" "$STAGING/bilicomics/assets/demo/pages" "$STAGING/documents"
+mkdir -p "$STAGING/bilicomics/app/config" "$STAGING/bilicomics/sh" "$STAGING/bilicomics/assets/demo/covers" "$STAGING/bilicomics/assets/demo/pages" "$STAGING/documents"
 mkdir -p "$STAGING/notices/kindle-dev-kit" "$STAGING/notices/fonts" "$STAGING/notices/pinyin" "$STAGING/notices/protocol"
 mkdir -p "$STAGING/notices/jpeg"
 mkdir -p "$STAGING/notices/image-triangle"
@@ -128,13 +125,11 @@ mkdir -p "$STAGING/notices/aidoku-startup-sequence"
 mkdir -p "$STAGING/notices/aidoku-native-library-entry"
 kindle_stage_binary "$RELEASE/bilicomics" "$STAGING/bilicomics/app/bilicomics"
 kindle_stage_binary "$RELEASE/bilicomics-launcher" "$STAGING/bilicomics/app/bilicomics-launcher"
-kindle_stage_binary "$RELEASE/kindle-launcher-helper" "$STAGING/bilicomics/app/kindle-launcher-helper"
 cp packaging/kindle/launch.sh "$STAGING/bilicomics/launch.sh"
+cp third_party/kindle-dev-kit/sh/kindle-launcher-lib.sh "$STAGING/bilicomics/sh/kindle-launcher-lib.sh"
 install -m 644 packaging/kindle/bilicomics-library-cover.png "$STAGING/bilicomics/assets/bilicomics-library-cover.png"
-for font in NotoSansSC-Regular.otf NotoSerifSC-Regular.otf; do
-    gzip -dc "assets/fonts/$font.gz" > "$STAGING/bilicomics/assets/fonts/$font"
-    chmod 644 "$STAGING/bilicomics/assets/fonts/$font"
-done
+# Full Noto CJK fonts live in /var/local/kindle-shared/fonts (via SharedFontBundle);
+# do not stage 17.85 MB of raw OTF files into the per-app release ZIP.
 for demo_file in assets/demo/catalog.json assets/demo/manifest.json assets/demo/qr-login.png assets/demo/covers/*.png assets/demo/pages/*.png; do
     install -m 644 "$demo_file" "$STAGING/bilicomics/$demo_file"
 done
@@ -153,7 +148,6 @@ cp third_party/kindle-dev-kit/assets/pinyin/LICENSE-AOSP.txt assets/pinyin/READM
 cp vendor/bili-protocol/README.md "$STAGING/notices/protocol/README.md"
 cp vendor/bili-protocol/wasm3/LICENSE "$STAGING/notices/protocol/wasm3-LICENSE"
 cp vendor/bili-protocol/cjson/LICENSE "$STAGING/notices/protocol/cjson-LICENSE"
-cp vendor/bili-protocol/legacy_v5/vendor/mbedtls/LICENSE "$STAGING/notices/protocol/mbedtls-LICENSE"
 cp third_party/kindle-dev-kit/vendor/zune-jpeg/LICENSE-APACHE third_party/kindle-dev-kit/vendor/zune-jpeg/LICENSE-MIT third_party/kindle-dev-kit/vendor/zune-jpeg/LICENSE-ZLIB \
     third_party/kindle-dev-kit/vendor/zune-jpeg/UPSTREAM.md third_party/kindle-dev-kit/vendor/zune-jpeg/PATCHES.md "$STAGING/notices/jpeg/"
 cp third_party/kindle-dev-kit/vendor/zune-jpeg/patches/0001-strict-entropy-completeness.patch "$STAGING/notices/jpeg/"
@@ -174,7 +168,7 @@ cp docs/research/aidoku-native-library-entry-20261117/LICENSE.AIDOKU \
     docs/research/aidoku-native-library-entry-20261117/README.md \
     docs/research/aidoku-native-library-entry-20261117/UPSTREAM_FILES.json "$STAGING/notices/aidoku-native-library-entry/"
 find "$STAGING" -type f -exec chmod 644 {} +
-chmod 755 "$STAGING/bilicomics/app/bilicomics" "$STAGING/bilicomics/app/bilicomics-launcher" "$STAGING/bilicomics/app/kindle-launcher-helper" "$STAGING/bilicomics/launch.sh" \
+chmod 755 "$STAGING/bilicomics/app/bilicomics" "$STAGING/bilicomics/app/bilicomics-launcher" "$STAGING/bilicomics/launch.sh" \
     "$STAGING/documents/bilicomics.sh"
 if [ "$CARGO_PROFILE" != "release" ]; then
     printf '%s\n' "$CARGO_PROFILE" > "$STAGING/.kindle-build-profile"
@@ -185,8 +179,7 @@ rm -f -- "$STAGING/.kindle-build-profile"
 python3 -B third_party/kindle-dev-kit/tools/package_dev_bundle.py --check-staging \
     --staging "$STAGING" \
     --static-arm bilicomics/app/bilicomics \
-    --static-arm bilicomics/app/bilicomics-launcher \
-    --static-arm bilicomics/app/kindle-launcher-helper
+    --static-arm bilicomics/app/bilicomics-launcher
 PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGING" "$ARCHIVE" "$MODE" <<'PY'
 import json
 import pathlib

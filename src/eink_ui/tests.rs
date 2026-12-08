@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use kindle_comic_kit::ReadingMode;
 use kindle_eink_ui::{
     AdmissionPolicy, AdmissionRejectReason, DisplayBackend, EinkRuntime, EventLoopCore,
     HeadlessBackend, KeyboardAction, LifecyclePhase, RefreshIntent, Rotation, SurfaceClass,
@@ -599,6 +600,7 @@ fn perf_benchmark_measures_first_screen_and_six_non_flashing_page_turns() {
             report.first_screen_waveform
         );
         assert_eq!(report.page_turns_ms.len(), 6);
+        assert!(!report.prewarmed_before_bench, "benchmark must never prewarm before turn 0");
         assert!(report.all_non_flashing);
         assert!(report.all_gc16_aligned_4px);
         assert!(report.chrome_toggle_dirty_ratio < 0.25);
@@ -608,7 +610,51 @@ fn perf_benchmark_measures_first_screen_and_six_non_flashing_page_turns() {
         let parsed: PerfBenchReport =
             serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
         assert!(!parsed.first_screen_flashing);
+        assert!(!parsed.prewarmed_before_bench);
         assert_eq!(parsed.page_turns_ms.len(), 6);
         assert_eq!(parsed.app, "bilicomics");
     }
+}
+
+#[test]
+fn comic_kit_modes_zoom_dark_mode_and_live_policy_updates() {
+    let tmp = TempDir::new().unwrap();
+    let mut rt = make_runtime(DeviceProfile::Scribe, tmp.path());
+    let first_comic = rt.app().core.comics[0].id.clone();
+
+    let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+    let _ = rt
+        .dispatch(BiliAction::OpenReader {
+            comic_id: first_comic,
+            episode_index: Some(0),
+        })
+        .unwrap();
+
+    for mode in [
+        ReadingMode::RightToLeft,
+        ReadingMode::LeftToRight,
+        ReadingMode::VerticalStrip,
+        ReadingMode::DoubleSpread,
+        ReadingMode::PanelSplit,
+    ] {
+        let _ = rt.dispatch(BiliAction::SetReadingMode(mode)).unwrap();
+        assert_eq!(rt.app().reader_ctrl.mode(), mode);
+        assert!(rt.app().current_page_image.is_some());
+    }
+
+    let _ = rt.dispatch(BiliAction::SetReadingMode(ReadingMode::RightToLeft)).unwrap();
+    let _ = rt.dispatch(BiliAction::SetZoom(200)).unwrap();
+    assert!(rt.app().reader_ctrl.zoom_pan.is_zoomed());
+    let _ = rt.dispatch(BiliAction::SetZoom(100)).unwrap();
+    assert!(!rt.app().reader_ctrl.zoom_pan.is_zoomed());
+
+    // Live dark mode, frontlight, and refresh policy commands wire cleanly.
+    let _ = rt.dispatch(BiliAction::ToggleDarkMode).unwrap();
+    assert!(rt.app().core.prefs.dark_mode);
+    assert!(rt.theme().dark_surface);
+    let _ = rt.dispatch(BiliAction::SetFrontlightPreset(14, 10)).unwrap();
+    assert_eq!(rt.app().core.prefs.brightness, 14);
+    assert_eq!(rt.app().core.prefs.warmth, 10);
+    let _ = rt.dispatch(BiliAction::SetRefreshPreset(RefreshPreset::Fast)).unwrap();
+    assert_eq!(rt.app().core.prefs.refresh_preset, RefreshPreset::Fast);
 }

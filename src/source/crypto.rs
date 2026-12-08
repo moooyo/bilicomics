@@ -534,26 +534,59 @@ fn wipe(bytes: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+mod prim {
+    use super::super::crypto_primitives as cp;
+    use super::*;
+
+    pub(super) fn new_key() -> Result<ImageKey> {
+        let (mut raw_priv, public) = cp::p256_generate_keypair()?;
+        let mut private = Sensitive::zeroed();
+        private.0.copy_from_slice(&raw_priv);
+        wipe(&mut raw_priv);
+        Ok(ImageKey { private, public })
+    }
+
+    pub(super) fn derive(private: &[u8; 32], public: &[u8; 65]) -> Result<Sensitive<32>> {
+        let mut raw = cp::p256_ecdh(private, public)?;
+        let mut secret = Sensitive::zeroed();
+        secret.0.copy_from_slice(&raw);
+        wipe(&mut raw);
+        Ok(secret)
+    }
+
+    pub(super) fn aes192_decrypt(key: &[u8; 24], input: &[u8]) -> Result<Vec<u8>> {
+        cp::aes192_ecb_decrypt(key, input)
+    }
+
+    pub(super) fn aes256_encrypt(key: &[u8; 32], input: &[u8]) -> Result<Vec<u8>> {
+        cp::aes256_ecb_encrypt(key, input)
+    }
+
+    pub(super) fn aes256_decrypt(key: &[u8; 32], input: &[u8]) -> Result<Vec<u8>> {
+        cp::aes256_ecb_decrypt(key, input)
+    }
+
+    pub(super) fn pbkdf2(password: &[u8; 32], salt: &[u8; 16], iterations: u32) -> Result<Sensitive<32>> {
+        let mut key = Sensitive::zeroed();
+        cp::pbkdf2_hmac_sha512(password, salt, iterations, key.0.as_mut_slice())?;
+        Ok(key)
+    }
+
+    pub(super) fn gcm(key: &[u8; 32], iv: &[u8; 16], aad: &[u8; 16], cipher: &[u8], tag: &[u8]) -> Result<Vec<u8>> {
+        cp::aes256_gcm_decrypt(key, iv, aad, cipher, tag)
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod native {
     use super::*;
-    use std::{ffi::{c_char, c_int, c_uint, c_ulong, CStr, CString}, sync::Mutex};
+    use std::{ffi::{c_char, c_int, CStr, CString}, sync::Mutex};
 
     static WASM_LOCK: Mutex<()> = Mutex::new(());
 
     unsafe extern "C" {
         fn biliwasm_run_bytes(bytes: *const u8, length: usize, request: *const c_char, output: *mut *mut c_char) -> c_int;
         fn biliwasm_free(output: *mut c_char);
-        fn bili_p256_new(private: *mut u8, public: *mut u8) -> c_int;
-        fn bili_p256_derive(private: *const u8, public: *const u8, secret: *mut u8) -> c_int;
-        fn bili_aes192_ecb_decrypt(key: *const u8, input: *const u8, length: c_ulong, output: *mut u8) -> c_int;
-        fn bili_aes256_ecb_encrypt(key: *const u8, input: *const u8, length: c_ulong, output: *mut u8) -> c_int;
-        fn bili_aes256_ecb_decrypt(key: *const u8, input: *const u8, length: c_ulong, output: *mut u8) -> c_int;
-        fn bili_pbkdf2_sha512(password: *const u8, passlen: usize, salt: *const u8, saltlen: usize,
-            iterations: c_uint, output: *mut u8, outlen: usize) -> c_int;
-        fn bili_aes_gcm_decrypt(key: *const u8, keylen: usize, iv: *const u8, ivlen: usize,
-            aad: *const u8, aadlen: usize, cipher: *const u8, cipherlen: usize,
-            tag: *const u8, taglen: usize, output: *mut u8) -> c_int;
     }
 
     struct Output(*mut c_char);
@@ -573,8 +606,8 @@ mod native {
             .map_err(|_| SourceError::invalid("invalid_signing_request"))?;
         check_cancelled(is_cancelled)?;
         let mut output = Output(std::ptr::null_mut());
-        // The Arc remains on this stack through C cleanup, including passive
-        // data segments that still borrow the immutable module bytes at runtime.
+        // The Arc remains on this stack through C cleanup; the C host pools the
+        // parsed/loaded Go WASM runtime across requests while copying bytes once.
         let status = unsafe { biliwasm_run_bytes(asset.bytes().as_ptr(), asset.bytes().len(), request.as_ptr(), &mut output.0) };
         check_cancelled(is_cancelled)?;
         if output.0.is_null() {
@@ -593,68 +626,7 @@ mod native {
         Ok(result.clone())
     }
 
-    pub(super) fn new_key() -> Result<ImageKey> {
-        let mut private = Sensitive::zeroed();
-        let mut public = [0; 65];
-        if unsafe { bili_p256_new(private.0.as_mut_ptr(), public.as_mut_ptr()) } != 1 || public[0] != 4 {
-            return Err(SourceError::capability("image_key_generation_failed"));
-        }
-        Ok(ImageKey { private, public })
-    }
-
-    pub(super) fn derive(private: &[u8; 32], public: &[u8; 65]) -> Result<Sensitive<32>> {
-        let mut secret = Sensitive::zeroed();
-        if unsafe { bili_p256_derive(private.as_ptr(), public.as_ptr(), secret.0.as_mut_ptr()) } != 1 {
-            return Err(SourceError::protocol("image_key_agreement_failed"));
-        }
-        Ok(secret)
-    }
-
-    fn aes(key: &[u8], input: &[u8], operation: unsafe extern "C" fn(*const u8, *const u8, c_ulong, *mut u8) -> c_int)
-        -> Result<Vec<u8>> {
-        if input.len() % 16 != 0 || input.len() > MAX_IMAGE_BYTES {
-            return Err(SourceError::protocol("invalid_aes_block_length"));
-        }
-        let length = c_ulong::try_from(input.len()).map_err(|_| SourceError::protocol("invalid_aes_block_length"))?;
-        let mut output = vec![0; input.len()];
-        if unsafe { operation(key.as_ptr(), input.as_ptr(), length, output.as_mut_ptr()) } != 1 {
-            wipe(&mut output);
-            return Err(SourceError::protocol("aes_transform_failed"));
-        }
-        Ok(output)
-    }
-
-    pub(super) fn aes192_decrypt(key: &[u8; 24], input: &[u8]) -> Result<Vec<u8>> {
-        aes(key, input, bili_aes192_ecb_decrypt)
-    }
-    pub(super) fn aes256_encrypt(key: &[u8; 32], input: &[u8]) -> Result<Vec<u8>> {
-        aes(key, input, bili_aes256_ecb_encrypt)
-    }
-    pub(super) fn aes256_decrypt(key: &[u8; 32], input: &[u8]) -> Result<Vec<u8>> {
-        aes(key, input, bili_aes256_ecb_decrypt)
-    }
-
-    pub(super) fn pbkdf2(password: &[u8; 32], salt: &[u8; 16], iterations: u32) -> Result<Sensitive<32>> {
-        let mut key = Sensitive::zeroed();
-        if unsafe { bili_pbkdf2_sha512(password.as_ptr(), password.len(), salt.as_ptr(), salt.len(),
-            iterations, key.0.as_mut_ptr(), 32) } != 1 {
-            return Err(SourceError::protocol("image_key_derivation_failed"));
-        }
-        Ok(key)
-    }
-
-    pub(super) fn gcm(key: &[u8; 32], iv: &[u8; 16], aad: &[u8; 16], cipher: &[u8], tag: &[u8]) -> Result<Vec<u8>> {
-        if tag.len() != 16 || cipher.len() > MAX_IMAGE_BYTES {
-            return Err(SourceError::protocol("invalid_image_authentication_input"));
-        }
-        let mut output = vec![0; cipher.len()];
-        if unsafe { bili_aes_gcm_decrypt(key.as_ptr(), key.len(), iv.as_ptr(), iv.len(), aad.as_ptr(), aad.len(),
-            cipher.as_ptr(), cipher.len(), tag.as_ptr(), tag.len(), output.as_mut_ptr()) } != 1 {
-            wipe(&mut output);
-            return Err(SourceError::protocol("image_authentication_failed"));
-        }
-        Ok(output)
-    }
+    pub(super) use super::prim::{aes192_decrypt, aes256_decrypt, aes256_encrypt, derive, gcm, new_key, pbkdf2};
 
     #[cfg(test)]
     mod asset_input_tests {
@@ -709,16 +681,11 @@ mod native {
 #[cfg(not(target_os = "linux"))]
 mod native {
     use super::*;
-    fn unavailable<T>() -> Result<T> { Err(SourceError::capability("native_crypto_requires_linux")) }
     pub(super) fn invoke(_: &super::super::assets::SigningAssetCache, _: &Path, _: &Value,
-        _: &dyn Fn() -> bool) -> Result<Value> { unavailable() }
-    pub(super) fn new_key() -> Result<ImageKey> { unavailable() }
-    pub(super) fn derive(_: &[u8; 32], _: &[u8; 65]) -> Result<Sensitive<32>> { unavailable() }
-    pub(super) fn aes192_decrypt(_: &[u8; 24], _: &[u8]) -> Result<Vec<u8>> { unavailable() }
-    pub(super) fn aes256_encrypt(_: &[u8; 32], _: &[u8]) -> Result<Vec<u8>> { unavailable() }
-    pub(super) fn aes256_decrypt(_: &[u8; 32], _: &[u8]) -> Result<Vec<u8>> { unavailable() }
-    pub(super) fn pbkdf2(_: &[u8; 32], _: &[u8; 16], _: u32) -> Result<Sensitive<32>> { unavailable() }
-    pub(super) fn gcm(_: &[u8; 32], _: &[u8; 16], _: &[u8; 16], _: &[u8], _: &[u8]) -> Result<Vec<u8>> { unavailable() }
+        _: &dyn Fn() -> bool) -> Result<Value> {
+        Err(SourceError::capability("native_crypto_requires_linux"))
+    }
+    pub(super) use super::prim::{aes192_decrypt, aes256_decrypt, aes256_encrypt, derive, gcm, new_key, pbkdf2};
 }
 
 #[cfg(all(test, target_os = "linux"))]
