@@ -40,13 +40,9 @@ SCRIPTS = {LAUNCHER, LIBRARY_DOCUMENT}
 TEMPLATES = SCRIPTS | {ALLOWLIST, PROFILE, LIBRARY_COVER}
 CHUNK_SIZE = 1024 * 1024
 
-LIFECYCLE_ASSIGNMENT = b"BILICOMICS_LIFECYCLE_DIR=$LOCK_DIR"
-LIFECYCLE_PREFIXES = (LIFECYCLE_ASSIGNMENT + b" ", LIFECYCLE_ASSIGNMENT + b"\t", LIFECYCLE_ASSIGNMENT + b"\\")
-LIFECYCLE_ENV = (LIFECYCLE_ASSIGNMENT + b" BILICOMICS_LAUNCH_GENERATION=$APP_GENERATION "
-                 b"BILICOMICS_LAUNCH_TOKEN=$LAUNCH_TOKEN ")
+NATIVE_HANDOFF_PREFIX = b"kindle_maybe_exec_native "
 ORDINARY_INVOCATION = (
-    LIFECYCLE_ENV + b'"$APP_DIR/bilicomics" --kindle --device "$PROFILE" --data-dir "$DATA_DIR" '
-    b'>&6 2>&1 3>&- 4>&- 5>&- 6>&- &'
+    b'"$APP_BIN" --kindle --device "$DEVICE_PROFILE" --data-dir "$DATA_DIR" "$@" || APP_RC=$?'
 )
 
 # Independently bind the builder's staged files to the selected source checkout.
@@ -159,12 +155,10 @@ def stock_payload(name, data):
     elif name == LIBRARY_COVER:
         require(library_cover_has_expected_format(data), "The stock Library cover is not a 600 x 800 grayscale PNG")
     elif name == LAUNCHER:
-        invocations = [
-            line.lstrip()
-            for line in data.splitlines()
-            if line.lstrip().startswith(LIFECYCLE_PREFIXES)
-        ]
-        require(invocations == [ORDINARY_INVOCATION],
+        stripped_lines = [line.lstrip() for line in data.splitlines()]
+        require(any(line.startswith(NATIVE_HANDOFF_PREFIX) for line in stripped_lines),
+                "The canonical launcher does not hand off to the native C supervisor")
+        require(ORDINARY_INVOCATION in stripped_lines,
                 "The canonical launcher does not use the ordinary application invocation")
     elif name == ALLOWLIST:
         require(all(not line.strip() or line.lstrip().startswith(b"#") for line in data.splitlines()),
