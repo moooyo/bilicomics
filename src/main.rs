@@ -283,6 +283,7 @@ fn run_kindle(
 
     let mut core = EventLoopCore::new(rt)
         .context("initialize EventLoopCore")?
+        .with_initial_refresh_intent(RefreshIntent::FastFirstScreen { fast_text: true })
         .with_sleep_cover_hook(|runtime, allow_cover| {
             if allow_cover && runtime.app().core.prefs.sleep_cover_enabled {
                 let prev = runtime.app().screen;

@@ -587,6 +587,17 @@ fn perf_benchmark_measures_first_screen_and_six_non_flashing_page_turns() {
         let tmp = TempDir::new().unwrap();
         let mut rt = make_runtime(profile, tmp.path());
         let report = run_perf_benchmark(&mut rt, "headless", Instant::now()).unwrap();
+        assert!(
+            !report.first_screen_flashing,
+            "FastFirstScreen must be non-flashing on {:?}",
+            profile
+        );
+        assert!(
+            matches!(report.first_screen_waveform.as_str(), "Du" | "Gl16"),
+            "expected non-flashing Du or Gl16 first-screen waveform on {:?}, got {}",
+            profile,
+            report.first_screen_waveform
+        );
         assert_eq!(report.page_turns_ms.len(), 6);
         assert!(report.all_non_flashing);
         assert!(report.all_gc16_aligned_4px);
@@ -596,6 +607,7 @@ fn perf_benchmark_measures_first_screen_and_six_non_flashing_page_turns() {
         write_perf_report(&out_json, &report).unwrap();
         let parsed: PerfBenchReport =
             serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+        assert!(!parsed.first_screen_flashing);
         assert_eq!(parsed.page_turns_ms.len(), 6);
         assert_eq!(parsed.app, "bilicomics");
     }

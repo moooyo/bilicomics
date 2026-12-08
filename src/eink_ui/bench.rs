@@ -61,9 +61,10 @@ pub fn run_perf_benchmark<B: DisplayBackend>(
         ..RefreshPolicyConfig::default()
     });
 
-    // 1. Measure real first-screen display time (process entry -> Shelf visible + EPDC complete).
+    // 1. Measure real first-screen display time (process entry -> Shelf visible + EPDC complete)
+    //    using non-flashing split-waveform `FastFirstScreen` (`DU` text + `GL16` covers).
     let first_plan = rt
-        .render_frame(RefreshIntent::Auto)
+        .render_frame(RefreshIntent::FastFirstScreen { fast_text: true })
         .context("render first screen")?;
     rt.backend_mut()
         .wait_for_complete()
