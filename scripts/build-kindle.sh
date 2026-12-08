@@ -89,6 +89,7 @@ fi
     KINDLE_CARGO_OFFLINE="${KINDLE_CARGO_OFFLINE:-1}" \
     KINDLE_CARGO_EXTRA_ARGS="--bin bilicomics" \
     KINDLE_SYMBOL_ORDERING="$USE_SYMBOL_ORDERING" \
+    KINDLE_TRACE_SYMBOLS="$ROOT/app/packaging/kindle/startup-trace-symbols.txt" \
     KINDLE_RODATA_SCRIPT="$RODATA_BUCKETS_LD" \
         sh "$ROOT/app/third_party/kindle-dev-kit/linker/build-ordered.sh" "$ROOT/app" && \
     CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-feature=+neon" \

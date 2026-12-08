@@ -1,0 +1,988 @@
+# trace-order: chronological
+# kindle-dev-kit chronological PC trace (unique_keys=986, resolved_pcs=1102/1126, matched=0.32MB/4.02MB)
+main
+std::rt::lang_start::<std::process::ExitCode>::{closure#0}
+std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> std::process::ExitCode, std::process::ExitCode>
+bilicomics::main
+bilicomics::run
+<core::iter::adapters::skip::Skip<std::env::ArgsOs> as core::iter::traits::iterator::Iterator>::next
+core::ptr::drop_glue::<[std::ffi::os_str::OsString]>
+core::ptr::drop_glue::<alloc::vec::Vec<u8>>
+<str as core::cmp::PartialEq>::eq
+<core::option::Option<std::ffi::os_str::OsString> as anyhow::Context<std::ffi::os_str::OsString, core::convert::Infallible>>::context::<&str>
+core::ptr::drop_glue::<core::option::Option<std::path::PathBuf>>
+core::ptr::drop_glue::<core::iter::adapters::skip::Skip<std::env::ArgsOs>>
+<alloc::raw_vec::RawVecInner>::deallocate
+<alloc::vec::Vec<u8> as core::clone::Clone>::clone
+bilicomics::eink_ui::fonts::load_shared_fonts
+<kindle_eink_ui::font::FontRegistry>::new_fallback
+<std::path::Path>::join::<&str>
+<u8 as <[_]>::to_vec_in::ConvertVec>::to_vec::<alloc::alloc::Global>
+<alloc::raw_vec::RawVecInner>::with_capacity_in
+<alloc::raw_vec::RawVecInner>::try_allocate_in
+<alloc::alloc::Global>::alloc_impl_runtime
+bilicomics::eink_ui::fonts::find_staged_font_bytes
+std::env::var_os::<&str>
+<alloc::vec::Vec<std::path::PathBuf>>::push
+<alloc::raw_vec::RawVec<std::path::PathBuf>>::grow_one
+alloc::fmt::format
+<std::path::Path>::join::<alloc::string::String>
+<alloc::vec::into_iter::IntoIter<std::path::PathBuf> as core::ops::drop::Drop>::drop
+<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<std::path::PathBuf, alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<std::path::PathBuf> as core::ops::drop::Drop>::drop
+bilicomics::eink_ui::fonts::install_and_map_face
+<kindle_fonts::shared_store::SharedAssetStore>::new::<&std::path::Path>
+<kindle_fonts::shared_store::SharedAssetStore>::ensure_repacked_otf
+kindle_fonts::otf::repack_otf_for_fast_startup
+core::slice::sort::shared::smallsort::insertion_sort_shift_left::<kindle_fonts::otf::repack_otf_for_fast_startup::Table, <[kindle_fonts::otf::repack_otf_for_fast_startup::Table]>::sort_by_key<(u8, [u8; 4]), kindle_fonts::otf::repack_otf_for_fast_startup::{closure#0}>::{closure#0}>
+core::slice::sort::shared::smallsort::insert_tail::<kindle_fonts::otf::repack_otf_for_fast_startup::Table, <[kindle_fonts::otf::repack_otf_for_fast_startup::Table]>::sort_by_key<(u8, [u8; 4]), kindle_fonts::otf::repack_otf_for_fast_startup::{closure#0}>::{closure#0}>
+<[kindle_fonts::otf::repack_otf_for_fast_startup::Table]>::sort_by_key::<(u8, [u8; 4]), kindle_fonts::otf::repack_otf_for_fast_startup::{closure#0}>::{closure#0}
+kindle_fonts::otf::repack_otf_for_fast_startup::{closure#0}
+<usize as core::iter::traits::accum::Sum>::sum::<core::iter::adapters::map::Map<core::slice::iter::Iter<kindle_fonts::otf::repack_otf_for_fast_startup::Table>, kindle_fonts::otf::repack_otf_for_fast_startup::{closure#1}>>
+<core::iter::adapters::map::Map<core::slice::iter::Iter<kindle_fonts::otf::repack_otf_for_fast_startup::Table>, kindle_fonts::otf::repack_otf_for_fast_startup::{closure#1}> as core::iter::traits::iterator::Iterator>::fold::<usize, <usize as core::iter::traits::accum::Sum>::sum<core::iter::adapters::map::Map<core::slice::iter::Iter<kindle_fonts::otf::repack_otf_for_fast_startup::Table>, kindle_fonts::otf::repack_otf_for_fast_startup::{closure#1}>>::{closure#0}>
+alloc::vec::from_elem::<u8>
+<alloc::vec::Vec<u8> as core::ops::index::IndexMut<core::ops::range::Range<usize>>>::index_mut
+<core::ops::range::Range<usize> as core::slice::index::SliceIndex<[u8]>>::index_mut
+kindle_fonts::otf::sfnt_table_checksum
+core::slice::sort::shared::smallsort::insertion_sort_shift_left::<([u8; 4], u32, u32, u32), <[([u8; 4], u32, u32, u32)]>::sort_by_key<[u8; 4], kindle_fonts::otf::repack_otf_for_fast_startup::{closure#2}>::{closure#0}>
+core::slice::sort::shared::smallsort::insert_tail::<([u8; 4], u32, u32, u32), <[([u8; 4], u32, u32, u32)]>::sort_by_key<[u8; 4], kindle_fonts::otf::repack_otf_for_fast_startup::{closure#2}>::{closure#0}>
+<[([u8; 4], u32, u32, u32)]>::sort_by_key::<[u8; 4], kindle_fonts::otf::repack_otf_for_fast_startup::{closure#2}>::{closure#0}
+<[u8; 4] as core::cmp::PartialOrd>::lt
+<alloc::vec::into_iter::IntoIter<([u8; 4], u32, u32, u32)> as core::ops::drop::Drop>::drop
+<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<([u8; 4], u32, u32, u32), alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<([u8; 4], u32, u32, u32)> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<kindle_fonts::otf::repack_otf_for_fast_startup::Table> as core::ops::drop::Drop>::drop
+<kindle_fonts::shared_store::SharedAssetStore>::ensure_shared_blob
+kindle_fonts::shared_store::validate_open_path
+<u8 as core::slice::cmp::SliceContains>::slice_contains
+kindle_fonts::shared_store::validate_segment
+<&str as core::cmp::PartialEq>::eq
+<core::str::pattern::TwoWaySearcher>::next::<core::str::pattern::MatchOnly>
+<core::iter::adapters::copied::Copied<core::slice::iter::Iter<u8>> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::any::check<u8, kindle_fonts::shared_store::validate_segment::{closure#0}>::{closure#0}, core::ops::control_flow::ControlFlow<()>>
+<str>::starts_with::<char>
+core::char::methods::encode_utf8_raw
+core::char::methods::encode_utf8_raw_unchecked
+<str>::ends_with::<char>
+<alloc::string::String as core::iter::traits::collect::FromIterator<char>>::from_iter::<core::iter::adapters::map::Map<core::str::iter::Chars, kindle_fonts::shared_store::sanitize_stem::{closure#0}>>
+<alloc::string::String as core::iter::traits::collect::Extend<char>>::extend::<core::iter::adapters::map::Map<core::str::iter::Chars, kindle_fonts::shared_store::sanitize_stem::{closure#0}>>
+<core::iter::adapters::map::Map<core::str::iter::Chars, kindle_fonts::shared_store::sanitize_stem::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<char, <alloc::string::String as core::iter::traits::collect::Extend<char>>::extend<core::iter::adapters::map::Map<core::str::iter::Chars, kindle_fonts::shared_store::sanitize_stem::{closure#0}>>::{closure#0}>::{closure#0}>
+core::str::validations::next_code_point::<core::slice::iter::Iter<u8>>
+<alloc::string::String>::push
+<core::iter::adapters::copied::Copied<core::slice::iter::Iter<u8>> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::all::check<u8, kindle_fonts::shared_store::sanitize_stem::{closure#1}>::{closure#0}, core::ops::control_flow::ControlFlow<()>>
+<core::iter::adapters::copied::Copied<core::slice::iter::Iter<u8>> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::all::check<u8, kindle_fonts::shared_store::validate_extension::{closure#0}>::{closure#0}, core::ops::control_flow::ControlFlow<()>>
+kindle_fonts::shared_store::reject_symlinks_in_existing_path
+<alloc::vec::Vec<std::path::Component> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<std::path::Component, std::path::Components>>::from_iter
+<alloc::vec::Vec<std::path::Component>>::extend_desugared::<std::path::Components>
+std::fs::symlink_metadata::<&std::path::PathBuf>
+<alloc::vec::into_iter::IntoIter<std::path::Component> as core::ops::drop::Drop>::drop
+<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<std::path::Component, alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<std::path::Component> as core::ops::drop::Drop>::drop
+std::fs::symlink_metadata::<&std::path::Path>
+kindle_fonts::shared_store::content_hash64
+kindle_fonts::shared_store::format_hash16
+<alloc::string::String as core::fmt::Display>::fmt
+<std::path::Path>::join::<&alloc::string::String>
+core::ptr::drop_glue::<alloc::borrow::Cow<[u8]>>
+<kindle_fonts::shared_store::MmapSharedAsset>::open
+<alloc::vec::Vec<std::path::Component>>::reserve
+<kindle_fonts::shared_store::MmapSharedAsset as core::ops::drop::Drop>::drop
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace>::from_file::<&std::path::PathBuf>
+<kindle_eink_ui::font::skrifa_impl::MmapFont>::open::<&std::path::PathBuf>
+<std::fs::File>::open::<&std::path::PathBuf>
+<std::fs::OpenOptions>::open::<&std::path::Path>
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace>::from_mmap
+<read_fonts::FontRef>::from_index
+<read_fonts::FileRef>::new
+<read_fonts::CollectionRef>::new
+<read_fonts::TTCHeader>::ttc_tag
+<read_fonts::font_data::FontData>::read_at::<font_types::tag::Tag>
+<font_types::tag::Tag as font_types::raw::Scalar>::read
+<font_types::tag::Tag as font_types::raw::Scalar>::from_raw
+<read_fonts::FontRef>::new
+<read_fonts::FontRef>::with_table_directory
+<read_fonts::TableDirectory>::sfnt_version
+<read_fonts::TableDirectory>::table_records
+<read_fonts::TableDirectory>::table_records_byte_range
+<read_fonts::TableDirectory>::num_tables
+<read_fonts::font_data::FontData>::read_array::<read_fonts::TableRecord>
+<read_fonts::TableRecord>::tag
+<[u8; 4] as core::cmp::Ord>::cmp
+<kindle_fonts::shared_store::SharedAssetStore>::root
+core::ptr::drop_glue::<core::array::iter::IntoIter<kindle_fonts::shared_store::SharedAssetStore, 2>>
+<[core::mem::maybe_uninit::MaybeUninit<kindle_fonts::shared_store::SharedAssetStore>; 2] as core::array::iter::iter_inner::PartialDrop>::partial_drop
+<[core::mem::maybe_uninit::MaybeUninit<kindle_fonts::shared_store::SharedAssetStore>] as core::array::iter::iter_inner::PartialDrop>::partial_drop
+<alloc::sync::Arc<kindle_eink_ui::font::skrifa_impl::SkrifaFace>>::new
+alloc::boxed::box_new_uninit
+<kindle_eink_ui::font::FontRegistry>::set_sans
+<alloc::sync::Arc<dyn kindle_eink_ui::font::FontFaceEngine>>::drop_slow
+<kindle_eink_ui::runtime::linux_fb::KindleFbBackend>::open
+kindle_hw::epdc::probe_native_framebuffer
+kindle_hw::epdc::probe_native_framebuffer_checked
+kindle_hw::epdc::read_native_information
+<kindle_hw::epdc::FramebufferLayout>::from_information
+<kindle_eink_ui::theme::ThemeMetrics>::for_profile_oriented
+<bilicomics::eink_ui::app::BiliEinkApp>::new
+<bilicomics::eink_ui::state::CoreState>::load
+<bilicomics::store::Store>::open::<&std::path::PathBuf>
+std::fs::create_dir_all::<&std::path::Path>
+<core::result::Result<(), core::io::error::Error> as anyhow::Context<(), core::io::error::Error>>::context::<&str>
+std::fs::canonicalize::<&std::path::Path>
+<core::result::Result<std::path::PathBuf, core::io::error::Error> as anyhow::Context<std::path::PathBuf, core::io::error::Error>>::context::<&str>
+<core::option::Option<&std::ffi::os_str::OsStr> as anyhow::Context<&std::ffi::os_str::OsStr, core::convert::Infallible>>::context::<&str>
+rusqlite::path_to_cstring
+<rusqlite::inner_connection::InnerConnection>::open_with_flags
+foldhash::seed::gen_per_hasher_seed
+foldhash::seed::global::generate_global_seed
+foldhash::seed::global::generate_global_seed::{closure#0}
+<foldhash::seed::SharedSeed>::from_u64
+<hashbrown::table::HashTable<core::ptr::non_null::NonNull<hashlink::linked_hash_map::Node<alloc::sync::Arc<str>, rusqlite::raw_statement::RawStatement>>>>::new
+core::ptr::drop_glue::<alloc::ffi::c_str::CString>
+core::ptr::drop_glue::<alloc::boxed::Box<[u8]>>
+<alloc::alloc::Global as core::alloc::Allocator>::deallocate
+<core::result::Result<rusqlite::Connection, rusqlite::error::Error> as anyhow::Context<rusqlite::Connection, rusqlite::error::Error>>::context::<&str>
+<kindle_hw::sqlite_pragma::SqliteOpenPolicy>::for_path
+kindle_hw::storage_io::is_fat_filesystem_path
+<kindle_hw::sqlite_pragma::SqliteOpenPolicy>::pragma_batch_sql
+<kindle_hw::sqlite_pragma::SqliteOpenPolicy>::pragma_batch_sql_for_current_journal_mode
+<&str as core::fmt::Display>::fmt
+<rusqlite::Connection>::execute_batch
+<rusqlite::inner_connection::InnerConnection>::prepare
+core::ptr::drop_glue::<rusqlite::statement::Statement>
+core::ptr::swap_nonoverlapping_bytes::swap_nonoverlapping_chunks::<4>
+core::ptr::drop_glue::<rusqlite::raw_statement::RawStatement>
+<rusqlite::raw_statement::RawStatement>::finalize_
+<alloc::collections::btree::map::BTreeMap<rusqlite::util::small_cstr::SmallCString, usize> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<rusqlite::util::small_cstr::SmallCString, usize> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<rusqlite::util::small_cstr::SmallCString, usize>>::dying_next
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Dying, rusqlite::util::small_cstr::SmallCString, usize>>::take_front
+<rusqlite::Connection>::decode_result
+rusqlite::error::decode_result_raw
+<core::result::Result<(), rusqlite::error::Error> as anyhow::Context<(), rusqlite::error::Error>>::context::<&str>
+<bilicomics::store::Store>::migrate
+<rusqlite::Connection>::pragma_query_value::<i64, <bilicomics::store::Store>::migrate::{closure#0}>
+<rusqlite::pragma::Sql>::new
+<rusqlite::pragma::Sql>::push_pragma
+<rusqlite::pragma::Sql>::push_keyword
+rusqlite::pragma::is_identifier
+<alloc::vec::Vec<u8>>::append_elements
+<rusqlite::pragma::Sql as core::ops::deref::Deref>::deref
+<rusqlite::Connection>::prepare
+<rusqlite::statement::Statement>::query_row::<i64, [&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0], <bilicomics::store::Store>::migrate::{closure#0}>
+<rusqlite::statement::Statement>::query::<[&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0]>
+<rusqlite::raw_statement::RawStatement>::bind_parameter_count
+<rusqlite::row::Rows>::get_expected_row
+<rusqlite::row::Rows>::next
+<rusqlite::row::Row>::get::<usize, i64>
+<rusqlite::raw_statement::RawStatement>::column_count
+<rusqlite::statement::Statement>::value_ref
+core::ptr::drop_glue::<rusqlite::row::Rows>
+<rusqlite::row::Rows>::reset
+core::ptr::drop_glue::<core::result::Result<(), rusqlite::error::Error>>
+<rusqlite::raw_statement::RawStatement as core::ops::drop::Drop>::drop
+<core::cell::RefCell<rusqlite::inner_connection::InnerConnection>>::borrow
+<rusqlite::transaction::Transaction>::new_unchecked
+<rusqlite::Connection>::pragma_query_value::<i64, <bilicomics::store::Store>::migrate::{closure#1}>
+<rusqlite::statement::Statement>::query_row::<i64, [&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0], <bilicomics::store::Store>::migrate::{closure#1}>
+kindle_hw::sqlite_pragma::run_user_version_migrations_with::<rusqlite::transaction::Transaction, anyhow::Error, <bilicomics::store::Store>::migrate::{closure#2}>
+bilicomics::store::create_base_schema
+<rusqlite::Connection>::pragma_update::<i64>
+<rusqlite::pragma::Sql>::push_equal_sign
+<rusqlite::pragma::Sql>::push_value
+<i64 as rusqlite::types::to_sql::ToSql>::to_sql
+core::ptr::drop_glue::<rusqlite::types::to_sql::ToSqlOutput>
+bilicomics::store::migrate_resource_step
+<rusqlite::transaction::Transaction>::commit
+<rusqlite::transaction::Transaction>::commit_
+core::ptr::drop_glue::<rusqlite::transaction::Transaction>
+bilicomics::store::set_private_permissions
+bilicomics::demo::load
+<std::path::Path>::new::<str>
+core::ptr::drop_glue::<core::result::Result<bilicomics::demo::DemoData, anyhow::Error>>
+<anyhow::Error as core::ops::drop::Drop>::drop
+anyhow::error::object_drop::<anyhow::wrapper::MessageError<&str>>
+core::ptr::drop_glue::<core::option::Option<std::backtrace::Backtrace>>
+<alloc::boxed::Box<anyhow::error::ErrorImpl<anyhow::wrapper::MessageError<&str>>> as core::ops::drop::Drop>::drop
+<&&str as core::fmt::Display>::fmt
+<&u32 as core::fmt::Display>::fmt
+<alloc::vec::Vec<bilicomics::domain::Episode> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<bilicomics::domain::Episode, core::iter::adapters::map::Map<core::ops::range::RangeInclusive<u32>, bilicomics::eink_ui::state::build_builtin_offline_catalog::{closure#0}>>>::from_iter
+<core::iter::adapters::map::Map<core::ops::range::RangeInclusive<u32>, bilicomics::eink_ui::state::build_builtin_offline_catalog::{closure#0}> as core::iter::traits::iterator::Iterator>::size_hint
+<alloc::vec::Vec<bilicomics::domain::Episode>>::extend_trusted::<core::iter::adapters::map::Map<core::ops::range::RangeInclusive<u32>, bilicomics::eink_ui::state::build_builtin_offline_catalog::{closure#0}>>
+<alloc::vec::Vec<bilicomics::domain::Episode>>::reserve
+<core::iter::adapters::map::Map<core::ops::range::RangeInclusive<u32>, bilicomics::eink_ui::state::build_builtin_offline_catalog::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<bilicomics::domain::Episode, <alloc::vec::Vec<bilicomics::domain::Episode>>::extend_trusted<core::iter::adapters::map::Map<core::ops::range::RangeInclusive<u32>, bilicomics::eink_ui::state::build_builtin_offline_catalog::{closure#0}>>::{closure#0}>::{closure#0}>
+<core::ops::try_trait::NeverShortCircuit<()>>::wrap_mut_2::<(), u32, core::iter::adapters::map::map_fold<u32, bilicomics::domain::Episode, (), bilicomics::eink_ui::state::build_builtin_offline_catalog::{closure#0}, core::iter::traits::iterator::Iterator::for_each::call<bilicomics::domain::Episode, <alloc::vec::Vec<bilicomics::domain::Episode>>::extend_trusted<core::iter::adapters::map::Map<core::ops::range::RangeInclusive<u32>, bilicomics::eink_ui::state::build_builtin_offline_catalog::{closure#0}>>::{closure#0}>::{closure#0}>::{closure#0}>::{closure#0}
+<bilicomics::domain::Comic as core::clone::Clone>::clone
+<core::option::Option<alloc::string::String> as core::clone::Clone>::clone
+<serde_json::value::Value as core::clone::Clone>::clone
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, bilicomics::domain::ComicDetail>>::insert
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, bilicomics::domain::ComicDetail>>::entry
+<alloc::collections::btree::map::entry::VacantEntry<alloc::string::String, bilicomics::domain::ComicDetail>>::insert_entry
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Owned, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::Leaf>>::new_leaf::<alloc::alloc::Global>
+<alloc::boxed::Box<alloc::collections::btree::node::LeafNode<alloc::string::String, bilicomics::domain::ComicDetail>>>::new_uninit_in
+<alloc::boxed::Box<alloc::collections::btree::node::LeafNode<alloc::string::String, bilicomics::domain::ComicDetail>>>::try_new_uninit_in
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::Leaf>>::push_with_handle
+core::ptr::drop_glue::<core::option::Option<bilicomics::domain::ComicDetail>>
+<alloc::vec::Vec<bilicomics::domain::Comic>>::push
+<alloc::raw_vec::RawVec<bilicomics::domain::Comic>>::grow_one
+<alloc::raw_vec::RawVecInner>::grow_amortized
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::LeafOrInternal>>::search_tree::<alloc::string::String>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::LeafOrInternal>>::find_key_index::<alloc::string::String>
+<alloc::vec::Vec<u8> as core::cmp::Ord>::cmp
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::insert_recursing::<alloc::alloc::Global, <alloc::collections::btree::map::entry::VacantEntry<alloc::string::String, bilicomics::domain::ComicDetail>>::insert_entry::{closure#0}>
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::insert::<alloc::alloc::Global>
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::insert_fit
+alloc::collections::btree::node::slice_insert::<alloc::string::String>
+alloc::collections::btree::node::slice_insert::<bilicomics::domain::ComicDetail>
+core::ptr::drop_glue::<alloc::vec::Vec<bilicomics::domain::Comic>>
+<alloc::vec::Vec<bilicomics::domain::Comic> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<bilicomics::domain::Comic> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, bilicomics::domain::ComicDetail> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<alloc::string::String, bilicomics::domain::ComicDetail> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<alloc::string::String, bilicomics::domain::ComicDetail>>::dying_next
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Dying, alloc::string::String, bilicomics::domain::ComicDetail>>::take_front
+<bilicomics::store::Store>::downloads
+bilicomics::store::validate_key
+<core::str::iter::Chars as core::iter::traits::iterator::Iterator>::any::<<char>::is_control>
+<rusqlite::statement::Statement>::query_map::<alloc::string::String, [&str; 1], <bilicomics::store::Store>::downloads::{closure#0}>
+<rusqlite::statement::Statement>::query::<[&str; 1]>
+<rusqlite::statement::Statement>::bind_parameter::<&&str>
+rusqlite::str_for_sqlite
+core::iter::adapters::try_process::<core::iter::adapters::map::Map<rusqlite::row::MappedRows<<bilicomics::store::Store>::downloads::{closure#0}>, <bilicomics::store::Store>::downloads::{closure#1}>, bilicomics::store::DownloadRecord, core::result::Result<core::convert::Infallible, anyhow::Error>, <core::result::Result<alloc::vec::Vec<bilicomics::store::DownloadRecord>, anyhow::Error> as core::iter::traits::collect::FromIterator<core::result::Result<bilicomics::store::DownloadRecord, anyhow::Error>>>::from_iter<core::iter::adapters::map::Map<rusqlite::row::MappedRows<<bilicomics::store::Store>::downloads::{closure#0}>, <bilicomics::store::Store>::downloads::{closure#1}>>::{closure#0}, alloc::vec::Vec<bilicomics::store::DownloadRecord>>
+<alloc::vec::Vec<bilicomics::store::DownloadRecord> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<bilicomics::store::DownloadRecord, core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<rusqlite::row::MappedRows<<bilicomics::store::Store>::downloads::{closure#0}>, <bilicomics::store::Store>::downloads::{closure#1}>, core::result::Result<core::convert::Infallible, anyhow::Error>>>>::from_iter
+<core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<rusqlite::row::MappedRows<<bilicomics::store::Store>::downloads::{closure#0}>, <bilicomics::store::Store>::downloads::{closure#1}>, core::result::Result<core::convert::Infallible, anyhow::Error>> as core::iter::traits::iterator::Iterator>::next
+<core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<rusqlite::row::MappedRows<<bilicomics::store::Store>::downloads::{closure#0}>, <bilicomics::store::Store>::downloads::{closure#1}>, core::result::Result<core::convert::Infallible, anyhow::Error>> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::try_for_each::call<bilicomics::store::DownloadRecord, core::ops::control_flow::ControlFlow<bilicomics::store::DownloadRecord>, core::ops::control_flow::ControlFlow<bilicomics::store::DownloadRecord>::Break>::{closure#0}, core::ops::control_flow::ControlFlow<bilicomics::store::DownloadRecord>>
+<core::iter::adapters::map::Map<rusqlite::row::MappedRows<<bilicomics::store::Store>::downloads::{closure#0}>, <bilicomics::store::Store>::downloads::{closure#1}> as core::iter::traits::iterator::Iterator>::try_fold::<(), <core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<rusqlite::row::MappedRows<<bilicomics::store::Store>::downloads::{closure#0}>, <bilicomics::store::Store>::downloads::{closure#1}>, core::result::Result<core::convert::Infallible, anyhow::Error>> as core::iter::traits::iterator::Iterator>::try_fold<(), core::iter::traits::iterator::Iterator::try_for_each::call<bilicomics::store::DownloadRecord, core::ops::control_flow::ControlFlow<bilicomics::store::DownloadRecord>, core::ops::control_flow::ControlFlow<bilicomics::store::DownloadRecord>::Break>::{closure#0}, core::ops::control_flow::ControlFlow<bilicomics::store::DownloadRecord>>::{closure#0}, core::ops::control_flow::ControlFlow<core::ops::control_flow::ControlFlow<bilicomics::store::DownloadRecord>>>
+<bilicomics::store::Store>::storage_usage
+<rusqlite::statement::Statement>::query_map::<alloc::string::String, [&str; 1], <bilicomics::store::Store>::storage_usage::{closure#0}>
+<alloc::collections::btree::map::Values<alloc::string::String, u64> as core::iter::traits::iterator::Iterator>::next
+<alloc::collections::btree::map::Iter<alloc::string::String, u64> as core::iter::traits::iterator::Iterator>::next
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, u64> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<alloc::string::String, u64> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<alloc::string::String, u64>>::dying_next
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Dying, alloc::string::String, u64>>::take_front
+<bilicomics::store::Store>::preference::<bilicomics::reader::PageDirection>
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, &[&dyn rusqlite::types::to_sql::ToSql], <bilicomics::store::Store>::preference<bilicomics::reader::PageDirection>::{closure#0}>
+<rusqlite::statement::Statement>::query::<&[&dyn rusqlite::types::to_sql::ToSql]>
+<&[&dyn rusqlite::types::to_sql::ToSql] as rusqlite::params::Params>::__bind_in
+<rusqlite::statement::Statement>::bind_parameter::<&&dyn rusqlite::types::to_sql::ToSql>
+<&str as rusqlite::types::to_sql::ToSql>::to_sql
+<core::result::Result<alloc::string::String, rusqlite::error::Error> as rusqlite::OptionalExtension<alloc::string::String>>::optional
+core::ptr::drop_glue::<rusqlite::error::Error>
+<bilicomics::store::Store>::preference::<bilicomics::reader::FitMode>
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, &[&dyn rusqlite::types::to_sql::ToSql], <bilicomics::store::Store>::preference<bilicomics::reader::FitMode>::{closure#0}>
+<bilicomics::store::Store>::preference::<bilicomics::reader::spatial_dither::SpatialDither>
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, &[&dyn rusqlite::types::to_sql::ToSql], <bilicomics::store::Store>::preference<bilicomics::reader::spatial_dither::SpatialDither>::{closure#0}>
+<bilicomics::store::Store>::preference::<u32>
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, &[&dyn rusqlite::types::to_sql::ToSql], <bilicomics::store::Store>::preference<u32>::{closure#0}>
+<bilicomics::store::Store>::preference::<bool>
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, &[&dyn rusqlite::types::to_sql::ToSql], <bilicomics::store::Store>::preference<bool>::{closure#0}>
+<bilicomics::store::Store>::preference::<u8>
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, &[&dyn rusqlite::types::to_sql::ToSql], <bilicomics::store::Store>::preference<u8>::{closure#0}>
+core::ptr::drop_glue::<core::result::Result<core::option::Option<u8>, anyhow::Error>>
+<bilicomics::store::Store>::preference::<alloc::string::String>
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, &[&dyn rusqlite::types::to_sql::ToSql], <bilicomics::store::Store>::preference<alloc::string::String>::{closure#0}>
+<bilicomics::eink_ui::state::AppConfig>::hw_profile
+<kindle_eink_ui::kindle_loop::FrontlightControl>::set_brightness
+<kindle_eink_ui::kindle_loop::FrontlightControl>::set_warmth
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, bilicomics::domain::ComicDetail>>::get::<alloc::string::String>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::LeafOrInternal>>::search_tree::<alloc::string::String>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::LeafOrInternal>>::find_key_index::<alloc::string::String>
+<core::option::Option<&bilicomics::domain::Episode>>::cloned
+<bilicomics::domain::Episode as core::clone::Clone>::clone
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<std::path::PathBuf>>>::get::<alloc::string::String>
+bilicomics::eink_ui::state::unix_now
+<bilicomics::eink_ui::state::CoreState>::persist_download
+<bilicomics::store::Store>::save_download
+<bilicomics::store::Store>::load_download
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, &[&dyn rusqlite::types::to_sql::ToSql], <bilicomics::store::Store>::load_download::{closure#0}>
+<bilicomics::store::Store>::load_index
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, &[&dyn rusqlite::types::to_sql::ToSql], <bilicomics::store::Store>::load_index::{closure#0}>
+<core::option::Option<bilicomics::domain::ImageIndex> as anyhow::Context<bilicomics::domain::ImageIndex, core::convert::Infallible>>::context::<&str>
+<rusqlite::transaction::Transaction>::rollback_
+core::ptr::drop_glue::<core::result::Result<(), anyhow::Error>>
+anyhow::error::object_drop::<anyhow::wrapper::DisplayError<&str>>
+<alloc::boxed::Box<anyhow::error::ErrorImpl<anyhow::wrapper::DisplayError<&str>>> as core::ops::drop::Drop>::drop
+<alloc::vec::Vec<bilicomics::store::DownloadRecord>>::insert
+<alloc::raw_vec::RawVec<bilicomics::store::DownloadRecord>>::grow_one
+core::ptr::drop_glue::<bilicomics::domain::Episode>
+core::ptr::drop_glue::<serde_json::value::Value>
+core::ptr::drop_glue::<bilicomics::domain::Comic>
+core::ptr::drop_glue::<core::option::Option<alloc::string::String>>
+<kindle_eink_ui::text_input::TextInputState>::new::<&str>
+<bilicomics::eink_ui::imaging::MangaImagePipeline>::new
+<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>
+<<std::hash::random::RandomState>::new::KEYS::{K#0}::{closure#1} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<core::cell::Cell<(u64, u64)>>>,)>>::call_once
+<kindle_ime::ImeController<bilicomics::eink_ui::app::SearchFieldTarget>>::new
+<kindle_ime::PinyinInput as core::default::Default>::default
+<bilicomics::eink_ui::app::BiliEinkApp>::prewarm_shelf_covers
+<alloc::vec::Vec<alloc::string::String> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<alloc::string::String, core::iter::adapters::map::Map<core::iter::adapters::take::Take<core::slice::iter::Iter<bilicomics::domain::Comic>>, <bilicomics::eink_ui::app::BiliEinkApp>::prewarm_shelf_covers::{closure#0}>>>::from_iter
+<alloc::vec::Vec<alloc::string::String>>::extend_trusted::<core::iter::adapters::map::Map<core::iter::adapters::take::Take<core::slice::iter::Iter<bilicomics::domain::Comic>>, <bilicomics::eink_ui::app::BiliEinkApp>::prewarm_shelf_covers::{closure#0}>>
+<alloc::vec::Vec<alloc::string::String>>::reserve
+<core::iter::adapters::map::Map<core::iter::adapters::take::Take<core::slice::iter::Iter<bilicomics::domain::Comic>>, <bilicomics::eink_ui::app::BiliEinkApp>::prewarm_shelf_covers::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<alloc::string::String, <alloc::vec::Vec<alloc::string::String>>::extend_trusted<core::iter::adapters::map::Map<core::iter::adapters::take::Take<core::slice::iter::Iter<bilicomics::domain::Comic>>, <bilicomics::eink_ui::app::BiliEinkApp>::prewarm_shelf_covers::{closure#0}>>::{closure#0}>::{closure#0}>
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, std::path::PathBuf>>::get::<alloc::string::String>
+<core::option::Option<&std::path::PathBuf>>::cloned
+<alloc::vec::into_iter::IntoIter<alloc::string::String> as core::ops::drop::Drop>::drop
+<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<alloc::string::String, alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<alloc::string::String> as core::ops::drop::Drop>::drop
+<kindle_eink_ui::arena::FrameArena<bilicomics::eink_ui::app::BiliAction>>::new
+<kindle_eink_ui::display_list::DisplayList>::new
+<kindle_eink_ui::diff::TileDiffer>::new
+core::ptr::drop_glue::<kindle_eink_ui::font::FontRegistry>
+core::ptr::drop_glue::<alloc::sync::Arc<dyn kindle_eink_ui::font::FontFaceEngine>>
+<alloc::raw_vec::RawVec<usize> as core::ops::drop::Drop>::drop
+<kindle_eink_ui::surface::SurfaceGeometry>::logical_size
+<kindle_eink_ui::surface::SurfaceGeometry>::canvas_size
+<kindle_hw::profile::DeviceProfile>::name
+<str as alloc::borrow::ToOwned>::to_owned
+<kindle_eink_ui::runtime::EinkRuntime<bilicomics::eink_ui::app::BiliEinkApp, kindle_eink_ui::runtime::linux_fb::KindleFbBackend>>::render_frame
+<kindle_eink_ui::diff::TileDiffer>::resize
+<kindle_eink_ui::arena::FrameArena<bilicomics::eink_ui::app::BiliAction>>::begin
+<bilicomics::eink_ui::app::BiliEinkApp as kindle_eink_ui::runtime::EinkApp>::view
+<bilicomics::eink_ui::app::BiliEinkApp>::render_shelf
+<bilicomics::eink_ui::state::CoreState>::filtered_shelf_comics
+<alloc::vec::Vec<bilicomics::domain::Comic> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<bilicomics::domain::Comic, core::iter::adapters::cloned::Cloned<core::iter::adapters::filter::Filter<core::slice::iter::Iter<bilicomics::domain::Comic>, <bilicomics::eink_ui::state::CoreState>::filtered_shelf_comics::{closure#0}>>>>::from_iter
+<core::iter::adapters::cloned::Cloned<core::iter::adapters::filter::Filter<core::slice::iter::Iter<bilicomics::domain::Comic>, <bilicomics::eink_ui::state::CoreState>::filtered_shelf_comics::{closure#0}>> as core::iter::traits::iterator::Iterator>::next
+<&mut <bilicomics::eink_ui::state::CoreState>::filtered_shelf_comics::{closure#0} as core::ops::function::FnMut<(&&bilicomics::domain::Comic,)>>::call_mut
+<alloc::vec::Vec<bilicomics::domain::Comic>>::extend_desugared::<core::iter::adapters::cloned::Cloned<core::iter::adapters::filter::Filter<core::slice::iter::Iter<bilicomics::domain::Comic>, <bilicomics::eink_ui::state::CoreState>::filtered_shelf_comics::{closure#0}>>>
+<alloc::vec::Vec<bilicomics::domain::Comic>>::reserve
+core::slice::sort::shared::smallsort::insertion_sort_shift_left::<bilicomics::domain::Comic, <[bilicomics::domain::Comic]>::sort_by<<bilicomics::eink_ui::state::CoreState>::filtered_shelf_comics::{closure#1}>::{closure#0}>
+core::slice::sort::shared::smallsort::insert_tail::<bilicomics::domain::Comic, <[bilicomics::domain::Comic]>::sort_by<<bilicomics::eink_ui::state::CoreState>::filtered_shelf_comics::{closure#1}>::{closure#0}>
+<[bilicomics::domain::Comic]>::sort_by::<<bilicomics::eink_ui::state::CoreState>::filtered_shelf_comics::{closure#1}>::{closure#0}
+<usize>::div_ceil
+<usize as core::cmp::Ord>::clamp
+<alloc::vec::Vec<bilicomics::domain::Comic> as core::ops::index::Index<core::ops::range::Range<usize>>>::index
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::zstack::<<bilicomics::eink_ui::app::BiliEinkApp>::render_shelf::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<<bilicomics::eink_ui::app::BiliEinkApp>::render_shelf::{closure#0}>
+<kindle_eink_ui::arena::FrameArena<bilicomics::eink_ui::app::BiliAction>>::push_node
+<alloc::vec::Vec<u32>>::push_mut
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::panel::<<bilicomics::eink_ui::app::BiliEinkApp>::render_shelf::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<<bilicomics::eink_ui::app::BiliEinkApp>::render_shelf::{closure#0}::{closure#0}>
+kindle_eink_ui::widgets::page_header::<bilicomics::eink_ui::app::BiliAction>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::page_header<bilicomics::eink_ui::app::BiliAction>::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::page_header<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#0}>
+kindle_eink_ui::widgets::icon_button::<bilicomics::eink_ui::app::BiliAction>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::icon_button<bilicomics::eink_ui::app::BiliAction>::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::icon
+<alloc::vec::Vec<kindle_eink_ui::arena::TouchBinding<bilicomics::eink_ui::app::BiliAction>>>::push_mut
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::text_with_layout
+<kindle_eink_ui::arena::FrameArena<bilicomics::eink_ui::app::BiliAction>>::intern_str
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::hstack::<<bilicomics::eink_ui::app::BiliEinkApp>::render_shelf::{closure#0}::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<<bilicomics::eink_ui::app::BiliEinkApp>::render_shelf::{closure#0}::{closure#0}::{closure#0}>
+kindle_eink_ui::widgets::filter_chip::<bilicomics::eink_ui::app::BiliAction>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::filter_chip<bilicomics::eink_ui::app::BiliAction>::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::filter_chip<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::grid::<<bilicomics::eink_ui::app::BiliEinkApp>::render_shelf::{closure#0}::{closure#0}::{closure#1}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<<bilicomics::eink_ui::app::BiliEinkApp>::render_shelf::{closure#0}::{closure#0}::{closure#1}>
+<bilicomics::eink_ui::imaging::MangaImagePipeline>::get_cover
+<std::collections::hash::map::HashMap<alloc::string::String, kindle_eink_ui::types::GrayImageRef>>::get::<str>
+<core::option::Option<&kindle_eink_ui::types::GrayImageRef>>::cloned
+<bilicomics::eink_ui::state::CoreState>::is_comic_downloaded
+<alloc::string::String as core::cmp::PartialEq<&str>>::eq
+kindle_eink_ui::widgets::cover_card::<bilicomics::eink_ui::app::BiliAction>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::cover_card<bilicomics::eink_ui::app::BiliAction>::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::cover_card<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#1}>
+core::ptr::drop_glue::<bilicomics::eink_ui::app::BiliAction>
+kindle_eink_ui::widgets::page_bar::<bilicomics::eink_ui::app::BiliAction>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::page_bar<bilicomics::eink_ui::app::BiliAction>::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::page_bar<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#0}>
+kindle_eink_ui::widgets::action_button::<bilicomics::eink_ui::app::BiliAction>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::action_button<bilicomics::eink_ui::app::BiliAction>::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::action_button<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#0}>
+<bilicomics::eink_ui::app::BiliEinkApp>::render_bottom_nav
+kindle_eink_ui::widgets::bottom_nav::<bilicomics::eink_ui::app::BiliAction>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::bottom_nav<bilicomics::eink_ui::app::BiliAction>::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::bottom_nav<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::bottom_nav<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::bottom_nav<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#0}::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::bottom_nav<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#0}::{closure#0}::{closure#1}>
+<bilicomics::eink_ui::app::BiliAction as core::clone::Clone>::clone
+core::ptr::drop_glue::<alloc::vec::Vec<u32>>
+<alloc::raw_vec::RawVec<u32> as core::ops::drop::Drop>::drop
+kindle_eink_ui::layout::compute_layout::<bilicomics::eink_ui::app::BiliAction>
+kindle_eink_ui::layout::measure_node::<bilicomics::eink_ui::app::BiliAction>
+<alloc::vec::Vec<u32> as alloc::vec::spec_from_iter::SpecFromIter<u32, kindle_eink_ui::arena::ChildIter<bilicomics::eink_ui::app::BiliAction>>>::from_iter
+<kindle_eink_ui::arena::ChildIter<bilicomics::eink_ui::app::BiliAction> as core::iter::traits::iterator::Iterator>::next
+<alloc::vec::Vec<u32>>::reserve
+kindle_eink_ui::layout::resolve_size_constraint
+<kindle_eink_ui::arena::FrameArena<bilicomics::eink_ui::app::BiliAction>>::text_slice
+<kindle_eink_ui::font::FontRegistry>::measure_text
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace as kindle_eink_ui::font::FontFaceEngine>::advance
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace>::lookup_advance
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace>::lookup_glyph_id
+<read_fonts::FontRef as skrifa::provider::MetadataProvider>::charmap
+<skrifa::charmap::Charmap>::new
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::tables::cmap::Cmap>
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_data_for_tag
+<read_fonts::FontRef>::table_data
+<read_fonts::FontRef>::table_data::{closure#0}
+<read_fonts::font_data::FontData>::slice::<core::ops::range::Range<usize>>
+<[u8]>::get::<(core::ops::range::Bound<usize>, core::ops::range::Bound<usize>)>
+<read_fonts::tables::cmap::Cmap as read_fonts::read::FontRead>::read
+<read_fonts::tables::cmap::Cmap>::encoding_records
+<read_fonts::tables::cmap::Cmap>::encoding_records_byte_range
+<read_fonts::tables::cmap::Cmap>::num_tables
+<read_fonts::font_data::FontData>::read_array::<read_fonts::tables::cmap::EncodingRecord>
+<read_fonts::tables::cmap::EncodingRecord>::platform_id
+<read_fonts::tables::cmap::EncodingRecord>::encoding_id
+<skrifa::charmap::SupportedSubtable>::from_cmap_record
+<read_fonts::tables::cmap::EncodingRecord>::subtable
+<read_fonts::tables::cmap::EncodingRecord>::subtable_offset
+<font_types::offset::Offset32 as font_types::raw::Scalar>::from_raw
+<font_types::offset::Offset32 as read_fonts::offset::ResolveOffset>::resolve::<read_fonts::tables::cmap::CmapSubtable>
+<read_fonts::tables::cmap::CmapSubtable as read_fonts::read::FontRead>::read
+<read_fonts::tables::cmap::CmapIterLimits>::default_for_font
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::tables::maxp::Maxp>
+<read_fonts::tables::maxp::Maxp>::num_glyphs
+<skrifa::charmap::CodepointSubtable>::map
+<skrifa::charmap::CodepointSubtable>::map_impl
+<read_fonts::tables::cmap::Cmap4>::map_codepoint::<u32>
+<read_fonts::tables::cmap::Cmap4>::seg_count_x2
+<read_fonts::tables::cmap::Cmap4>::start_code
+<read_fonts::tables::cmap::Cmap4>::start_code_byte_range
+<read_fonts::tables::cmap::Cmap4>::reserved_pad_byte_range
+<read_fonts::tables::cmap::Cmap4>::end_code_byte_range
+<read_fonts::font_data::FontData>::read_array::<font_types::raw::BigEndian<u16>>
+<read_fonts::tables::cmap::Cmap4>::end_code
+<read_fonts::tables::cmap::Cmap4>::lookup_glyph_id
+<read_fonts::tables::cmap::Cmap4>::id_delta
+<read_fonts::tables::cmap::Cmap4>::id_delta_byte_range
+<read_fonts::font_data::FontData>::read_array::<font_types::raw::BigEndian<i16>>
+<read_fonts::tables::cmap::Cmap4>::id_range_offsets
+<read_fonts::tables::cmap::Cmap4>::id_range_offsets_byte_range
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::data_for_tag
+<read_fonts::tables::maxp::Maxp as read_fonts::read::FontRead>::read
+<read_fonts::tables::head::Head as read_fonts::read::FontRead>::read
+<read_fonts::tables::head::Head>::units_per_em
+<skrifa::instance::Size>::fixed_linear_scale
+<font_types::fixed::Fixed as core::ops::arith::Div>::div
+<skrifa::instance::LocationRef>::effective_coords
+<skrifa::instance::LocationRef>::is_default
+<read_fonts::tables::hhea::Hhea as read_fonts::read::FontRead>::read
+<read_fonts::tables::hhea::Hhea>::number_of_h_metrics
+<read_fonts::tables::hmtx::Hmtx>::read
+<read_fonts::tables::hmtx::Hmtx>::h_metrics
+<read_fonts::tables::hmtx::Hmtx>::left_side_bearings
+<read_fonts::tables::hmtx::Hmtx>::left_side_bearings_byte_range
+<read_fonts::tables::head::Head>::index_to_loc_format
+<skrifa::metrics::GlyphMetrics>::advance_width
+<read_fonts::tables::hmtx::LongMetric>::advance
+<font_types::fixed::Fixed>::mul_div
+<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&(u16, u32)>
+<std::hash::random::DefaultHasher as core::hash::Hasher>::write
+<hashbrown::raw::RawTableInner>::fallible_with_capacity::<alloc::alloc::Global>
+<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&char>
+kindle_eink_ui::layout::arrange_node::<bilicomics::eink_ui::app::BiliAction>
+<core::slice::iter::Iter<u32> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size
+core::ptr::drop_glue::<alloc::vec::Vec<(i32, i32)>>
+<kindle_eink_ui::types::RectI32>::expand_to_min_clamped
+<kindle_eink_ui::display_list::DisplayList>::build_from_arena::<bilicomics::eink_ui::app::BiliAction>
+<kindle_eink_ui::display_list::DisplayList>::clear
+kindle_eink_ui::display_list::emit_node::<bilicomics::eink_ui::app::BiliAction>
+<kindle_eink_ui::types::RectI32>::intersect
+<alloc::vec::Vec<kindle_eink_ui::display_list::TaggedCmd>>::push_mut
+<kindle_eink_ui::display_list::DisplayList>::intern_str
+<kindle_eink_ui::diff::TileDiffer>::diff
+<kindle_eink_ui::surface::PhysicalSurface>::render_display_list
+<kindle_eink_ui::surface::PhysicalSurface>::fill_rect
+kindle_eink_ui::icons::draw_icon
+<kindle_eink_ui::icons::IconPainter>::line
+<kindle_eink_ui::icons::IconPainter>::put_cov
+<kindle_eink_ui::surface::PhysicalSurface>::draw_text
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace as kindle_eink_ui::font::FontFaceEngine>::metrics
+<read_fonts::tables::head::Head>::x_min
+<read_fonts::tables::head::Head>::y_min
+<read_fonts::tables::head::Head>::x_max
+<read_fonts::tables::head::Head>::y_max
+<read_fonts::tables::post::Post as read_fonts::read::FontRead>::read
+<read_fonts::tables::post::Post>::is_fixed_pitch
+<read_fonts::tables::post::Post>::italic_angle
+<read_fonts::tables::post::Post>::underline_position
+<read_fonts::tables::post::Post>::underline_thickness
+<read_fonts::tables::hhea::Hhea>::advance_width_max
+<read_fonts::tables::os2::Os2 as read_fonts::read::FontRead>::read
+<read_fonts::tables::os2::Os2>::fs_selection
+<read_fonts::font_data::FontData>::read_at::<read_fonts::tables::os2::SelectionFlags>
+<read_fonts::tables::os2::Os2>::x_avg_char_width
+<read_fonts::tables::os2::Os2>::s_cap_height
+<read_fonts::tables::os2::Os2>::s_cap_height_byte_range
+<read_fonts::tables::os2::Os2>::sx_height_byte_range
+<read_fonts::tables::os2::Os2>::ul_code_page_range_2_byte_range
+<read_fonts::tables::os2::Os2>::ul_code_page_range_1_byte_range
+<read_fonts::tables::os2::Os2>::version
+<read_fonts::tables::os2::Os2>::sx_height
+<read_fonts::tables::os2::Os2>::y_strikeout_position
+<read_fonts::tables::os2::Os2>::y_strikeout_size
+<read_fonts::tables::hhea::Hhea>::ascender
+<read_fonts::tables::hhea::Hhea>::descender
+<read_fonts::tables::hhea::Hhea>::line_gap
+<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&u16>
+<kindle_eink_ui::font::GlyphAtlas>::get_or_rasterize
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace as kindle_eink_ui::font::FontFaceEngine>::rasterize
+<read_fonts::FontRef as skrifa::provider::MetadataProvider>::outline_glyphs
+<skrifa::outline::OutlineGlyphCollection>::new
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::tables::varc::Varc>
+<skrifa::outline::glyf::Outlines>::new
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::tables::head::Head>
+<read_fonts::tables::head::Head>::flags
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::loca::<core::option::Option<bool>>
+<skrifa::outline::cff::Outlines>::new
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::ps::cff::v2::Cff2>
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::ps::cff::v1::Cff>
+<read_fonts::ps::cff::v1::Cff as read_fonts::read::FontRead>::read
+<read_fonts::ps::cff::v1::CffHeader>::trailing_data
+<read_fonts::ps::cff::v1::CffHeader>::trailing_data_byte_range
+<read_fonts::ps::cff::v1::CffHeader>::_padding_byte_range
+<read_fonts::ps::cff::v1::CffHeader>::hdr_size
+<read_fonts::ps::cff::v1::Index>::size_in_bytes
+<read_fonts::ps::cff::v1::Index>::count
+<read_fonts::ps::cff::v1::Index>::offsets
+<read_fonts::ps::cff::v1::Index>::offsets_byte_range
+<read_fonts::ps::cff::v1::Index>::off_size
+<read_fonts::ps::cff::v1::Index>::get_offset
+read_fonts::ps::cff::index::read_offset
+<skrifa::outline::metrics::GlyphHMetrics>::new
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::hmtx
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::tables::hhea::Hhea>
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::tables::hvar::Hvar>
+<read_fonts::ps::cff::v1::Cff>::top_dicts
+<read_fonts::ps::cff::v1::Index>::get
+<read_fonts::ps::cff::v1::Index>::data
+<read_fonts::ps::cff::v1::Index>::data_byte_range
+<read_fonts::ps::cff::v1::Cff>::offset_data
+<skrifa::outline::cff::TopDict>::new
+read_fonts::ps::cff::dict::entries
+<core::iter::sources::from_fn::FromFn<read_fonts::ps::cff::dict::entries::{closure#0}> as core::iter::traits::iterator::Iterator>::next
+<read_fonts::font_data::Cursor>::remaining_bytes
+read_fonts::ps::cff::dict::parse_token
+<read_fonts::font_data::Cursor>::read::<u8>
+<read_fonts::font_data::FontData>::read_at::<u8>
+read_fonts::ps::num::parse_int
+<read_fonts::ps::cff::stack::Stack>::push::<read_fonts::ps::cff::stack::Number>
+<read_fonts::ps::cff::stack::Stack>::push_impl
+read_fonts::ps::cff::dict::parse_entry
+<read_fonts::font_data::Cursor>::position
+<read_fonts::ps::cff::stack::Stack>::pop_i32
+<read_fonts::ps::cff::stack::Stack>::get_i32
+<read_fonts::ps::cff::stack::Stack>::pop_fixed
+<read_fonts::ps::num::BcdComponents>::parse
+<read_fonts::ps::num::BcdComponents>::value
+<read_fonts::font_data::Cursor>::read::<i32>
+<read_fonts::font_data::FontData>::read_at::<i32>
+<read_fonts::ps::cff::v1::FdSelect as read_fonts::read::FontRead>::read
+<read_fonts::font_data::Cursor>::read::<i16>
+<read_fonts::font_data::FontData>::read_at::<i16>
+<read_fonts::ps::cff::index::Index>::new
+<read_fonts::ps::cff::v1::Cff>::global_subrs
+<skrifa::outline::OutlineGlyphCollection>::get
+<skrifa::outline::cff::Outlines as core::clone::Clone>::clone
+<skrifa::outline::cff::Outlines>::subfont_index
+<read_fonts::ps::cff::v1::FdSelect>::font_index
+<read_fonts::ps::cff::v1::FdSelectFormat3>::ranges
+<read_fonts::ps::cff::v1::FdSelectFormat3>::ranges_byte_range
+<read_fonts::ps::cff::v1::FdSelectFormat3>::n_ranges
+<read_fonts::font_data::FontData>::read_array::<read_fonts::ps::cff::v1::FdSelectRange3>
+<skrifa::outline::hint::HintingInstance>::new::<skrifa::instance::LocationRef, skrifa::outline::hint::HintingOptions>
+<skrifa::outline::hint::HintingInstance>::reconfigure::<skrifa::instance::LocationRef, skrifa::outline::hint::HintingOptions>
+<skrifa::outline::hint::Engine>::resolve_auto_fallback
+<skrifa::outline::cff::Outlines>::subfont_count
+<read_fonts::ps::cff::index::Index>::count
+<skrifa::outline::cff::Outlines>::subfont
+<read_fonts::ps::cff::index::Index>::get
+<read_fonts::font_data::FontData>::read_array::<u8>
+<skrifa::outline::cff::hint::HintParams as core::default::Default>::default
+<read_fonts::ps::hinting::Blues as core::default::Default>::default
+<[(font_types::fixed::Fixed, font_types::fixed::Fixed); 7] as core::default::Default>::default
+<read_fonts::ps::hinting::Blues>::values
+<[skrifa::outline::cff::hint::BlueZone; 12] as core::ops::index::IndexMut<core::ops::range::RangeTo<usize>>>::index_mut
+core::ptr::drop_glue::<skrifa::outline::hint::HinterKind>
+core::ptr::drop_glue::<core::option::Option<skrifa::outline::hint::HintingInstance>>
+<skrifa::outline::DrawSettings>::hinted
+<skrifa::outline::OutlineGlyph>::draw::<skrifa::outline::DrawSettings, kindle_eink_ui::font::skrifa_impl::YFlipPen>
+<skrifa::outline::hint::HintingInstance>::is_enabled
+<skrifa::outline::cff::Outlines>::draw::<kindle_eink_ui::font::skrifa_impl::YFlipPen>
+<skrifa::outline::cff::Subfont>::subrs
+<skrifa::outline::cff::Subfont>::blend_state
+<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>>::new
+<skrifa::outline::cff::hint::HintMap>::new
+<skrifa::outline::cff::CharstringEvaluator>::evaluate::<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>>
+<read_fonts::ps::cs::Evaluator<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>>>::evaluate_impl
+<read_fonts::ps::cs::Operator>::read
+<read_fonts::ps::cs::Evaluator<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>>>::evaluate_operator
+<(&[u8], &read_fonts::ps::cff::index::Index, &read_fonts::ps::cff::index::Index, &read_fonts::ps::cff::index::Index) as read_fonts::ps::cs::CharstringContext>::subr
+<read_fonts::ps::cff::index::Index>::subr_bias
+<read_fonts::ps::cff::stack::Stack>::get_fixed
+<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>> as read_fonts::ps::cs::CommandSink>::move_to
+skrifa::outline::cff::hint::trunc
+<skrifa::outline::cff::hint::HintMap>::build
+<skrifa::outline::cff::hint::HintMap>::insert
+<skrifa::outline::cff::hint::HintMap>::adjust
+<skrifa::outline::cff::hint::HintMap>::transform
+<read_fonts::ps::cs::Evaluator<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>>>::emit_line
+<read_fonts::ps::cs::Evaluator<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>>>::emit_curves::<3>
+<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>> as read_fonts::ps::cs::CommandSink>::curve_to
+<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>::flush_pending
+<kindle_eink_ui::raster::BoundedRasterizer>::flatten_cubic
+<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>> as read_fonts::ps::cs::CommandSink>::close
+<kindle_eink_ui::raster::BoundedRasterizer>::rasterize
+kindle_eink_ui::raster::eink_gamma_lut
+<core::iter::adapters::take::Take<core::iter::adapters::enumerate::Enumerate<core::slice::iter::IterMut<u8>>> as core::iter::traits::iterator::Iterator>::nth
+<alloc::sync::Arc<[u8]> as core::convert::From<alloc::vec::Vec<u8>>>::from
+core::ptr::drop_glue::<std::sync::poison::mutex::MutexGuard<kindle_eink_ui::font::skrifa_impl::SkrifaCache>>
+<hashbrown::map::HashMap<kindle_eink_ui::font::GlyphKey, usize, std::hash::random::RandomState>>::remove::<kindle_eink_ui::font::GlyphKey>
+<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&kindle_eink_ui::font::GlyphKey>
+<kindle_eink_ui::surface::PhysicalSurface>::blit_glyph
+core::ptr::drop_glue::<skrifa::outline::hint::HintingOptions>
+<read_fonts::ps::cs::Evaluator<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>>>::read_width
+<kindle_hw::weighted_lru::WeightedLru<kindle_eink_ui::font::GlyphKey, kindle_eink_ui::font::GlyphBitmap>>::unlink
+<(&[u8], &read_fonts::ps::cff::index::Index, &read_fonts::ps::cff::index::Index, &read_fonts::ps::cff::index::Index) as read_fonts::ps::cs::CharstringContext>::global_subr
+<kindle_eink_ui::icons::IconPainter>::circle_stroke
+<kindle_eink_ui::surface::PhysicalSurface>::stroke_rect
+<kindle_eink_ui::icons::IconPainter>::polyline
+<read_fonts::ps::cff::stack::Stack>::fixed_array::<2>
+<kindle_eink_ui::font::FallbackFont as kindle_eink_ui::font::FontFaceEngine>::rasterize
+<alloc::sync::Arc<[u8]>>::drop_slow
+<kindle_eink_ui::runtime::linux_fb::KindleFbBackend as kindle_eink_ui::runtime::DisplayBackend>::present
+<kindle_eink_ui::runtime::linux_fb::KindleFbBackend>::invoke_abi
+<core::result::Result<kindle_eink_ui::diff::DamagePlan, core::io::error::Error> as anyhow::Context<kindle_eink_ui::diff::DamagePlan, core::io::error::Error>>::context::<&str>
+<kindle_eink_ui::runtime::linux_fb::KindleFbBackend as kindle_eink_ui::runtime::DisplayBackend>::wait_for_complete
+<kindle_eink_ui::runtime::EinkRuntime<bilicomics::eink_ui::app::BiliEinkApp, kindle_eink_ui::runtime::linux_fb::KindleFbBackend>>::dispatch
+<bilicomics::eink_ui::app::BiliEinkApp as kindle_eink_ui::runtime::EinkApp>::update
+<bilicomics::eink_ui::app::BiliEinkApp>::open_reader_session
+<bilicomics::eink_ui::state::CoreState>::build_reader_session
+<bilicomics::eink_ui::state::CoreState>::detail_for
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, bilicomics::domain::ComicDetail>>::get::<str>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::LeafOrInternal>>::search_tree::<str>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::LeafOrInternal>>::find_key_index::<str>
+<str as core::cmp::Ord>::cmp
+<alloc::vec::Vec<bilicomics::domain::Episode> as core::clone::Clone>::clone
+<bilicomics::eink_ui::state::CoreState>::load_reading_anchor
+<bilicomics::store::Store>::load_anchor
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, &[&dyn rusqlite::types::to_sql::ToSql], <bilicomics::store::Store>::load_anchor::{closure#0}>
+<core::option::Option<&alloc::vec::Vec<std::path::PathBuf>>>::cloned
+core::ptr::drop_glue::<alloc::vec::Vec<bilicomics::domain::Episode>>
+<alloc::vec::Vec<bilicomics::domain::Episode> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<bilicomics::domain::Episode> as core::ops::drop::Drop>::drop
+<bilicomics::eink_ui::app::BiliEinkApp>::refresh_current_reader_page
+<bilicomics::eink_ui::imaging::MangaImagePipeline>::load_or_get_page
+bilicomics::eink_ui::imaging::synthetic_manga_page
+kindle_imaging::spatial_dither::apply_spatial_dither
+<std::sync::once::Once>::call_once_force::<<std::sync::once_lock::OnceLock<usize>>::initialize<<std::sync::once_lock::OnceLock<usize>>::get_or_init<kindle_imaging::parallel::stripe_workers::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0}
+<std::sync::once::Once>::call_once_force::<<std::sync::once_lock::OnceLock<kindle_imaging::parallel::WorkerPool>>::initialize<<std::sync::once_lock::OnceLock<kindle_imaging::parallel::WorkerPool>>::get_or_init<<kindle_imaging::parallel::WorkerPool>::new>::{closure#0}, !>::{closure#0}>::{closure#0}
+std::sys::backtrace::__rust_begin_short_backtrace::<std::thread::lifecycle::spawn_unchecked<kindle_imaging::parallel::run_stripes<&mut [u8], kindle_imaging::spatial_dither::apply_spatial_dither_with_cancel<(), kindle_imaging::spatial_dither::apply_spatial_dither::{closure#0}>::{closure#2}, kindle_imaging::spatial_dither::apply_spatial_dither_with_cancel<(), kindle_imaging::spatial_dither::apply_spatial_dither::{closure#0}>::{closure#3}>::{closure#1}, ()>::{closure#1}::{closure#0}::{closure#0}, ()>
+<kindle_imaging::parallel::WorkerPool>::worker_loop
+kindle_imaging::parallel::run_item::<&mut [u8], kindle_imaging::spatial_dither::apply_spatial_dither_with_cancel<(), kindle_imaging::spatial_dither::apply_spatial_dither::{closure#0}>::{closure#3}>
+<kindle_imaging::parallel::CompletionGuard>::wait_and_release
+bilicomics::eink_ui::imaging::encode_preencoded_canvas
+<alloc::vec::Vec<u8> as core::ops::index::IndexMut<usize>>::index_mut
+<alloc::sync::Arc<[u8]>>::allocate_for_layout::<<alloc::sync::Arc<[u8]>>::allocate_for_slice_in::{closure#0}, <alloc::sync::Arc<[u8]>>::allocate_for_slice_in::{closure#1}>
+<alloc::raw_vec::RawVec<u8, &alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVecInner<&alloc::alloc::Global>>::deallocate
+<&alloc::alloc::Global as core::alloc::Allocator>::deallocate
+<alloc::collections::vec_deque::VecDeque<(alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool)>>::push_back_mut
+<alloc::collections::vec_deque::VecDeque<(alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool)>>::grow
+<alloc::raw_vec::RawVec<(alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool)>>::grow_one
+<kindle_eink_ui::types::GrayImageRef as core::clone::Clone>::clone
+<hashbrown::map::HashMap<(alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool), kindle_eink_ui::types::GrayImageRef, std::hash::random::RandomState>>::insert
+<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&(alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool)>
+<std::hash::random::DefaultHasher as core::hash::Hasher>::write_str
+<core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write
+<core::hash::sip::Sip13Rounds as core::hash::sip::Sip>::c_rounds
+core::hash::sip::u8to64_le
+<std::hash::random::DefaultHasher as core::hash::Hasher>::write_usize
+<std::hash::random::DefaultHasher as core::hash::Hasher>::write_u8
+<std::hash::random::DefaultHasher as core::hash::Hasher>::finish
+<hashbrown::raw::RawTable<((alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool), kindle_eink_ui::types::GrayImageRef)>>::reserve::<hashbrown::map::make_hasher<(alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool), kindle_eink_ui::types::GrayImageRef, std::hash::random::RandomState>::{closure#0}>
+<hashbrown::raw::RawTableInner>::new_uninitialized::<alloc::alloc::Global>
+<hashbrown::raw::TableLayout>::calculate_layout_for
+core::intrinsics::typed_swap_nonoverlapping::<hashbrown::raw::RawTableInner>
+core::ptr::drop_glue::<hashbrown::scopeguard::ScopeGuard<hashbrown::raw::RawTableInner, <hashbrown::raw::RawTableInner>::prepare_resize<alloc::alloc::Global>::{closure#0}>>
+<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner
+<hashbrown::control::bitmask::BitMaskIter as core::iter::traits::iterator::Iterator>::next
+<hashbrown::raw::RawTableInner>::find_insert_index_in_group
+<hashbrown::raw::RawTableInner>::fix_insert_index
+core::ptr::drop_glue::<core::option::Option<kindle_eink_ui::types::GrayImageRef>>
+<bilicomics::eink_ui::app::BiliEinkApp>::prewarm_adjacent_pages
+<core::option::Option<&bilicomics::eink_ui::state::ReaderSession>>::cloned
+<alloc::vec::Vec<std::path::PathBuf> as core::clone::Clone>::clone
+<core::array::iter::iter_inner::PolymorphicIter<[core::mem::maybe_uninit::MaybeUninit<usize>]>>::next
+<hashbrown::raw::RawTable<((alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool), kindle_eink_ui::types::GrayImageRef)>>::find::<hashbrown::map::equivalent_key<(alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool), (alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool), kindle_eink_ui::types::GrayImageRef>::{closure#0}>
+core::ptr::drop_glue::<alloc::sync::Arc<[u8]>>
+core::ptr::drop_glue::<bilicomics::eink_ui::state::ReaderSession>
+core::ptr::drop_glue::<alloc::vec::Vec<std::path::PathBuf>>
+<alloc::vec::Vec<std::path::PathBuf> as core::ops::drop::Drop>::drop
+<kindle_eink_ui::runtime::AppContext<bilicomics::eink_ui::app::BiliAction>>::request_refresh
+<alloc::collections::vec_deque::VecDeque<bilicomics::eink_ui::app::BiliAction>>::pop_front
+<core::option::Option<kindle_eink_ui::types::GrayImageRef> as core::clone::Clone>::clone
+<alloc::string::String as core::cmp::PartialEq>::eq
+<u8 as core::slice::cmp::SlicePartialEq<u8>>::equal_same_length
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::zstack::<<bilicomics::eink_ui::app::BiliEinkApp>::render_reader::{closure#3}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<<bilicomics::eink_ui::app::BiliEinkApp>::render_reader::{closure#3}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::image
+<core::option::Option<alloc::string::String>>::as_deref
+kindle_imaging::fit::plan_image_fit
+<kindle_eink_ui::surface::PhysicalSurface>::blit_image
+<kindle_eink_ui::surface::PhysicalSurface>::map_rect_to_fb
+core::ptr::drop_glue::<alloc::collections::vec_deque::VecDeque<bilicomics::eink_ui::app::BiliAction>>
+core::slice::index::range::<core::ops::range::RangeFull>
+core::ptr::drop_glue::<[bilicomics::eink_ui::app::BiliAction]>
+core::ptr::drop_glue::<alloc::raw_vec::RawVec<bilicomics::eink_ui::app::BiliAction>>
+<core::option::Option<bilicomics::eink_ui::state::ReaderSession> as core::clone::Clone>::clone
+<core::ops::range::RangeInclusive<usize> as core::iter::traits::iterator::Iterator>::next
+hashbrown::map::equivalent_key::<(alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool), (alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool), kindle_eink_ui::types::GrayImageRef>::{closure#0}
+<(alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool) as hashbrown::Equivalent<(alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool)>>::equivalent
+<hashbrown::raw::RawTable<((alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool), kindle_eink_ui::types::GrayImageRef)>>::reserve_rehash::<hashbrown::map::make_hasher<(alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool), kindle_eink_ui::types::GrayImageRef, std::hash::random::RandomState>::{closure#0}>::{closure#0}
+<hashbrown::raw::RawTableInner>::find_insert_index
+<alloc::vec::Vec<f64>>::with_capacity
+<bilicomics::eink_ui::app::BiliEinkApp>::step_reader_page
+<bilicomics::eink_ui::state::CoreState>::save_reading_anchor
+<bilicomics::store::Store>::save_anchor
+<core::ops::range::RangeInclusive<f64>>::contains::<f64>
+bilicomics::store::to_json::<bilicomics::domain::ReadingAnchor>
+<bilicomics::domain::ReadingAnchor as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::serialize_map
+<alloc::vec::Vec<u8>>::extend_from_slice
+<alloc::vec::Vec<u8> as alloc::vec::spec_extend::SpecExtend<&u8, core::slice::iter::Iter<u8>>>::spec_extend
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, alloc::string::String>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_key::<str>
+<serde_json::ser::CompactFormatter as serde_json::ser::Formatter>::begin_object_key::<&mut alloc::vec::Vec<u8>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::serialize_str
+serde_json::ser::format_escaped_str::<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter>
+<&mut alloc::vec::Vec<u8> as core::io::write::Write>::write_all
+serde_json::ser::format_escaped_str_contents::<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter>
+<[u8]>::split_at
+<serde_json::ser::CompactFormatter as serde_json::ser::Formatter>::begin_object_value::<&mut alloc::vec::Vec<u8>>
+<alloc::string::String as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, usize>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::serialize_u64
+<itoa::Buffer>::format::<u64>
+<u64 as itoa::Unsigned>::fmt
+<core::result::Result<u64, core::num::error::TryFromIntError>>::expect
+itoa::slice_buffer_to_str
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, f64>
+<f64 as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::serialize_f64
+<zmij::Buffer>::format_finite::<f64>
+<f64 as zmij::private::Sealed>::write_to_zmij_buffer
+zmij::to_decimal::<f64, u64>
+<zmij::Pow10SignificandTable>::get_unchecked
+zmij::umul192_hi128
+zmij::to_bcd8
+<core::ops::range::RangeInclusive<i32>>::contains::<i32>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, u16>
+<itoa::Buffer>::format::<u16>
+<u16 as itoa::Unsigned>::fmt
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, bilicomics::domain::ReadingMode>
+<bilicomics::domain::ReadingMode as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, bool>
+<bool as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::serialize_bool
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, i64>
+<i64 as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::serialize_i64
+<itoa::Buffer>::format::<i64>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::end
+<serde_json::ser::CompactFormatter as serde_json::ser::Formatter>::end_object::<&mut alloc::vec::Vec<u8>>
+<core::result::Result<alloc::string::String, serde_json::error::Error> as anyhow::Context<alloc::string::String, serde_json::error::Error>>::context::<&str>
+<rusqlite::Connection>::execute::<&[&dyn rusqlite::types::to_sql::ToSql]>
+<alloc::string::String as rusqlite::types::to_sql::ToSql>::to_sql
+<bilicomics::store::Store>::save_comic
+<bilicomics::store::Store>::save_comics
+<rusqlite::Connection>::transaction
+bilicomics::store::upsert_comic
+bilicomics::store::to_json::<bilicomics::domain::Comic>
+<bilicomics::domain::Comic as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, core::option::Option<alloc::string::String>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, u32>
+<u32 as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<itoa::Buffer>::format::<u32>
+<u32 as itoa::Unsigned>::fmt
+<core::result::Result<u32, core::num::error::TryFromIntError>>::expect
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, serde_json::value::Value>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_value::<serde_json::value::Value>
+<serde_json::value::Value as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::serialize_unit
+<serde_json::ser::CompactFormatter as serde_json::ser::Formatter>::write_null::<&mut alloc::vec::Vec<u8>>
+bilicomics::store::remember_catalog_access
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, &[&dyn rusqlite::types::to_sql::ToSql], bilicomics::store::read_catalog_cache_recency::{closure#0}>
+<rusqlite::statement::Statement>::query_map::<alloc::string::String, &[&dyn rusqlite::types::to_sql::ToSql], bilicomics::store::read_catalog_cache_recency::{closure#1}>
+core::iter::adapters::try_process::<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#1}>, alloc::string::String, core::result::Result<core::convert::Infallible, rusqlite::error::Error>, <core::result::Result<alloc::vec::Vec<alloc::string::String>, rusqlite::error::Error> as core::iter::traits::collect::FromIterator<core::result::Result<alloc::string::String, rusqlite::error::Error>>>::from_iter<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#1}>>::{closure#0}, alloc::vec::Vec<alloc::string::String>>
+<alloc::vec::Vec<alloc::string::String> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<alloc::string::String, core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#1}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>>>>::from_iter
+<core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#1}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>> as core::iter::traits::iterator::Iterator>::next
+<core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#1}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::try_for_each::call<alloc::string::String, core::ops::control_flow::ControlFlow<alloc::string::String>, core::ops::control_flow::ControlFlow<alloc::string::String>::Break>::{closure#0}, core::ops::control_flow::ControlFlow<alloc::string::String>>
+core::ptr::drop_glue::<core::ops::control_flow::ControlFlow<alloc::string::String>>
+<rusqlite::statement::Statement>::query_map::<alloc::string::String, &[&dyn rusqlite::types::to_sql::ToSql], bilicomics::store::read_catalog_cache_recency::{closure#2}>
+core::iter::adapters::try_process::<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#2}>, alloc::string::String, core::result::Result<core::convert::Infallible, rusqlite::error::Error>, <core::result::Result<alloc::vec::Vec<alloc::string::String>, rusqlite::error::Error> as core::iter::traits::collect::FromIterator<core::result::Result<alloc::string::String, rusqlite::error::Error>>>::from_iter<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#2}>>::{closure#0}, alloc::vec::Vec<alloc::string::String>>
+<alloc::vec::Vec<alloc::string::String> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<alloc::string::String, core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#2}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>>>>::from_iter
+<core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#2}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>> as core::iter::traits::iterator::Iterator>::next
+<core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#2}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::try_for_each::call<alloc::string::String, core::ops::control_flow::ControlFlow<alloc::string::String>, core::ops::control_flow::ControlFlow<alloc::string::String>::Break>::{closure#0}, core::ops::control_flow::ControlFlow<alloc::string::String>>
+<&mut bilicomics::store::read_catalog_cache_recency::{closure#2} as core::ops::function::FnOnce<(&rusqlite::row::Row,)>>::call_once
+<rusqlite::row::Row>::get::<usize, alloc::string::String>
+<alloc::vec::Vec<alloc::string::String>>::extend_desugared::<core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#2}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>>>
+<rusqlite::statement::Statement>::query_map::<alloc::string::String, &[&dyn rusqlite::types::to_sql::ToSql], bilicomics::store::read_catalog_cache_recency::{closure#3}>
+core::iter::adapters::try_process::<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#3}>, alloc::string::String, core::result::Result<core::convert::Infallible, rusqlite::error::Error>, <core::result::Result<alloc::vec::Vec<alloc::string::String>, rusqlite::error::Error> as core::iter::traits::collect::FromIterator<core::result::Result<alloc::string::String, rusqlite::error::Error>>>::from_iter<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#3}>>::{closure#0}, alloc::vec::Vec<alloc::string::String>>
+<alloc::vec::Vec<alloc::string::String> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<alloc::string::String, core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#3}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>>>>::from_iter
+<core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#3}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>> as core::iter::traits::iterator::Iterator>::next
+<core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<bilicomics::store::read_catalog_cache_recency::{closure#3}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::try_for_each::call<alloc::string::String, core::ops::control_flow::ControlFlow<alloc::string::String>, core::ops::control_flow::ControlFlow<alloc::string::String>::Break>::{closure#0}, core::ops::control_flow::ControlFlow<alloc::string::String>>
+<alloc::vec::Vec<alloc::string::String>>::retain::<bilicomics::store::read_catalog_cache_recency::{closure#4}>
+<alloc::vec::Vec<alloc::string::String>>::retain_mut::<<alloc::vec::Vec<alloc::string::String>>::retain<bilicomics::store::read_catalog_cache_recency::{closure#4}>::{closure#0}>
+bilicomics::store::touch_catalog_names::<core::iter::sources::empty::Empty<&str>>
+<std::collections::hash::set::HashSet<alloc::string::String>>::new
+<alloc::vec::Vec<alloc::string::String>>::with_capacity
+<core::iter::adapters::cloned::Cloned<core::slice::iter::Iter<alloc::string::String>> as core::iter::traits::iterator::Iterator>::next
+core::ptr::drop_glue::<alloc::vec::Vec<alloc::string::String>>
+<alloc::vec::Vec<alloc::string::String> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTable<(alloc::string::String, ())> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<(alloc::string::String, ()), alloc::alloc::Global>
+<std::collections::hash::set::HashSet<alloc::string::String>>::insert
+<hashbrown::map::HashMap<alloc::string::String, (), std::hash::random::RandomState>>::insert
+<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&alloc::string::String>
+<hashbrown::raw::RawTable<(alloc::string::String, ())>>::reserve::<hashbrown::map::make_hasher<alloc::string::String, (), std::hash::random::RandomState>::{closure#0}>
+<alloc::vec::Vec<alloc::string::String>>::push
+<hashbrown::raw::RawTableInner>::drop_elements::<(alloc::string::String, ())>
+<hashbrown::raw::RawIterRange<(alloc::string::String, ())>>::next_impl::<false>
+core::ptr::drop_glue::<alloc::string::String>
+bilicomics::store::to_json::<bilicomics::store::CatalogCacheRecency>
+<bilicomics::store::CatalogCacheRecency as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, alloc::vec::Vec<alloc::string::String>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::collect_seq::<&alloc::vec::Vec<alloc::string::String>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::serialize_seq
+<serde_json::ser::CompactFormatter as serde_json::ser::Formatter>::end_array::<&mut alloc::vec::Vec<u8>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeSeq>::end
+<serde_json::ser::CompactFormatter as serde_json::ser::Formatter>::begin_array_value::<&mut alloc::vec::Vec<u8>>
+core::ptr::drop_glue::<bilicomics::store::CatalogCacheRecency>
+core::ptr::drop_glue::<bilicomics::domain::ReadingAnchor>
+<kindle_hw::refresh_policy::RefreshScheduler>::plan
+<kindle_hw::refresh_policy::RefreshScheduler>::plan_with_scene
+<alloc::vec::Vec<f64>>::push
+<kindle_eink_ui::diff::DamagePlan>::active_rects
+bilicomics::store::from_json::<bilicomics::store::CatalogCacheRecency>
+serde_json::de::from_str::<bilicomics::store::CatalogCacheRecency>
+serde_json::de::from_trait::<serde_json::read::StrRead, bilicomics::store::CatalogCacheRecency>
+<bilicomics::store::CatalogCacheRecency as serde_core::de::Deserialize>::deserialize::<&mut serde_json::de::Deserializer<serde_json::read::StrRead>>
+<&mut serde_json::de::Deserializer<serde_json::read::StrRead> as serde_core::de::Deserializer>::deserialize_struct::<<bilicomics::store::CatalogCacheRecency as serde_core::de::Deserialize>::deserialize::__Visitor>
+<serde_json::de::Deserializer<serde_json::read::StrRead>>::parse_whitespace
+<serde_json::read::SliceRead as serde_json::read::Read>::peek
+<serde_json::de::MapAccess<serde_json::read::StrRead> as serde_core::de::MapAccess>::next_key_seed::<core::marker::PhantomData<<bilicomics::store::CatalogCacheRecency as serde_core::de::Deserialize>::deserialize::__Field>>
+<serde_json::de::MapAccess<_> as serde_core::de::MapAccess>::next_key_seed::has_next_key::<serde_json::read::StrRead>
+<serde_json::read::StrRead as serde_json::read::Read>::parse_str
+<serde_json::read::SliceRead>::skip_to_escape
+<<bilicomics::store::CatalogCacheRecency as serde_core::de::Deserialize>::deserialize::__FieldVisitor as serde_core::de::Visitor>::visit_str::<serde_json::error::Error>
+<serde_json::de::MapAccess<serde_json::read::StrRead> as serde_core::de::MapAccess>::next_value_seed::<core::marker::PhantomData<alloc::vec::Vec<alloc::string::String>>>
+<serde_json::de::Deserializer<serde_json::read::StrRead>>::parse_object_colon
+<&mut serde_json::de::Deserializer<serde_json::read::StrRead> as serde_core::de::Deserializer>::deserialize_seq::<<alloc::vec::Vec<_> as serde_core::de::Deserialize>::deserialize::VecVisitor<alloc::string::String>>
+<<alloc::vec::Vec<_> as serde_core::de::Deserialize>::deserialize::VecVisitor<alloc::string::String> as serde_core::de::Visitor>::visit_seq::<serde_json::de::SeqAccess<serde_json::read::StrRead>>
+<serde_json::de::SeqAccess<serde_json::read::StrRead> as serde_core::de::SeqAccess>::next_element_seed::<core::marker::PhantomData<alloc::string::String>>
+<serde_json::de::SeqAccess<_> as serde_core::de::SeqAccess>::next_element_seed::has_next_element::<serde_json::read::StrRead>
+<serde_json::de::Deserializer<serde_json::read::StrRead>>::end_seq
+core::ptr::drop_glue::<core::option::Option<alloc::vec::Vec<alloc::string::String>>>
+<&mut serde_json::de::Deserializer<serde_json::read::StrRead> as serde_core::de::Deserializer>::deserialize_str::<serde_core::de::impls::StringVisitor>
+<serde_json::de::Deserializer<serde_json::read::StrRead>>::end_map
+<serde_json::de::Deserializer<serde_json::read::StrRead>>::end
+<core::result::Result<bilicomics::store::CatalogCacheRecency, serde_json::error::Error> as anyhow::Context<bilicomics::store::CatalogCacheRecency, serde_json::error::Error>>::context::<&str>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::vstack::<<bilicomics::eink_ui::app::BiliEinkApp>::render_reader::{closure#3}::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<<bilicomics::eink_ui::app::BiliEinkApp>::render_reader::{closure#3}::{closure#0}>
+kindle_eink_ui::widgets::reader_header::<bilicomics::eink_ui::app::BiliAction>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::reader_header<bilicomics::eink_ui::app::BiliAction>::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::reader_header<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::reader_header<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::spacer
+kindle_eink_ui::widgets::reader_toolbar::<bilicomics::eink_ui::app::BiliAction>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::reader_toolbar<bilicomics::eink_ui::app::BiliAction>::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::reader_toolbar<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::progress_bar
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::reader_toolbar<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#1}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::reader_toolbar<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#1}::{closure#0}>
+<kindle_eink_ui::arena::Ui<bilicomics::eink_ui::app::BiliAction>>::container::<kindle_eink_ui::widgets::reader_toolbar<bilicomics::eink_ui::app::BiliAction>::{closure#0}::{closure#1}::{closure#0}::{closure#0}>
+<kindle_eink_ui::icons::IconPainter>::fill_bookmark
+<kindle_eink_ui::icons::IconPainter>::dot
+<kindle_eink_ui::icons::IconPainter>::arc_stroke
+core::ptr::drop_glue::<core::result::Result<(), core::io::error::Error>>
+<kindle_eink_ui::diff::DamagePlan>::dirty_ratio
+<alloc::vec::Vec<f64> as core::clone::Clone>::clone
+core::slice::sort::shared::smallsort::insert_tail::<f64, <[f64]>::sort_by<bilicomics::eink_ui::bench::run_perf_benchmark<kindle_eink_ui::runtime::linux_fb::KindleFbBackend>::{closure#3}>::{closure#0}>
+<f64>::total_cmp
+<core::slice::iter::Iter<f64> as core::iter::traits::iterator::Iterator>::sum::<f64>
+<alloc::vec::Vec<f64> as core::ops::index::Index<usize>>::index
+<kindle_hw::refresh::RefreshWaveform as core::fmt::Debug>::fmt
+core::ptr::drop_glue::<alloc::vec::Vec<f64>>
+<alloc::raw_vec::RawVec<f64> as core::ops::drop::Drop>::drop
+bilicomics::eink_ui::bench::write_perf_report
+<core::result::Result<(), core::io::error::Error> as anyhow::Context<(), core::io::error::Error>>::with_context::<alloc::string::String, bilicomics::eink_ui::bench::write_perf_report::{closure#0}>
+<bilicomics::eink_ui::bench::PerfBenchReport as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, alloc::string::String>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::SerializeMap>::serialize_key::<str>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::Serializer>::serialize_str
+serde_json::ser::format_escaped_str::<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter>
+serde_json::ser::format_escaped_str_contents::<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter>
+<serde_json::ser::PrettyFormatter as serde_json::ser::Formatter>::begin_object_value::<&mut alloc::vec::Vec<u8>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, [u32; 2]>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::Serializer>::serialize_seq
+<serde_json::ser::PrettyFormatter as serde_json::ser::Formatter>::begin_array_value::<&mut alloc::vec::Vec<u8>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::SerializeSeq>::end
+<serde_json::ser::PrettyFormatter as serde_json::ser::Formatter>::end_array::<&mut alloc::vec::Vec<u8>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, f64>
+<f64 as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, bool>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, alloc::vec::Vec<f64>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::Serializer>::collect_seq::<&alloc::vec::Vec<f64>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, f32>
+<zmij::Buffer>::format_finite::<f32>
+<f32 as zmij::private::Sealed>::write_to_zmij_buffer
+zmij::to_decimal::<f32, u32>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, usize>
+std::fs::write::<&std::path::Path, alloc::string::String>
+<core::result::Result<(), core::io::error::Error> as anyhow::Context<(), core::io::error::Error>>::with_context::<alloc::string::String, bilicomics::eink_ui::bench::write_perf_report::{closure#1}>
+core::ptr::drop_glue::<bilicomics::eink_ui::bench::PerfBenchReport>
+core::ptr::drop_glue::<kindle_eink_ui::runtime::EinkRuntime<bilicomics::eink_ui::app::BiliEinkApp, kindle_eink_ui::runtime::linux_fb::KindleFbBackend>>
+core::ptr::drop_glue::<bilicomics::eink_ui::app::BiliEinkApp>
+<hashbrown::table::HashTable<core::ptr::non_null::NonNull<hashlink::linked_hash_map::Node<alloc::sync::Arc<str>, rusqlite::raw_statement::RawStatement>>>>::clear
+<rusqlite::inner_connection::InnerConnection>::close
+<std::sync::poison::mutex::Mutex<*mut libsqlite3_sys::bindings::sqlite3>>::lock
+core::ptr::drop_glue::<std::sync::poison::mutex::MutexGuard<*mut libsqlite3_sys::bindings::sqlite3>>
+<alloc::sync::Arc<std::sync::poison::mutex::Mutex<*mut libsqlite3_sys::bindings::sqlite3>>>::drop_slow
+<alloc::sync::Weak<std::sync::poison::mutex::Mutex<*mut libsqlite3_sys::bindings::sqlite3>, &alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<core::ptr::non_null::NonNull<hashlink::linked_hash_map::Node<alloc::sync::Arc<str>, rusqlite::raw_statement::RawStatement>>, hashbrown::raw::alloc::inner::Global>
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Dying, alloc::string::String, bilicomics::domain::ComicDetail>>::init_front
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::deallocating_next::<alloc::alloc::Global>
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::LeafOrInternal>, alloc::collections::btree::node::marker::KV>>::next_leaf_edge
+core::ptr::drop_glue::<bilicomics::domain::ComicDetail>
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::deallocating_end::<alloc::alloc::Global>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, alloc::string::String, bilicomics::domain::ComicDetail, alloc::collections::btree::node::marker::LeafOrInternal>>::deallocate_and_ascend::<alloc::alloc::Global>
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, std::path::PathBuf> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<alloc::string::String, std::path::PathBuf> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<alloc::string::String, std::path::PathBuf>>::dying_next
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Dying, alloc::string::String, std::path::PathBuf>>::take_front
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<std::path::PathBuf>> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<alloc::string::String, alloc::vec::Vec<std::path::PathBuf>> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<alloc::string::String, alloc::vec::Vec<std::path::PathBuf>>>::dying_next
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Dying, alloc::string::String, alloc::vec::Vec<std::path::PathBuf>>>::take_front
+<alloc::vec::Vec<bilicomics::store::DownloadRecord> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<bilicomics::store::DownloadRecord>
+core::ptr::drop_glue::<core::option::Option<serde_json::value::Value>>
+<alloc::raw_vec::RawVec<bilicomics::store::DownloadRecord> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<kindle_eink_ui::kindle_loop::FrontlightControl>
+<hashbrown::raw::RawTableInner>::drop_elements::<((alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool), kindle_eink_ui::types::GrayImageRef)>
+<hashbrown::raw::RawIterRange<((alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool), kindle_eink_ui::types::GrayImageRef)>>::next_impl::<false>
+<alloc::collections::vec_deque::VecDeque<(alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool)>>::slice_ranges::<core::ops::range::RangeFull>
+<alloc::collections::vec_deque::Dropper<(alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool)> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<[(alloc::string::String, usize, &str, bilicomics::reader::spatial_dither::SpatialDither, kindle_eink_ui::surface::Rotation, bool)]>
+<kindle_eink_ui::runtime::linux_fb::KindleFbBackend as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<std::os::fd::owned::OwnedFd>
+core::ptr::drop_glue::<kindle_eink_ui::font::skrifa_impl::SkrifaFace>
+<kindle_eink_ui::font::skrifa_impl::MmapFont as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTable<(char, core::option::Option<font_types::glyph_id::GlyphId>)> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<(char, core::option::Option<font_types::glyph_id::GlyphId>), alloc::alloc::Global>
+<hashbrown::raw::RawTable<((u16, u32), f32)> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<((u16, u32), f32), alloc::alloc::Global>
+<hashbrown::raw::RawTable<(u16, kindle_eink_ui::font::FontMetrics)> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<(u16, kindle_eink_ui::font::FontMetrics), alloc::alloc::Global>
+<alloc::raw_vec::RawVec<font_types::fixed::F2Dot14> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<skrifa::outline::cff::Subfont> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<kindle_eink_ui::raster::Segment> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<kindle_eink_ui::arena::FrameArena<bilicomics::eink_ui::app::BiliAction>>
+core::ptr::drop_glue::<kindle_eink_ui::display_list::DisplayList>
+core::ptr::drop_glue::<kindle_eink_ui::diff::TileDiffer>
+core::ptr::drop_glue::<alloc::vec::Vec<u64>>
+<alloc::raw_vec::RawVec<u64> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<bool> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<bilicomics::CliArgs>
+core::ptr::drop_glue::<bilicomics::eink_ui::fonts::SharedFontReport>

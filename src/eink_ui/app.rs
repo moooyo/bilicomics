@@ -115,7 +115,9 @@ impl BiliEinkApp {
         let search_input = TextInputState::new("Search manga, author, genre")
             .with_policy(AdmissionPolicy::search_query(64, 32));
         let selected_comic_id = core.comics.first().map(|c| c.id.clone());
-        let qr_image = render_qr_image(&core.qr_payload, 5, 2, next_image_generation()).ok();
+        // Defer QR code rasterization until entering Screen::Account so
+        // first-screen Shelf startup never pays QR encoding overhead.
+        let qr_image = None;
 
         let mut app = Self {
             core,
@@ -171,8 +173,18 @@ impl BiliEinkApp {
                 }
             }
             Screen::Downloads => self.screen = Screen::Downloads,
-            Screen::Account => self.screen = Screen::Account,
+            Screen::Account => {
+                self.ensure_qr_image();
+                self.screen = Screen::Account;
+            }
             Screen::Sleep => self.screen = Screen::Sleep,
+        }
+    }
+
+    fn ensure_qr_image(&mut self) {
+        if self.qr_image.is_none() {
+            self.qr_image =
+                render_qr_image(&self.core.qr_payload, 5, 2, next_image_generation()).ok();
         }
     }
 
@@ -1481,6 +1493,9 @@ impl EinkApp for BiliEinkApp {
                 self.sort_popover_open = false;
                 self.toast_message = None;
                 self.screen = target;
+                if target == Screen::Account {
+                    self.ensure_qr_image();
+                }
                 if target == Screen::Search {
                     self.search_input.open_ime(
                         &mut self.ime,
