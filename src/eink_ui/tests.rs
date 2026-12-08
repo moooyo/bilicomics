@@ -260,11 +260,35 @@ fn reader_chrome_toggle_dirty_under_25_percent_and_restores_exact_manga_pixels()
         let (phys_w, phys_h) = rt.backend().geometry().canvas_size();
 
         // Center tap opens reader chrome (reader_header + reader_toolbar).
+        // Per-region EPDC waveform scheduling partitions each chrome band into
+        // class-homogeneous disjoint DamageRegions (never touching the center manga band).
         let cx = (rt.theme().logical_width / 2) as i32;
         let cy = (rt.theme().logical_height / 2) as i32;
         let open_plan = rt.tap(cx, cy).unwrap().expect("chrome open plan");
         assert!(rt.app().reader_chrome_visible);
-        assert_eq!(open_plan.rect_count, 2, "expected top and bottom chrome bands");
+        let active_regions = open_plan.active_regions();
+        assert!(
+            active_regions.len() >= 2 && active_regions.len() <= kindle_eink_ui::MAX_DAMAGE_RECTS,
+            "expected at least top and bottom chrome regions, got {}",
+            active_regions.len()
+        );
+        let mid_y_i32 = (phys_h / 2) as i32;
+        assert!(
+            active_regions.iter().any(|r| r.rect.y < (phys_h as i32) / 4),
+            "expected damage region in top chrome band"
+        );
+        assert!(
+            active_regions
+                .iter()
+                .any(|r| r.rect.y + r.rect.height as i32 > (phys_h as i32) * 3 / 4),
+            "expected damage region in bottom chrome band"
+        );
+        assert!(
+            active_regions
+                .iter()
+                .all(|r| r.rect.y + r.rect.height as i32 <= mid_y_i32 || r.rect.y > mid_y_i32),
+            "chrome open regions must not overlap center manga band: {active_regions:?}"
+        );
         assert!(
             open_plan.dirty_ratio(phys_w, phys_h) < 0.25,
             "chrome open dirty ratio {:.3} >= 0.25 on {:?}",

@@ -86,45 +86,73 @@ sys.exit(99)
 '''
 
 FAKE_APP = r'''#!/usr/bin/env python3
-import os, signal, sys, time
+import os, select, socket, struct, sys, time
 from pathlib import Path
 
 env = os.environ
 lock = Path(env["KINDLE_SUP_DIR"])
-gen = env["KINDLE_SUP_GEN"]
-nonce = env["KINDLE_SUP_NONCE"]
 evlog = Path(env["TEST_APP_LOG"])
 quit_gate = Path(env["TEST_APP_QUIT"])
+
+EPDC_NAMES = {0: "NONE", 1: "Y8", 2: "Y8INV", 3: "FRAMEBUFFER"}
+PORTRAIT_NAMES = {0: "NONE", 1: "FIXED", 2: "CALIBRATED", 3: "U", 4: "D"}
 
 def record(msg):
     with evlog.open("a") as f:
         f.write(msg + "\n")
 
-def handle_sleep(sig, _frame):
-    req = (lock / "sleep-request").read_text().strip().split()
-    cycle = req[2]
-    allow_cover = req[3]
-    record("sig:suspend")
-    cover = "1" if (allow_cover == "1" and env.get("TEST_ACK_COVER") == "1") else "0"
-    (lock / "sleep-ack").write_text(f"{gen} {nonce} {cycle} {cover} ok\n")
+raw_fd = env.get("KINDLE_SUP_IPC_FD")
+assert raw_fd is not None and raw_fd.isdigit(), f"missing KINDLE_SUP_IPC_FD: {raw_fd!r}"
+sock = socket.socket(fileno=int(raw_fd))
+sock.settimeout(5.0)
 
-def handle_wake(sig, _frame):
-    req = (lock / "wake-request").read_text().strip().split()
-    cycle = req[2]
-    record("sig:resume")
-    (lock / "wake-ack").write_text(f"{gen} {nonce} {cycle} ok\n")
+def encode_msg(mtype, flags, gen, cycle=0, payload=b""):
+    return struct.pack("<4sBBHQQHH", b"KIPC", 2, mtype, flags, gen, cycle, len(payload), 0) + payload
 
-signal.signal(signal.SIGUSR1, handle_sleep)
-signal.signal(signal.SIGUSR2, handle_wake)
+def recv_msg():
+    if sys.platform.startswith("linux"):
+        data = sock.recv(284)
+        if not data:
+            return None
+        magic, ver, mtype, flags, gen, cycle, plen, res = struct.unpack("<4sBBHQQHH", data[:28])
+        assert magic == b"KIPC" and ver == 2 and res == 0
+        payload = data[28:]
+        assert len(payload) == plen
+        return (mtype, flags, gen, cycle, payload)
+    hdr = bytearray()
+    while len(hdr) < 28:
+        chunk = sock.recv(28 - len(hdr))
+        if not chunk:
+            return None
+        hdr.extend(chunk)
+    magic, ver, mtype, flags, gen, cycle, plen, res = struct.unpack("<4sBBHQQHH", bytes(hdr))
+    assert magic == b"KIPC" and ver == 2 and res == 0
+    payload = bytearray()
+    while len(payload) < plen:
+        chunk = sock.recv(plen - len(payload))
+        if not chunk:
+            return None
+        payload.extend(chunk)
+    return (mtype, flags, gen, cycle, bytes(payload))
 
-caps = "framebuffer8" if env.get("TEST_FB_CAP") == "1" else "basic"
-(lock / "lifecycle-ready").write_text(f"{gen} {nonce} {caps}\n")
-snap_path = lock / "native-snapshot"
-if snap_path.exists():
-    parts = snap_path.read_text().strip().split()
-    if len(parts) == 5:
-        record("epdc:" + parts[2])
-        record("portrait:" + parts[3] + ":" + parts[4])
+# Verify zero legacy file-based state handshakes exist in the lock directory.
+for legacy in ("native-snapshot", "lifecycle-ready", "sleep-request", "sleep-ack", "wake-request", "wake-ack"):
+    assert not (lock / legacy).exists(), f"unexpected legacy handshake file: {legacy}"
+
+# 1. HELLO_SNAPSHOT (type 1, KIPC v2)
+hello = recv_msg()
+assert hello is not None and hello[0] == 1, f"expected HELLO_SNAPSHOT, got {hello!r}"
+_, hflags, gen, _, _ = hello
+if hflags & 0x0200:
+    epdc = EPDC_NAMES.get(hflags & 0x0003, "UNKNOWN")
+    portrait = PORTRAIT_NAMES.get((hflags & 0x001C) >> 2, "UNKNOWN")
+    fb_rot = (hflags & 0x0060) >> 5
+    record("epdc:" + epdc)
+    record(f"portrait:{portrait}:{fb_rot}")
+
+# 2. LIFECYCLE_READY (type 3, FRAMEBUFFER8_CAP = 0x2000)
+fb8_flag = 0x2000 if env.get("TEST_FB_CAP") == "1" else 0x0000
+sock.sendall(encode_msg(3, fb8_flag, gen))
 
 print("app-stdout-line-1", flush=True)
 record("started:" + " ".join(sys.argv[1:]))
@@ -135,9 +163,30 @@ if env.get("TEST_HOLD") == "1":
         if trigger and not wrote_after and Path(trigger).exists():
             print("app-stdout-after-respawn", flush=True)
             wrote_after = True
-        time.sleep(0.02)
+        rlist, _, _ = select.select([sock], [], [], 0.02)
+        if rlist:
+            msg = recv_msg()
+            if msg is None:
+                break
+            mtype, mflags, mgen, mcycle, _ = msg
+            if mtype == 4:  # SLEEP_REQ
+                allow_cover = (mflags & 0x1000) != 0
+                record("sig:suspend")
+                cover_flag = 0x0800 if (allow_cover and env.get("TEST_ACK_COVER") == "1") else 0x0000
+                sock.sendall(encode_msg(5, 0x0400 | cover_flag, mgen, mcycle))
+            elif mtype == 6:  # WAKE_REQ
+                record("sig:resume")
+                sock.sendall(encode_msg(7, 0x0400, mgen, mcycle))
+
 record("exiting")
-sys.exit(int(env.get("TEST_APP_EXIT", "0")))
+exit_code = int(env.get("TEST_APP_EXIT", "0"))
+if exit_code == 0:
+    try:
+        sock.sendall(encode_msg(8, 0, gen, 0, struct.pack("<I", os.getpid())))
+    except OSError:
+        pass
+sock.close()
+sys.exit(exit_code)
 '''
 
 

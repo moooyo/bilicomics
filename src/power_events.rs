@@ -7,10 +7,11 @@ use anyhow::{Context, Result, ensure};
 use std::io::{Read, Write};
 
 pub use kindle_hw::supervisor_protocol::{
-    LaunchMode, LifecycleTick, ManagedDisplayBridge, ManagedLifecycleConfig,
-    ManagedLifecycleController, ManagedSleepHooks, NativeSnapshotRecord, PendingSignals,
-    SignalBridge, SleepAckRecord, SleepRequestRecord, SnapshotEpdc, SnapshotPortrait,
-    SupervisorContext, WakeAckRecord, WakeRequestRecord, WakeSnapshotRecord,
+    LaunchMode, NativeSnapshot, SnapshotEpdc, SnapshotPortrait, SupervisorLifecycleClient,
+    SupervisorLockIdentity,
+};
+pub use kindle_hw::supervisor_sock::{
+    InitialHandshake, ManagedSocketLifecycle, SocketLifecycleEvent, SupervisorSockEndpoint,
 };
 
 #[cfg(unix)]
@@ -152,16 +153,9 @@ fn validate_native_power_record(record: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    use kindle_hw::supervisor_protocol::{
-        REC_NONCE, REC_PID, REC_SLEEP_ACK, REC_SLEEP_REQUEST, REC_WAKE_ACK, REC_WAKE_REQUEST,
-        REC_WAKE_SNAPSHOT,
-    };
-
-    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+    use kindle_hw::supervisor_sock::{IpcMessage, IpcMsgType, RecvOutcome};
 
     #[derive(Default)]
     struct PowerPackets(Vec<Vec<u8>>);
@@ -327,179 +321,88 @@ mod tests {
 
     #[test]
     fn unified_supervisor_protocol_cover_sleep_and_wake_roundtrip() {
-        #[derive(Default)]
-        struct MockDisplay {
-            cover_done: bool,
-            parked: bool,
-            resumed: bool,
-        }
-        impl ManagedDisplayBridge for MockDisplay {
-            fn request_sleep_presentation(&mut self) -> std::io::Result<u64> {
-                Ok(42)
-            }
-            fn sleep_presentation_completed(&mut self, token: u64) -> std::io::Result<bool> {
-                assert_eq!(token, 42);
-                Ok(self.cover_done)
-            }
-            fn begin_pause(&mut self) -> std::io::Result<()> {
-                self.parked = true;
-                Ok(())
-            }
-            fn is_parked(&self) -> bool {
-                self.parked
-            }
-            fn apply_wake_snapshot(&mut self, _snapshot: &WakeSnapshotRecord) -> std::io::Result<()> {
-                Ok(())
-            }
-            fn resume(&mut self) -> std::io::Result<()> {
-                self.parked = false;
-                self.resumed = true;
-                Ok(())
-            }
-        }
-        #[derive(Default)]
-        struct MockHooks {
-            cover_visible: bool,
-            prepared: usize,
-            resumed: usize,
-        }
-        impl ManagedSleepHooks for MockHooks {
-            fn present_cover(&mut self) -> bool {
-                self.cover_visible = true;
-                true
-            }
-            fn hide_cover(&mut self) {
-                self.cover_visible = false;
-            }
-            fn prepare_sleep(&mut self) -> std::io::Result<()> {
-                self.prepared += 1;
-                Ok(())
-            }
-            fn resume_after_sleep(&mut self) -> std::io::Result<()> {
-                self.resumed += 1;
-                Ok(())
-            }
-        }
+        let (sup, app) = SupervisorSockEndpoint::pair().unwrap();
+        let mut client = SupervisorLifecycleClient::from_endpoint(app);
 
-        let dir = tempfile::tempdir().unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        for (name, val) in [
-            (REC_PID, format!("{}\n", std::process::id())),
-            (REC_NONCE, format!("{NONCE}\n")),
-        ] {
-            let p = dir.path().join(name);
-            fs::write(&p, val).unwrap();
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        sup.send(&IpcMessage::hello_snapshot(
+            1,
+            SnapshotEpdc::Y8,
+            SnapshotPortrait::Fixed,
+            0,
+            LaunchMode::Normal,
+            false,
+        ))
+        .unwrap();
 
-        let ctx = SupervisorContext::open(dir.path(), 1, NONCE, LaunchMode::Normal, false, false)
+        let hello = client
+            .wait_initial_handshake(Duration::from_secs(1))
             .unwrap();
-        ctx.publish_lifecycle_ready(true).unwrap();
+        assert_eq!(hello.generation, 1);
+        assert_eq!(hello.epdc, SnapshotEpdc::Y8);
+        assert_eq!(hello.portrait, SnapshotPortrait::Fixed);
+        assert_eq!(hello.launch_mode, LaunchMode::Normal);
 
-        let cfg = ManagedLifecycleConfig {
-            park_with_sigstop: false,
-            abort_outbound_tcp_on_sleep: false,
-            ..ManagedLifecycleConfig::default()
+        client.send_lifecycle_ready(true).unwrap();
+        let RecvOutcome::Message(ready) = sup.recv_timeout(Some(Duration::from_secs(1))).unwrap()
+        else {
+            panic!("expected LIFECYCLE_READY");
         };
-        let mut ctrl = ManagedLifecycleController::new(ctx, cfg);
-        let mut display = MockDisplay::default();
-        let mut hooks = MockHooks::default();
+        assert_eq!(ready.msg_type, IpcMsgType::LifecycleReady);
+        assert!(ready.framebuffer8_cap());
 
-        let sleep_req = SleepRequestRecord {
-            generation: 1,
-            nonce: NONCE.to_owned(),
-            cycle: 1,
-            allow_cover: true,
+        sup.send(&IpcMessage::sleep_req(1, 1, true)).unwrap();
+        match client.poll_event(Some(Duration::from_secs(1))).unwrap() {
+            SocketLifecycleEvent::SleepRequest {
+                cycle: 1,
+                allow_cover: true,
+            } => {}
+            other => panic!("expected SleepRequest(1, true), got {other:?}"),
+        }
+
+        client.ack_sleep(1, true, true).unwrap();
+        let RecvOutcome::Message(sleep_ack) =
+            sup.recv_timeout(Some(Duration::from_secs(1))).unwrap()
+        else {
+            panic!("expected SLEEP_ACK");
         };
-        let p = dir.path().join(REC_SLEEP_REQUEST);
-        fs::write(&p, sleep_req.format_line()).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(sleep_ack.msg_type, IpcMsgType::SleepAck);
+        assert_eq!(sleep_ack.cycle, 1);
+        assert!(sleep_ack.cover_presented() && sleep_ack.is_ok());
 
-        let t0 = Instant::now();
-        assert_eq!(
-            ctrl.tick(
-                PendingSignals {
-                    suspend: true,
-                    ..PendingSignals::default()
-                },
-                t0,
-                &mut display,
-                &mut hooks,
-            )
-            .unwrap(),
-            LifecycleTick::ActiveTransition
-        );
-        assert!(hooks.cover_visible);
+        sup.send(&IpcMessage::wake_req(
+            1,
+            1,
+            Some((SnapshotEpdc::Framebuffer, SnapshotPortrait::Calibrated, 0)),
+        ))
+        .unwrap();
+        match client.poll_event(Some(Duration::from_secs(1))).unwrap() {
+            SocketLifecycleEvent::WakeRequest {
+                cycle: 1,
+                epdc: SnapshotEpdc::Framebuffer,
+                portrait: SnapshotPortrait::Calibrated,
+                fb_rotate: 0,
+                ..
+            } => {}
+            other => panic!("expected WakeRequest(1, Framebuffer, Calibrated, 0), got {other:?}"),
+        }
 
-        display.cover_done = true;
-        assert_eq!(
-            ctrl.tick(
-                PendingSignals::default(),
-                t0 + Duration::from_millis(50),
-                &mut display,
-                &mut hooks,
-            )
-            .unwrap(),
-            LifecycleTick::ActiveTransition
-        );
-        assert_eq!(hooks.prepared, 1);
-
-        assert_eq!(
-            ctrl.tick(
-                PendingSignals::default(),
-                t0 + Duration::from_millis(80),
-                &mut display,
-                &mut hooks,
-            )
-            .unwrap(),
-            LifecycleTick::Suspended {
-                cover_presented: true
-            }
-        );
-        let ack = SleepAckRecord::parse(&fs::read_to_string(dir.path().join(REC_SLEEP_ACK)).unwrap())
-            .unwrap();
-        assert!(ack.cover_presented && ack.ok && ack.cycle == 1);
-
-        let wake_snap = WakeSnapshotRecord {
-            generation: 1,
-            nonce: NONCE.to_owned(),
-            cycle: 1,
-            epdc: SnapshotEpdc::Framebuffer,
-            portrait: SnapshotPortrait::Calibrated,
-            fb_rotate: 0,
+        client.ack_wake(1, true).unwrap();
+        let RecvOutcome::Message(wake_ack) =
+            sup.recv_timeout(Some(Duration::from_secs(1))).unwrap()
+        else {
+            panic!("expected WAKE_ACK");
         };
-        let ws = dir.path().join(REC_WAKE_SNAPSHOT);
-        fs::write(&ws, wake_snap.format_line()).unwrap();
-        fs::set_permissions(&ws, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(wake_ack.msg_type, IpcMsgType::WakeAck);
+        assert_eq!(wake_ack.cycle, 1);
+        assert!(wake_ack.is_ok());
 
-        let wake_req = WakeRequestRecord {
-            generation: 1,
-            nonce: NONCE.to_owned(),
-            cycle: 1,
+        client.send_ordinary_exit().unwrap();
+        let RecvOutcome::Message(exit_msg) =
+            sup.recv_timeout(Some(Duration::from_secs(1))).unwrap()
+        else {
+            panic!("expected ORDINARY_EXIT");
         };
-        let wr = dir.path().join(REC_WAKE_REQUEST);
-        fs::write(&wr, wake_req.format_line()).unwrap();
-        fs::set_permissions(&wr, fs::Permissions::from_mode(0o600)).unwrap();
-
-        assert_eq!(
-            ctrl.tick(
-                PendingSignals {
-                    resume: true,
-                    ..PendingSignals::default()
-                },
-                t0 + Duration::from_secs(1),
-                &mut display,
-                &mut hooks,
-            )
-            .unwrap(),
-            LifecycleTick::Resumed
-        );
-        assert!(!hooks.cover_visible);
-        assert!(display.resumed);
-        assert_eq!(hooks.resumed, 1);
-
-        let wack = WakeAckRecord::parse(&fs::read_to_string(dir.path().join(REC_WAKE_ACK)).unwrap())
-            .unwrap();
-        assert!(wack.ok && wack.cycle == 1);
+        assert_eq!(exit_msg.msg_type, IpcMsgType::OrdinaryExit);
+        assert_eq!(exit_msg.exit_pid(), Some(std::process::id()));
     }
 }

@@ -10,10 +10,9 @@ pub use kindle_hw::orientation::{
 mod tests {
     use super::*;
     use kindle_hw::supervisor_protocol::{
-        NativeSnapshotRecord, SnapshotEpdc, SnapshotPortrait, WakeSnapshotRecord,
+        LaunchMode, NativeSnapshot, SnapshotEpdc, SnapshotPortrait,
     };
-
-    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+    use kindle_hw::supervisor_sock::IpcMessage;
 
     #[test]
     fn portrait_calibration_resolves_relative_half_turns_and_rejects_landscape() {
@@ -45,24 +44,40 @@ mod tests {
     }
 
     #[test]
-    fn native_and_wake_snapshots_roundtrip_canonical_wire_format() {
-        let native = NativeSnapshotRecord {
-            generation: 1,
-            nonce: NONCE.to_owned(),
-            epdc: SnapshotEpdc::Y8Inv,
-            portrait: SnapshotPortrait::Direction(NativePortraitDirection::Down),
-            fb_rotate: 3,
-        };
-        assert_eq!(NativeSnapshotRecord::parse(&native.format_line()), Some(native));
+    fn native_and_wake_snapshots_roundtrip_kipc_v2_wire_format() {
+        let hello = IpcMessage::hello_snapshot(
+            1,
+            SnapshotEpdc::Y8Inv,
+            SnapshotPortrait::Direction(NativePortraitDirection::Down),
+            3,
+            LaunchMode::Normal,
+            false,
+        );
+        let encoded_hello = hello.encode().expect("encode hello snapshot");
+        let decoded_hello = IpcMessage::decode(&encoded_hello).expect("decode hello snapshot");
+        assert_eq!(
+            NativeSnapshot::from_ipc_message(&decoded_hello),
+            Some(NativeSnapshot::new(
+                SnapshotEpdc::Y8Inv,
+                SnapshotPortrait::Direction(NativePortraitDirection::Down),
+                3,
+            ))
+        );
 
-        let wake = WakeSnapshotRecord {
-            generation: 1,
-            nonce: NONCE.to_owned(),
-            cycle: 2,
-            epdc: SnapshotEpdc::Framebuffer,
-            portrait: SnapshotPortrait::Calibrated,
-            fb_rotate: 0,
-        };
-        assert_eq!(WakeSnapshotRecord::parse(&wake.format_line()), Some(wake));
+        let wake = IpcMessage::wake_req(
+            1,
+            2,
+            Some((SnapshotEpdc::Framebuffer, SnapshotPortrait::Calibrated, 0)),
+        );
+        let encoded_wake = wake.encode().expect("encode wake request");
+        let decoded_wake = IpcMessage::decode(&encoded_wake).expect("decode wake request");
+        assert_eq!(
+            NativeSnapshot::from_ipc_message(&decoded_wake),
+            Some(NativeSnapshot::new(
+                SnapshotEpdc::Framebuffer,
+                SnapshotPortrait::Calibrated,
+                0,
+            ))
+        );
     }
 }
