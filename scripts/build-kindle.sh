@@ -103,7 +103,7 @@ cargo zigbuild --locked --offline --profile "$CARGO_PROFILE" --target "$TARGET" 
     third_party/kindle-dev-kit/c/launcher/kindle_cover_sleep.c \
     third_party/kindle-dev-kit/c/launcher/kindle_supervisor.c \
     third_party/kindle-dev-kit/c/launcher/kindle_supervisor_runner.c
-mkdir -p "$STAGING/bilicomics/app" "$STAGING/bilicomics/assets/fonts" "$STAGING/bilicomics/assets/demo/covers" "$STAGING/bilicomics/assets/demo/pages" "$STAGING/bilicomics/data" "$STAGING/documents"
+mkdir -p "$STAGING/bilicomics/app/config" "$STAGING/bilicomics/assets/fonts" "$STAGING/bilicomics/assets/demo/covers" "$STAGING/bilicomics/assets/demo/pages" "$STAGING/documents"
 mkdir -p "$STAGING/notices/kindle-dev-kit" "$STAGING/notices/backend" "$STAGING/notices/fonts" "$STAGING/notices/pinyin" "$STAGING/notices/protocol"
 mkdir -p "$STAGING/notices/jpeg"
 mkdir -p "$STAGING/notices/image-triangle"
@@ -124,8 +124,8 @@ for demo_file in assets/demo/catalog.json assets/demo/manifest.json assets/demo/
     install -m 644 "$demo_file" "$STAGING/bilicomics/$demo_file"
 done
 cp packaging/kindle/document-launcher.sh "$STAGING/documents/bilicomics.sh"
-cp packaging/kindle/device-allowlist.example "$STAGING/bilicomics/data/device-allowlist"
-printf '%s\n' pw5 > "$STAGING/bilicomics/data/device-profile"
+cp packaging/kindle/device-allowlist.example "$STAGING/bilicomics/app/config/device-allowlist.example"
+cp packaging/kindle/device-profile.example "$STAGING/bilicomics/app/config/device-profile.example"
 cp packaging/kindle/README.md "$STAGING/README.md"
 cp THIRD_PARTY_NOTICES.md "$STAGING/THIRD_PARTY_NOTICES.md"
 cp Cargo.lock "$STAGING/notices/Cargo.lock"
@@ -172,7 +172,6 @@ if [ "$CARGO_PROFILE" != "release" ]; then
 fi
 rm -f -- "$STAGING/.kindle-build-profile"
 python3 -B third_party/kindle-dev-kit/tools/package_dev_bundle.py --check-staging \
-    --allow-data-dir \
     --staging "$STAGING" \
     --static-arm bilicomics/app/bilicomics \
     --static-arm bilicomics/app/bilicomics-launcher \

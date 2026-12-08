@@ -946,7 +946,7 @@ printf 'native_epdc_mode_probe=%s\n' "$native_epdc_mode_probe"
             binary_data = archive.read("bilicomics/app/bilicomics")
             arm_elf(binary_data)
             require(sha256(binary_data) == self.args.expected_binary_sha256, "The packaged ARM binary digest differs.")
-            repository_pairs = [line for line in archive.read("bilicomics/data/device-allowlist").decode().splitlines()
+            repository_pairs = [line for line in archive.read("bilicomics/app/config/device-allowlist.example").decode().splitlines()
                                 if line.strip() and not line.lstrip().startswith("#")]
             require(not repository_pairs, "The package unexpectedly changes the repository acceptance allowlist.")
             launcher_data = archive.read("bilicomics/launch.sh").replace(b"\r\n", b"\n")

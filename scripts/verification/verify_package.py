@@ -75,8 +75,8 @@ LEGACY_ALLOWED_FILES = frozenset({
     "bilicomics/app/bilicomics-launcher",
     "bilicomics/app/kindle-launcher-helper",
     "bilicomics/launch.sh",
-    "bilicomics/data/device-allowlist",
-    "bilicomics/data/device-profile",
+    "bilicomics/app/config/device-allowlist.example",
+    "bilicomics/app/config/device-profile.example",
     "notices/Cargo.lock",
     "notices/kindle-dev-kit/LICENSE",
     "notices/kindle-dev-kit/THIRD_PARTY_NOTICES.md",
@@ -546,7 +546,7 @@ def check_package(args, report):
         check_library_document(archive, app_root, report)
         check_library_entry_notices(archive, app_root, report)
         check_library_launcher(archive, app_root, report)
-        accepted = [line for line in archive.read("bilicomics/data/device-allowlist").decode("utf-8").splitlines()
+        accepted = [line for line in archive.read("bilicomics/app/config/device-allowlist.example").decode("utf-8").splitlines()
                     if line.strip() and not line.lstrip().startswith("#")]
         require(not accepted, "The development archive unexpectedly accepts a device/firmware combination")
         record(report, "device_allowlist_empty", accepted_entries=0)

@@ -348,7 +348,7 @@ class LibraryFullPackageGuardTests(LibraryPackageFixture):
         members[APPLICATION] = self.application_bytes
         members[NATIVE_LAUNCHER] = self.native_launcher_bytes
         members[LAUNCHER_HELPER] = self.helper_bytes
-        members["bilicomics/data/device-allowlist"] = b"# No approved runtime pair.\n"
+        members["bilicomics/app/config/device-allowlist.example"] = b"# No approved runtime pair.\n"
         return members
 
     def assert_full_checker_rejects(self, members, reason):
@@ -433,8 +433,8 @@ class LibraryEntryRebundleTests(LibraryPackageFixture):
         members[APPLICATION] = self.application_bytes
         members[NATIVE_LAUNCHER] = self.native_launcher_bytes
         members[LAUNCHER_HELPER] = self.helper_bytes
-        members["bilicomics/data/device-profile"] = b"scribe\n"
-        members["bilicomics/data/device-allowlist"] = b"# No accepted firmware in a development bundle.\n"
+        members["bilicomics/app/config/device-profile.example"] = b"scribe\n"
+        members["bilicomics/app/config/device-allowlist.example"] = b"# No accepted firmware in a development bundle.\n"
         return members
 
     def arguments(self, members, modes=None):

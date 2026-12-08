@@ -862,7 +862,7 @@ class OfflinePhysicalFixtureTests(unittest.TestCase):
         script.write_bytes(b"#!/bin/sh\nexit 0\n")
         with zipfile.ZipFile(package, "w") as archive:
             archive.writestr("bilicomics/app/bilicomics", self.guard_bytes)
-            archive.writestr("bilicomics/data/device-allowlist", b"# No accepted runtime pair\n")
+            archive.writestr("bilicomics/app/config/device-allowlist.example", b"# No accepted runtime pair\n")
             archive.writestr("bilicomics/launch.sh", script.read_bytes())
             archive.writestr("notices/synthetic.txt", b"Synthetic deployment test input\n")
 

@@ -14,8 +14,8 @@ bilicomics/app/kindle-launcher-helper
 bilicomics/assets/bilicomics-library-cover.png
 bilicomics/assets/fonts/
 bilicomics/assets/demo/
-bilicomics/data/device-profile
-bilicomics/data/device-allowlist
+bilicomics/app/config/device-profile.example
+bilicomics/app/config/device-allowlist.example
 notices/backend/
 notices/pinyin/
 notices/aidoku-native-library-entry/

@@ -30,8 +30,8 @@ from byte_verified_zip import collect_staging_files, verify_zip_against_staging
 
 
 LAUNCHER = "bilicomics/launch.sh"
-ALLOWLIST = "bilicomics/data/device-allowlist"
-PROFILE = "bilicomics/data/device-profile"
+ALLOWLIST = "bilicomics/app/config/device-allowlist.example"
+PROFILE = "bilicomics/app/config/device-profile.example"
 BINARIES = {
     "bilicomics/app/bilicomics",
     "bilicomics/app/bilicomics-launcher",
@@ -56,6 +56,7 @@ SOURCE_FILES = {
     "THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
     LAUNCHER: "packaging/kindle/launch.sh",
     ALLOWLIST: "packaging/kindle/device-allowlist.example",
+    PROFILE: "packaging/kindle/device-profile.example",
     LIBRARY_DOCUMENT: LIBRARY_DOCUMENT_SOURCE,
     LIBRARY_COVER: LIBRARY_COVER_SOURCE,
     "notices/Cargo.lock": "Cargo.lock",
