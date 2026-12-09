@@ -2,7 +2,7 @@
 id = "bilicomics"
 name = "BiliComics for Kindle"
 bin = "bilicomics"
-version = "0.1.25"
+version = "@cargo"
 description = "Independent Bilibili Comics client for Kindle with a Rust core and native E-ink interface"
 author = "bilicomics contributors"
 
@@ -10,7 +10,234 @@ author = "bilicomics contributors"
 features = ["kindle"]
 default_args = ["--kindle"]
 symbol_order_file = "packaging/kindle/startup-trace-symbols.txt"
+symbol_ordering_env = "BILICOMICS_SYMBOL_ORDERING"
+offline = true
+log_file = "artifacts/verification/kindle-build.log"
+
+[launcher]
+sources = ["packaging/kindle/bilicomics_launcher.c"]
+cpu = "cortex_a7"
+cflags = ["-Os", "-fstack-protector-strong", "-s"]
 
 [kual]
-enabled = true
+enabled = false
 name = "BiliComics"
+
+[staging]
+dir = "dist/kindle"
+fast_dir = "dist/kindle-fast"
+clean_all = true
+use_declarative_kual = false
+
+[[staging.files]]
+src = "{kdk}/LICENSE"
+dst = "notices/kindle-dev-kit/LICENSE"
+
+[[staging.files]]
+src = "{kdk}/THIRD_PARTY_NOTICES.md"
+dst = "notices/kindle-dev-kit/THIRD_PARTY_NOTICES.md"
+
+[[staging.files]]
+src = "packaging/kindle/launch.sh"
+dst = "bilicomics/launch.sh"
+mode = "0755"
+
+[[staging.files]]
+src = "{kdk}/sh/kindle-launcher-lib.sh"
+dst = "bilicomics/sh/kindle-launcher-lib.sh"
+
+[[staging.files]]
+src = "packaging/kindle/bilicomics-library-cover.png"
+dst = "bilicomics/assets/bilicomics-library-cover.png"
+
+[[staging.files]]
+src = "assets/demo/catalog.json"
+dst = "bilicomics/assets/demo/catalog.json"
+
+[[staging.files]]
+src = "assets/demo/manifest.json"
+dst = "bilicomics/assets/demo/manifest.json"
+
+[[staging.files]]
+src = "assets/demo/qr-login.png"
+dst = "bilicomics/assets/demo/qr-login.png"
+
+[[staging.files]]
+src = "assets/demo/covers/*.png"
+dst = "bilicomics/assets/demo/covers"
+glob = true
+
+[[staging.files]]
+src = "assets/demo/pages/*.png"
+dst = "bilicomics/assets/demo/pages"
+glob = true
+
+[[staging.files]]
+src = "packaging/kindle/document-launcher.sh"
+dst = "documents/bilicomics.sh"
+mode = "0755"
+
+[[staging.files]]
+src = "packaging/kindle/device-allowlist.example"
+dst = "bilicomics/app/config/device-allowlist.example"
+
+[[staging.files]]
+src = "packaging/kindle/device-profile.example"
+dst = "bilicomics/app/config/device-profile.example"
+
+[[staging.files]]
+src = "packaging/kindle/README.md"
+dst = "README.md"
+
+[[staging.files]]
+src = "THIRD_PARTY_NOTICES.md"
+dst = "THIRD_PARTY_NOTICES.md"
+
+[[staging.files]]
+src = "Cargo.lock"
+dst = "notices/Cargo.lock"
+
+[[staging.files]]
+src = "assets/fonts/OFL.txt"
+dst = "notices/fonts/OFL.txt"
+
+[[staging.files]]
+src = "assets/fonts/NOTICES.txt"
+dst = "notices/fonts/NOTICES.txt"
+
+[[staging.files]]
+src = "{kdk}/assets/fonts/NotoSansCJK-LICENSE.txt"
+dst = "notices/fonts/NotoSansCJK-LICENSE.txt"
+
+[[staging.files]]
+src = "{kdk}/assets/fonts/NotoSerifCJK-LICENSE.txt"
+dst = "notices/fonts/NotoSerifCJK-LICENSE.txt"
+
+[[staging.files]]
+src = "assets/fonts/startup-manifest.json"
+dst = "notices/fonts/startup-manifest.json"
+
+[[staging.files]]
+src = "{kdk}/assets/pinyin/LICENSE-AOSP.txt"
+dst = "notices/pinyin/LICENSE-AOSP.txt"
+
+[[staging.files]]
+src = "assets/pinyin/README.md"
+dst = "notices/pinyin/README.md"
+
+[[staging.files]]
+src = "vendor/bili-protocol/README.md"
+dst = "notices/protocol/README.md"
+
+[[staging.files]]
+src = "vendor/bili-protocol/wasm3/LICENSE"
+dst = "notices/protocol/wasm3-LICENSE"
+
+[[staging.files]]
+src = "vendor/bili-protocol/cjson/LICENSE"
+dst = "notices/protocol/cjson-LICENSE"
+
+[[staging.files]]
+src = "{kdk}/vendor/zune-jpeg/LICENSE-APACHE"
+dst = "notices/jpeg/LICENSE-APACHE"
+
+[[staging.files]]
+src = "{kdk}/vendor/zune-jpeg/LICENSE-MIT"
+dst = "notices/jpeg/LICENSE-MIT"
+
+[[staging.files]]
+src = "{kdk}/vendor/zune-jpeg/LICENSE-ZLIB"
+dst = "notices/jpeg/LICENSE-ZLIB"
+
+[[staging.files]]
+src = "{kdk}/vendor/zune-jpeg/UPSTREAM.md"
+dst = "notices/jpeg/UPSTREAM.md"
+
+[[staging.files]]
+src = "{kdk}/vendor/zune-jpeg/PATCHES.md"
+dst = "notices/jpeg/PATCHES.md"
+
+[[staging.files]]
+src = "{kdk}/vendor/zune-jpeg/patches/0001-strict-entropy-completeness.patch"
+dst = "notices/jpeg/0001-strict-entropy-completeness.patch"
+
+[[staging.files]]
+src = "{kdk}/vendor/image-triangle-reference-0.25.10/LICENSE-MIT"
+dst = "notices/image-triangle/LICENSE-MIT"
+
+[[staging.files]]
+src = "{kdk}/vendor/image-triangle-reference-0.25.10/LICENSE-APACHE"
+dst = "notices/image-triangle/LICENSE-APACHE"
+
+[[staging.files]]
+src = "{kdk}/vendor/image-triangle-reference-0.25.10/README.md"
+dst = "notices/image-triangle/README.md"
+
+[[staging.files]]
+src = "docs/research/aidoku-spatial-dither-20261116/LICENSE.AIDOKU"
+dst = "notices/spatial-dither/LICENSE.AIDOKU"
+
+[[staging.files]]
+src = "docs/research/aidoku-spatial-dither-20261116/README.md"
+dst = "notices/spatial-dither/README.md"
+
+[[staging.files]]
+src = "docs/research/aidoku-spatial-dither-20261116/UPSTREAM_FILES.json"
+dst = "notices/spatial-dither/UPSTREAM_FILES.json"
+
+[[staging.files]]
+src = "docs/research/aidoku-startup-20261117/LICENSE.AIDOKU"
+dst = "notices/aidoku-startup/LICENSE.AIDOKU"
+
+[[staging.files]]
+src = "docs/research/aidoku-startup-20261117/README.md"
+dst = "notices/aidoku-startup/README.md"
+
+[[staging.files]]
+src = "docs/research/aidoku-startup-20261117/UPSTREAM_FILES.json"
+dst = "notices/aidoku-startup/UPSTREAM_FILES.json"
+
+[[staging.files]]
+src = "docs/research/aidoku-startup-sequence-20261117/LICENSE.AIDOKU"
+dst = "notices/aidoku-startup-sequence/LICENSE.AIDOKU"
+
+[[staging.files]]
+src = "docs/research/aidoku-startup-sequence-20261117/README.md"
+dst = "notices/aidoku-startup-sequence/README.md"
+
+[[staging.files]]
+src = "docs/research/aidoku-startup-sequence-20261117/UPSTREAM_FILES.json"
+dst = "notices/aidoku-startup-sequence/UPSTREAM_FILES.json"
+
+[[staging.files]]
+src = "docs/research/aidoku-native-library-entry-20261117/LICENSE.AIDOKU"
+dst = "notices/aidoku-native-library-entry/LICENSE.AIDOKU"
+
+[[staging.files]]
+src = "docs/research/aidoku-native-library-entry-20261117/README.md"
+dst = "notices/aidoku-native-library-entry/README.md"
+
+[[staging.files]]
+src = "docs/research/aidoku-native-library-entry-20261117/UPSTREAM_FILES.json"
+dst = "notices/aidoku-native-library-entry/UPSTREAM_FILES.json"
+
+[package]
+mode = "custom"
+output = "artifacts/verification/bilicomics-kindle-{version}-dev.zip"
+require_notices_dir = false
+static_arm = ["bilicomics/app/bilicomics", "bilicomics/app/bilicomics-launcher"]
+packager_cmd = [
+  "python3",
+  "-B",
+  "scripts/verification/package_staging.py",
+  "--staging",
+  "{staging}",
+  "--output",
+  "{output}",
+  "--mode",
+  "{mode}",
+  "--app-root",
+  "{app_root}",
+  "--release-dir",
+  "{profile_dir}",
+]
