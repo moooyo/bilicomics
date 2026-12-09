@@ -163,19 +163,38 @@ pub fn encode_preencoded_canvas(
     generation: u64,
     class: SurfaceClass,
 ) -> GrayImageRef {
+    encode_preencoded_canvas_with_dark_mode(
+        upright, cw, ch, fb_width, fb_height, rotation, inverted, false, generation, class,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_preencoded_canvas_with_dark_mode(
+    upright: &[u8],
+    cw: u32,
+    ch: u32,
+    fb_width: u32,
+    fb_height: u32,
+    rotation: Rotation,
+    hw_inverted: bool,
+    dark_mode: bool,
+    generation: u64,
+    class: SurfaceClass,
+) -> GrayImageRef {
+    let pixel_invert = hw_inverted ^ dark_mode;
     let native = preencode_native_gray(
         upright,
         cw,
         ch,
         rotation.degrees() as u16,
-        inverted,
+        pixel_invert,
         fb_width as usize,
     );
     let spec = FrameRenderSpec {
         width: fb_width,
         height: fb_height,
         rotation: rotation.degrees(),
-        invert: inverted,
+        invert: hw_inverted,
         black_and_white: false,
     };
     GrayImageRef::from_preencoded(Arc::from(native), spec, generation, class)
@@ -544,24 +563,6 @@ impl ComicPageDecoder for BiliPageDecoder {
     }
 }
 
-/// Normalize a `PreparedComicPage`'s `FrameRenderSpec.rotation` to degree units
-/// (`0 | 90 | 180 | 270`) matching `kindle_eink_ui::PhysicalSurface::blit_image`
-/// zero-copy fast path with zero pixel copying.
-fn normalize_prepared_image(
-    prepared: &PreparedComicPage,
-    geom: SurfaceGeometry,
-) -> GrayImageRef {
-    let mut img = prepared.image.clone();
-    img.class = SurfaceClass::PhotoRaw;
-    if let Some(spec) = img.preencoded_spec.as_mut() {
-        spec.width = geom.fb_width;
-        spec.height = geom.fb_height;
-        spec.rotation = geom.rotation.degrees();
-        spec.invert = geom.inverted_gray8;
-    }
-    img
-}
-
 /// Bounded cover thumbnail store (`CoverThumbStore`) + prioritized background
 /// manga prefetch pipeline (`ComicPrefetchPipeline`).
 pub struct MangaImagePipeline {
@@ -572,6 +573,7 @@ pub struct MangaImagePipeline {
     geom: SurfaceGeometry,
     fit: FitMode,
     dither: SpatialDither,
+    dark_mode: bool,
     is_scribe: bool,
     active_episode_id: String,
     active_total_pages: usize,
@@ -583,6 +585,7 @@ impl MangaImagePipeline {
         geom: SurfaceGeometry,
         fit: FitMode,
         dither: SpatialDither,
+        dark_mode: bool,
         is_scribe: bool,
     ) -> Self {
         let thumb_cfg = if is_scribe {
@@ -593,7 +596,7 @@ impl MangaImagePipeline {
         let thumb_size = if is_scribe { (360, 480) } else { (280, 360) };
         let (cw, ch) = upright_canvas_size(geom.fb_width, geom.fb_height, geom.rotation);
         let decoder = Arc::new(BiliPageDecoder::new(cw, ch, fit));
-        let cfg = Self::build_prefetch_config(geom, dither, is_scribe);
+        let cfg = Self::build_prefetch_config(geom, dither, dark_mode, is_scribe);
         let prefetch = ComicPrefetchPipeline::new(Arc::clone(&decoder), cfg);
         Self {
             thumbs: Mutex::new(CoverThumbStore::new(cover_thumb_dir, thumb_cfg)),
@@ -603,6 +606,7 @@ impl MangaImagePipeline {
             geom,
             fit,
             dither,
+            dark_mode,
             is_scribe,
             active_episode_id: String::new(),
             active_total_pages: 0,
@@ -612,6 +616,7 @@ impl MangaImagePipeline {
     fn build_prefetch_config(
         geom: SurfaceGeometry,
         dither: SpatialDither,
+        dark_mode: bool,
         is_scribe: bool,
     ) -> PrefetchPipelineConfig {
         let (cw, ch) = upright_canvas_size(geom.fb_width, geom.fb_height, geom.rotation);
@@ -620,6 +625,8 @@ impl MangaImagePipeline {
             viewport_h: ch,
             rotation_deg: geom.rotation.degrees() as u16,
             invert_y8: geom.inverted_gray8,
+            dark_mode,
+            pad_to_viewport: true,
             dst_stride: geom.fb_width as usize,
             crop_borders: false,
             dither: dither.to_imaging(),
@@ -720,28 +727,34 @@ impl MangaImagePipeline {
         self.prefetch.set_current_page(current_page, total_pages);
     }
 
-    /// Reconfigure surface geometry, fit mode, or spatial dithering, flushing
-    /// stale pre-encoded pages and restarting prefetch around `current_page`.
+    /// Reconfigure surface geometry, fit mode, spatial dithering, or dark mode,
+    /// flushing stale pre-encoded pages and restarting prefetch around `current_page`.
     pub fn reconfigure(
         &mut self,
         geom: SurfaceGeometry,
         fit: FitMode,
         dither: SpatialDither,
+        dark_mode: bool,
         current_page: Option<(usize, usize)>,
     ) {
-        if self.geom == geom && self.fit == fit && self.dither == dither {
+        if self.geom == geom
+            && self.fit == fit
+            && self.dither == dither
+            && self.dark_mode == dark_mode
+        {
             return;
         }
         self.geom = geom;
         self.fit = fit;
         self.dither = dither;
+        self.dark_mode = dark_mode;
         let (cw, ch) = upright_canvas_size(geom.fb_width, geom.fb_height, geom.rotation);
         if let Ok(mut snap) = self.decoder.snapshot.write() {
             snap.canvas_w = cw;
             snap.canvas_h = ch;
             snap.fit = fit;
         }
-        let cfg = Self::build_prefetch_config(geom, dither, self.is_scribe);
+        let cfg = Self::build_prefetch_config(geom, dither, dark_mode, self.is_scribe);
         self.prefetch.reconfigure(cfg);
         if let Some((cur, total)) = current_page {
             self.prefetch.set_current_page(cur, total);
@@ -768,7 +781,7 @@ impl MangaImagePipeline {
     ) -> (GrayImageRef, Option<Arc<PreparedComicPage>>, bool) {
         if let Some(hit) = self.prefetch.get_cached(page_index) {
             self.prefetch.set_current_page(page_index, total_pages);
-            let img = normalize_prepared_image(&hit, self.geom);
+            let img = hit.image.clone();
             return (img, Some(hit), true);
         }
         self.prefetch.set_current_page(page_index, total_pages);
@@ -776,16 +789,27 @@ impl MangaImagePipeline {
             .prefetch
             .wait_for_page(page_index, Duration::from_secs(3))
         {
-            let img = normalize_prepared_image(&ready, self.geom);
+            let img = ready.image.clone();
             return (img, Some(ready), false);
         }
-        let fallback = synthetic_manga_page(
+        let (cw, ch) = upright_canvas_size(
+            self.geom.fb_width,
+            self.geom.fb_height,
+            self.geom.rotation,
+        );
+        let mut canvas = synthetic_manga_gray8(cw, ch, page_index);
+        let _ = apply_spatial_dither(&mut canvas, cw as usize, ch as usize, self.dither.to_imaging());
+        let fallback = encode_preencoded_canvas_with_dark_mode(
+            &canvas,
+            cw,
+            ch,
             self.geom.fb_width,
             self.geom.fb_height,
             self.geom.rotation,
             self.geom.inverted_gray8,
-            page_index,
-            self.dither,
+            self.dark_mode,
+            next_image_generation(),
+            SurfaceClass::PhotoRaw,
         );
         (fallback, None, false)
     }
@@ -803,6 +827,7 @@ impl MangaImagePipeline {
             self.geom.fb_height,
             self.geom.rotation,
         );
+        let pixel_invert = self.geom.inverted_gray8 ^ self.dark_mode;
         let bytes = zoom_pan
             .rerasterize_for_framebuffer(
                 gray,
@@ -812,7 +837,7 @@ impl MangaImagePipeline {
                 ch,
                 self.dither.to_imaging(),
                 self.geom.rotation.degrees() as u16,
-                self.geom.inverted_gray8,
+                pixel_invert,
                 self.geom.fb_width as usize,
             )
             .ok()?;
@@ -874,7 +899,7 @@ impl MangaImagePipeline {
         )
         .ok()?;
         let _ = apply_spatial_dither(&mut canvas, cw as usize, ch as usize, self.dither.to_imaging());
-        Some(encode_preencoded_canvas(
+        Some(encode_preencoded_canvas_with_dark_mode(
             &canvas,
             cw,
             ch,
@@ -882,6 +907,7 @@ impl MangaImagePipeline {
             self.geom.fb_height,
             self.geom.rotation,
             self.geom.inverted_gray8,
+            self.dark_mode,
             next_image_generation(),
             SurfaceClass::PhotoRaw,
         ))
@@ -927,7 +953,7 @@ impl MangaImagePipeline {
             ch as usize,
             self.dither.to_imaging(),
         );
-        Some(encode_preencoded_canvas(
+        Some(encode_preencoded_canvas_with_dark_mode(
             &resized,
             cw,
             ch,
@@ -935,6 +961,7 @@ impl MangaImagePipeline {
             self.geom.fb_height,
             self.geom.rotation,
             self.geom.inverted_gray8,
+            self.dark_mode,
             next_image_generation(),
             SurfaceClass::PhotoRaw,
         ))
@@ -994,7 +1021,7 @@ impl MangaImagePipeline {
                     ch as usize,
                     self.dither.to_imaging(),
                 );
-                encode_preencoded_canvas(
+                encode_preencoded_canvas_with_dark_mode(
                     &canvas,
                     cw,
                     ch,
@@ -1002,6 +1029,7 @@ impl MangaImagePipeline {
                     self.geom.fb_height,
                     self.geom.rotation,
                     self.geom.inverted_gray8,
+                    self.dark_mode,
                     next_image_generation(),
                     SurfaceClass::PhotoRaw,
                 )

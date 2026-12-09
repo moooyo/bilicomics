@@ -157,6 +157,7 @@ impl BiliEinkApp {
             surface_geom,
             core.prefs.fit,
             core.prefs.dither,
+            core.prefs.dark_mode,
             is_scribe,
         );
         let (log_w, log_h) = surface_geom.logical_size();
@@ -271,8 +272,13 @@ impl BiliEinkApp {
         if self.core.surface_geom != geom {
             self.core.surface_geom = geom;
             let current = self.reader.as_ref().map(|r| (r.page_index, r.total_pages));
-            self.pipeline
-                .reconfigure(geom, self.core.prefs.fit, self.core.prefs.dither, current);
+            self.pipeline.reconfigure(
+                geom,
+                self.core.prefs.fit,
+                self.core.prefs.dither,
+                self.core.prefs.dark_mode,
+                current,
+            );
             self.refresh_current_reader_page();
         }
     }
@@ -2012,6 +2018,7 @@ impl EinkApp for BiliEinkApp {
                     self.core.surface_geom,
                     fit,
                     self.core.prefs.dither,
+                    self.core.prefs.dark_mode,
                     current,
                 );
                 self.refresh_current_reader_page();
@@ -2025,6 +2032,7 @@ impl EinkApp for BiliEinkApp {
                     self.core.surface_geom,
                     self.core.prefs.fit,
                     dither,
+                    self.core.prefs.dark_mode,
                     current,
                 );
                 self.refresh_current_reader_page();
@@ -2079,6 +2087,15 @@ impl EinkApp for BiliEinkApp {
             BiliAction::ToggleDarkMode => {
                 self.core.prefs.dark_mode = !self.core.prefs.dark_mode;
                 ctx.set_dark_mode(self.core.prefs.dark_mode);
+                let current = self.reader.as_ref().map(|r| (r.page_index, r.total_pages));
+                self.pipeline.reconfigure(
+                    self.core.surface_geom,
+                    self.core.prefs.fit,
+                    self.core.prefs.dither,
+                    self.core.prefs.dark_mode,
+                    current,
+                );
+                self.refresh_current_reader_page();
                 self.core.save_preferences();
                 ctx.request_refresh(RefreshIntent::CleanFlash);
             }

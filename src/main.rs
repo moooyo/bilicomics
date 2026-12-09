@@ -188,6 +188,12 @@ fn run(process_start: Instant) -> Result<()> {
         .data_dir
         .clone()
         .unwrap_or_else(|| default_data_dir(cli.demo));
+    let _diag_guard = kindle_diag::init_app_diagnostics(
+        &data_dir,
+        "bilicomics",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("GIT_SHA").unwrap_or("dev"),
+    );
     let (fonts, font_report) = load_shared_fonts(&data_dir, None);
 
     if let Some(bind_addr) = cli.preview_addr.clone() {

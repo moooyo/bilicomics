@@ -17,9 +17,6 @@ use std::{
 
 use serde::Serialize;
 
-pub mod native_trace;
-pub mod startup_profile;
-
 pub const MAX_TRACE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RECORD_BYTES: usize = 64 * 1024;
 const TERMINAL_RESERVE_BYTES: u64 = 1024;

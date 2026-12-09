@@ -18,9 +18,10 @@ use std::{
 };
 
 use bilicomics::{
-    domain::ImageIndex,
+    domain::{ImageIndex, ReadingAnchor, ReadingMode},
     downloads::{DownloadManager, DownloadRequest},
-    reader::{ReaderCore, ReaderSettings, Viewport},
+    eink_ui::prepare_manga_page,
+    reader::{FitMode, SpatialDither},
     source::{
         BiliClient, QrLoginState, SessionFile, SourceError,
         crypto::{ImageKey, NativeCrypto, ProtocolCrypto, RequestContext, Signature},
@@ -28,6 +29,7 @@ use bilicomics::{
     },
     store::{DownloadStatus, Store},
 };
+use kindle_eink_ui::Rotation;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -365,20 +367,41 @@ async fn service_worker(phase: &str, root: &Path) {
     let other = DownloadManager::new(&data, OTHER_ACCOUNT.into(), 1,
         Arc::new(BiliClient::offline(&data).unwrap()), tokio::runtime::Handle::current()).unwrap();
     assert!(other.local_page(EPISODE, &record.revision, &index.images[1].id).unwrap().is_none());
-    let mut reader = ReaderCore::new(index.clone(), ReaderSettings::default()).unwrap();
     if phase == "recover" {
-        reader.set_page(1).unwrap();
-        store.save_anchor(ACCOUNT, COMIC, &reader.anchor(1_800_000_001)).unwrap();
+        let saved_anchor = ReadingAnchor {
+            episode_id: index.episode_id.clone(),
+            revision: index.revision.clone(),
+            page_id: index.images[1].id.clone(),
+            page_index: 1,
+            source_x: 0.0,
+            source_y: 0.0,
+            zoom_ratio: 1.0,
+            rotation: 0,
+            mode: ReadingMode::Page,
+            finished: false,
+            updated_at: 1_800_000_001,
+        };
+        store.save_anchor(ACCOUNT, COMIC, &saved_anchor).unwrap();
     }
     let anchor = store.load_anchor(ACCOUNT, COMIC).unwrap().unwrap();
     assert_eq!(anchor.page_index, 1);
-    reader.restore(&anchor).unwrap();
     let local = manager.local_page(EPISODE, &record.revision, &anchor.page_id).unwrap().unwrap();
-    let rendered = reader.render(&local, Viewport::new(480, 720)).unwrap();
-    assert_eq!(rendered.page_index, 1);
-    let raster_digest = format!("{:x}", Sha256::digest(&rendered.rgba));
-    image::RgbaImage::from_raw(rendered.width, rendered.height, rendered.rgba).unwrap()
-        .save(root.join(format!("{phase}-reader.png"))).unwrap();
+    let rendered = prepare_manga_page(
+        &local,
+        480,
+        720,
+        Rotation::Deg0,
+        false,
+        FitMode::Page,
+        SpatialDither::Bayer8,
+        1,
+    )
+    .unwrap();
+    let raster_digest = format!("{:x}", Sha256::digest(&rendered.pixels));
+    image::GrayImage::from_raw(rendered.width, rendered.height, rendered.pixels.to_vec())
+        .unwrap()
+        .save(root.join(format!("{phase}-reader.png")))
+        .unwrap();
     store.checkpoint().unwrap();
     let audit = fs::read_to_string(root.join(format!("http-{phase}.jsonl"))).unwrap();
     assert!(!audit.contains("REJECTED"));
@@ -400,7 +423,7 @@ async fn service_worker(phase: &str, root: &Path) {
         "evidence_kind":"synthetic_source_services_subprocess","production_app_click_flow":false,
         "real_account":false,"live_service_verified":false,"signer":"injected_fixture",
         "image_payload":"synthetic_plain_png_with_encryption_flag","encrypted_content_decode_verified":false,
-        "comic_id":COMIC,"episode_id":EPISODE,"page_index":reader.page_index(),"total_pages":3,
+        "comic_id":COMIC,"episode_id":EPISODE,"page_index":anchor.page_index,"total_pages":3,
         "local_receipts":3,"account_isolation":true,"transient_paths_persisted":false,
         "raster_sha256":raster_digest,"http_requests":http_requests,"http_audit_entries":audit_entries.len(),
         "token_requests":token_requests,"token_page_indices":token_pages,"cdn_page_indices":cdn_pages}));

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use kindle_eink_ui::{FontRegistry, SharedFontBundle, compute_font_fingerprint};
 use kindle_fonts::shared_store::{DEFAULT_SHARED_ROOT, FONTS_SUBDIR, SharedAssetStore};
+use kindle_fonts::{MIN_FULL_CJK_FONT_BYTES, STARTUP_SUBSET_SANS_STEM};
 
 const DEFAULT_SANS_STEM: &str = "NotoSansSC-Regular";
 const DEFAULT_SERIF_STEM: &str = "NotoSerifSC-Regular";
@@ -38,25 +39,36 @@ pub fn load_shared_fonts(
     if let Some(custom_root) = preferred_shared_root {
         let store = SharedAssetStore::with_min_free_bytes(custom_root, 0);
         let existing_sans = store
-            .find_existing(FONTS_SUBDIR, DEFAULT_SANS_STEM, "otf")
+            .find_existing_with_min_bytes(
+                FONTS_SUBDIR,
+                DEFAULT_SANS_STEM,
+                "otf",
+                MIN_FULL_CJK_FONT_BYTES,
+            )
             .ok()
             .flatten()
             .or_else(|| {
                 store
-                    .find_existing(FONTS_SUBDIR, "StartupSansSC", "otf")
+                    .find_existing(FONTS_SUBDIR, STARTUP_SUBSET_SANS_STEM, "otf")
                     .ok()
                     .flatten()
             });
         let (sans_path, sans_reused) = if let Some(path) = existing_sans {
             (Some(path), true)
-        } else if let Ok(entry) = store.ensure_repacked_otf("StartupSansSC", STARTUP_SANS_EMBEDDED)
+        } else if let Ok(entry) =
+            store.ensure_repacked_otf(STARTUP_SUBSET_SANS_STEM, STARTUP_SANS_EMBEDDED)
         {
             (Some(entry.path), entry.reused)
         } else {
             (None, false)
         };
         let serif_path = store
-            .find_existing(FONTS_SUBDIR, DEFAULT_SERIF_STEM, "otf")
+            .find_existing_with_min_bytes(
+                FONTS_SUBDIR,
+                DEFAULT_SERIF_STEM,
+                "otf",
+                MIN_FULL_CJK_FONT_BYTES,
+            )
             .ok()
             .flatten();
         let serif_reused = serif_path.is_some();
@@ -85,32 +97,51 @@ pub fn load_shared_fonts(
     let fallback = SharedAssetStore::with_min_free_bytes(&fallback_root, 0);
 
     let had_sans = primary
-        .find_existing(FONTS_SUBDIR, DEFAULT_SANS_STEM, "otf")
+        .find_existing_with_min_bytes(
+            FONTS_SUBDIR,
+            DEFAULT_SANS_STEM,
+            "otf",
+            MIN_FULL_CJK_FONT_BYTES,
+        )
         .ok()
         .flatten()
         .is_some()
         || fallback
-            .find_existing(FONTS_SUBDIR, DEFAULT_SANS_STEM, "otf")
+            .find_existing_with_min_bytes(
+                FONTS_SUBDIR,
+                DEFAULT_SANS_STEM,
+                "otf",
+                MIN_FULL_CJK_FONT_BYTES,
+            )
             .ok()
             .flatten()
             .is_some();
     let had_serif = primary
-        .find_existing(FONTS_SUBDIR, DEFAULT_SERIF_STEM, "otf")
+        .find_existing_with_min_bytes(
+            FONTS_SUBDIR,
+            DEFAULT_SERIF_STEM,
+            "otf",
+            MIN_FULL_CJK_FONT_BYTES,
+        )
         .ok()
         .flatten()
         .is_some()
         || fallback
-            .find_existing(FONTS_SUBDIR, DEFAULT_SERIF_STEM, "otf")
+            .find_existing_with_min_bytes(
+                FONTS_SUBDIR,
+                DEFAULT_SERIF_STEM,
+                "otf",
+                MIN_FULL_CJK_FONT_BYTES,
+            )
             .ok()
             .flatten()
             .is_some();
 
-    let bundle = SharedFontBundle::load_from_shared_store(
+    let bundle = SharedFontBundle::load_from_shared_store_with_startup_fallback(
         data_dir,
         DEFAULT_SANS_STEM,
         DEFAULT_SERIF_STEM,
         Some(STARTUP_SANS_EMBEDDED),
-        None,
     );
     let registry = bundle.build_registry(None);
     let fp = if bundle.font_fingerprint != 0 {

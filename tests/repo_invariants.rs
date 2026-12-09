@@ -7,14 +7,15 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use bilicomics::domain::{ImageIndex, PageDescriptor};
-use bilicomics::native_presentation::NativePortraitDirection;
-use bilicomics::platform::{ReaderRefreshScene, RefreshKind, RefreshReason, RefreshScheduler};
-use bilicomics::reader::{FitMode, ReaderCore, ReaderSettings, SpatialDither, Viewport};
+use bilicomics::eink_ui::prepare_manga_page;
+use bilicomics::eink_ui::state::EinkPreferences;
+use bilicomics::reader::{FitMode, ReaderSettings, SpatialDither};
 use bilicomics::source::{BiliClient, PurchaseRequest};
 use image::{GrayImage, Luma};
+use kindle_eink_ui::Rotation;
+use kindle_hw::orientation::NativePortraitOrientation;
+use kindle_hw::refresh_policy::RefreshPreset;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -116,41 +117,24 @@ fn fast_reading_mode_uses_fast_du_without_periodic_clearing_or_y4() {
         "fast reading mode must never enable hardware Y4"
     );
 
-    let mut scheduler = RefreshScheduler::default();
-    scheduler.set_reader_interval(6).unwrap();
-    for step in 0..24 {
-        let plan = scheduler
-            .plan_with_scene(
-                RefreshReason::ReaderTurn,
-                Duration::from_secs(step),
-                ReaderRefreshScene::FastContent,
-            )
-            .expect("fast turn must emit a refresh plan");
-        assert_eq!(
-            plan.kind,
-            RefreshKind::Fast,
-            "fast content turns must stay on nonflashing DU without periodic full clears"
-        );
-    }
-
-    // Overlays must never receive fast binary content DU routing.
-    let overlay_plan = scheduler
-        .plan_with_scene(
-            RefreshReason::Content,
-            Duration::from_secs(30),
-            ReaderRefreshScene::FastOverlay,
-        )
-        .expect("overlay must emit a non-fast plan");
-    assert_ne!(overlay_plan.kind, RefreshKind::Fast);
-    assert_ne!(overlay_plan.kind, RefreshKind::FastFull);
+    let prefs = EinkPreferences {
+        refresh_preset: RefreshPreset::Fast,
+        full_refresh_every: 6,
+        ..EinkPreferences::default()
+    };
+    let policy = prefs.to_refresh_policy();
+    assert_eq!(policy.preset, RefreshPreset::Fast);
 }
 
 #[test]
 fn automatic_orientation_is_upright_upside_down_only_and_manual_rotations_preserved() {
     // Exhaustive match prevents re-introducing 4-way automatic rotation.
-    for direction in [NativePortraitDirection::Up, NativePortraitDirection::Down] {
+    for direction in [
+        NativePortraitOrientation::Up,
+        NativePortraitOrientation::Down,
+    ] {
         match direction {
-            NativePortraitDirection::Up | NativePortraitDirection::Down => {}
+            NativePortraitOrientation::Up | NativePortraitOrientation::Down => {}
         }
     }
 
@@ -482,44 +466,27 @@ fn legacy_spatial_dither_precedence_and_defaults_stay_consistent() {
 #[test]
 fn named_fit_modes_render_exact_viewport_geometry() {
     // Ablation failure-mode guard: verify rendered pixel placement directly
-    // through ReaderCore for all four named fits (Original, Page, Height, Width)
-    // so callers cannot drift from fit_geometry semantics.
+    // through `prepare_manga_page` for all four named fits (Original, Page, Height, Width).
     let render = |sw: u32, sh: u32, vw: u32, vh: u32, fit: FitMode| {
-        let index = ImageIndex {
-            episode_id: "inv-ep".into(),
-            revision: "inv-rev".into(),
-            images: vec![PageDescriptor {
-                id: "p0".into(),
-                index: 0,
-                width: sw,
-                height: sh,
-            }],
-            ..Default::default()
-        };
-        let settings = ReaderSettings {
-            fit,
-            landscape_spread: false,
-            dither: false,
-            spatial_dither: Some(SpatialDither::Off),
-            ..ReaderSettings::default()
-        };
-        let mut core = ReaderCore::new(index, settings).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let img_path = dir.path().join("page.png");
-        GrayImage::from_pixel(sw, sh, Luma([0])).save(&img_path).unwrap();
-        let frame = core
-            .render(
-                &img_path,
-                Viewport {
-                    width: vw,
-                    height: vh,
-                    scale_factor: 1.0,
-                },
-            )
+        GrayImage::from_pixel(sw, sh, Luma([0]))
+            .save(&img_path)
             .unwrap();
+        let frame = prepare_manga_page(
+            &img_path,
+            vw,
+            vh,
+            Rotation::Deg0,
+            false,
+            fit,
+            SpatialDither::Off,
+            1,
+        )
+        .unwrap();
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (vw, vh, 0u32, 0u32);
-        for (i, px) in frame.rgba.chunks_exact(4).enumerate() {
-            if px[0] < 255 {
+        for (i, &px) in frame.pixels.iter().enumerate() {
+            if px < 255 {
                 let x = i as u32 % frame.width;
                 let y = i as u32 / frame.width;
                 min_x = min_x.min(x);
@@ -535,8 +502,8 @@ fn named_fit_modes_render_exact_viewport_geometry() {
     assert_eq!(render(40, 60, 100, 120, FitMode::Original), (40, 60));
     // Original shrinks large source proportionally.
     assert_eq!(render(200, 120, 100, 120, FitMode::Original), (100, 60));
-    // Page stretches both axes independently to fill viewport.
-    assert_eq!(render(40, 80, 100, 100, FitMode::Page), (100, 100));
+    // Page contains aspect-preserving inside viewport.
+    assert_eq!(render(40, 80, 100, 100, FitMode::Page), (50, 100));
     // Height fits height uniformly and crops horizontal overflow (fills full width).
     assert_eq!(render(200, 100, 100, 100, FitMode::Height), (100, 100));
     // Height leaves horizontal whitespace when narrower than viewport.

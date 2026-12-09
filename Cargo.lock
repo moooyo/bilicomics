@@ -73,6 +73,7 @@ dependencies = [
  "image",
  "kindle-bench",
  "kindle-comic-kit",
+ "kindle-diag",
  "kindle-eink-ui",
  "kindle-fonts",
  "kindle-hot-pages",
@@ -758,6 +759,13 @@ dependencies = [
  "kindle-eink-ui",
  "kindle-hw",
  "kindle-imaging",
+]
+
+[[package]]
+name = "kindle-diag"
+version = "0.1.0"
+dependencies = [
+ "log",
 ]
 
 [[package]]

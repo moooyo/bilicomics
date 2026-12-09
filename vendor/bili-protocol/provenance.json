@@ -18,19 +18,9 @@
     "license": "MIT",
     "license_path": "cjson/LICENSE"
   },
-  "mbedtls": {
-    "repository": "https://github.com/Mbed-TLS/mbedtls",
-    "commit": "068ff080b369adfac81509f9b57b2afabaf82dc5",
-    "release": "3.6.7",
-    "selected_license": "Apache-2.0",
-    "license_path": "legacy_v5/vendor/mbedtls/LICENSE",
-    "source_manifest": "legacy_v5/dependency.json",
-    "source_hashes": "legacy_v5/vendored-sha256.json"
-  },
   "local_adaptations": [
-    "Build the existing C host and portable primitives as Cargo target-specific static libraries.",
-    "Generalize the internal AES ECB helper to accept 192-bit and 256-bit keys.",
-    "Export bili_aes192_ecb_decrypt for the Rust response CBC adapter."
+    "Build the C signing WASM host as a Cargo target-specific static library.",
+    "All symmetric, ECDH, PBKDF2, and AES-GCM cryptography runs in pure Rust + ring."
   ],
   "official_wasm_redistributed": false,
   "prebuilt_libraries_redistributed": false,
