@@ -1288,3 +1288,126 @@ fn decode_bytes_enforces_limits_on_fallback_path() {
         "oversized fallback GIF must be rejected by image::Limits instead of allocating"
     );
 }
+
+#[test]
+fn interactive_cold_page_turn_is_non_blocking_renders_loading_and_polls_to_ready() {
+    use std::time::Instant;
+    use crate::eink_ui::backend_worker::BackendEvent;
+    use crate::eink_ui::imaging::{INTERACTIVE_PAGE_WAIT, MangaImagePipeline, PageAcquireOutcome};
+    use kindle_reader_kit::PageScene;
+
+    let tmp = TempDir::new().unwrap();
+    let geom = HeadlessBackend::new_kpw6().geometry();
+    let mut pipe = MangaImagePipeline::new(
+        tmp.path().join("thumbs"),
+        geom,
+        FitMode::Page,
+        SpatialDither::Bayer8,
+        false,
+        false,
+    );
+
+    // 1. Online page with `None` source must return `Pending` immediately without blocking.
+    pipe.set_episode_with_mode("ep-async", vec![None, None], 2, 0, false);
+    let t0 = Instant::now();
+    let outcome = pipe.try_acquire_page(0, 2, INTERACTIVE_PAGE_WAIT);
+    assert!(
+        matches!(outcome, PageAcquireOutcome::Pending),
+        "missing online page must immediately return Pending"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(200),
+        "non-blocking try_acquire_page must never stall for seconds"
+    );
+
+    // 2. Registering a real PNG page transitions cleanly to Ready/WarmHit.
+    let p0 = tmp.path().join("p0.png");
+    image::GrayImage::from_pixel(120, 180, image::Luma([96]))
+        .save(&p0)
+        .unwrap();
+    pipe.register_online_page("ep-async", 0, p0.clone(), 0, 2);
+    let (_, prep, _) = pipe.acquire_page(0, 2);
+    assert!(prep.is_some());
+    assert!(matches!(
+        pipe.try_acquire_page(0, 2, Duration::ZERO),
+        PageAcquireOutcome::WarmHit(_)
+    ));
+
+    // 3. Full BiliEinkApp interactive async loading flow:
+    //    pending page renders clean loading card (no fake synthetic page),
+    //    and recovers seamlessly on OnlinePageReady + PollPendingPage.
+    let mut rt = make_runtime(DeviceProfile::Paperwhite6, tmp.path());
+    rt.app_mut().set_async_page_loading(true);
+    let comic_id = rt.app().core.comics[0].id.clone();
+    let _ = rt
+        .dispatch(BiliAction::OpenReader {
+            comic_id,
+            episode_index: Some(0),
+        })
+        .unwrap();
+
+    // Simulate an online episode where page 0 has not arrived on disk yet.
+    let ep_id = rt.app().reader.as_ref().unwrap().episode_id.clone();
+    let total = rt.app().reader.as_ref().unwrap().total_pages.max(2);
+    rt.app_mut().pipeline.set_episode_with_mode(
+        &ep_id,
+        vec![None; total],
+        total,
+        0,
+        false,
+    );
+    if let Some(session) = rt.app_mut().reader.as_mut() {
+        session.page_paths = vec![None; total];
+    }
+
+    let t_turn = Instant::now();
+    let _ = rt.dispatch(BiliAction::ReaderNextPage).unwrap();
+    assert!(
+        t_turn.elapsed() < Duration::from_millis(250),
+        "interactive cold page turn must not block the UI thread"
+    );
+    assert!(
+        rt.app().pending_reader_page.is_some(),
+        "missing page in interactive mode must enter pending loading state"
+    );
+    assert!(
+        rt.app().current_prepared.is_none(),
+        "pending page must not install a fake prepared page"
+    );
+    // Rendering the pending loading card (both chrome-hidden and chrome-open) must succeed cleanly.
+    let _ = rt.render_frame(RefreshIntent::FastUi).unwrap();
+    let _ = rt.dispatch(BiliAction::ReaderToggleChrome).unwrap();
+    assert!(rt.app().pending_reader_page.is_some());
+    let _ = rt.dispatch(BiliAction::ReaderToggleChrome).unwrap();
+
+    // Deliver the real downloaded page via OnlinePageReady and pump PollPendingPage if still decoding.
+    let target_page = rt.app().reader.as_ref().unwrap().page_index;
+    let _ = rt
+        .dispatch(BiliAction::Backend(BackendEvent::OnlinePageReady {
+            episode_id: ep_id,
+            page_index: target_page,
+            path: p0,
+            total_pages: total,
+        }))
+        .unwrap();
+    for _ in 0..40 {
+        if rt.app().pending_reader_page.is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        let _ = rt.dispatch(BiliAction::PollPendingPage).unwrap();
+    }
+    assert!(
+        rt.app().pending_reader_page.is_none(),
+        "PollPendingPage / OnlinePageReady must clear pending state once decoded"
+    );
+    assert!(matches!(
+        rt.app().current_page_scene(),
+        PageScene::FullBleedRaster(ref img) if img.class == SurfaceClass::PhotoRaw && img.preencoded_spec.is_some()
+    ));
+
+    // Navigating away from the reader clears any pending state cleanly.
+    let _ = rt.dispatch(BiliAction::Navigate(Screen::Shelf)).unwrap();
+    assert!(rt.app().pending_reader_page.is_none());
+}
+

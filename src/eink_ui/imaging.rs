@@ -10,7 +10,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use image::{ImageReader, Limits};
@@ -43,6 +43,26 @@ const MAX_IMAGE_WIDTH: u32 = 16_384;
 const MAX_IMAGE_HEIGHT: u32 = 16_384;
 const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RAW_STRIP_CACHE_ENTRIES: usize = 6;
+
+/// Short warm-hit / fast-decode wait budget on the interactive UI thread so cold
+/// manga page turns never stall touch or gesture handling for multiple seconds.
+pub const INTERACTIVE_PAGE_WAIT: Duration = Duration::from_millis(25);
+
+/// Synchronous wait budget used only in single-shot headless, capture, benchmark,
+/// and unit-test modes where no interactive event loop is pumping poll timers.
+pub const SYNC_PAGE_WAIT: Duration = Duration::from_secs(3);
+
+/// Result of a bounded page acquisition against `ComicPrefetchPipeline`.
+#[derive(Clone, Debug)]
+pub enum PageAcquireOutcome {
+    /// Instant RAM hit (`page_overrides` or warm `ComicPrefetchPipeline`).
+    WarmHit(Arc<PreparedComicPage>),
+    /// Page finished decoding on the background worker within `wait_budget`.
+    Ready(Arc<PreparedComicPage>),
+    /// Page is still decoding in the background worker or downloading online;
+    /// interactive callers should display a loading state and poll briefly.
+    Pending,
+}
 
 static NEXT_IMAGE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -1160,55 +1180,108 @@ impl MangaImagePipeline {
                 .is_some()
     }
 
-    /// Retrieve the prepared page (instant RAM hit if prefetched; otherwise waits
-    /// on the prioritized background worker) and schedules `current > +1 > +2 > -1`.
-    /// Returns `(preencoded_image, prepared_page, was_warm_hit)`.
-    pub fn acquire_page(
+    /// Whether `page_index` has a local/downloaded source file (or synthetic
+    /// fallback enabled) that `ComicPrefetchPipeline` can actively decode.
+    pub fn has_page_source(&self, page_index: usize) -> bool {
+        self.decoder.has_source_or_fallback(page_index)
+    }
+
+    /// Bounded non-blocking page acquisition: returns immediately on RAM hits,
+    /// waits at most `wait_budget` when a local source is decoding in
+    /// `ComicPrefetchPipeline`, and returns [`PageAcquireOutcome::Pending`]
+    /// instead of stalling the UI thread on cold misses.
+    pub fn try_acquire_page(
         &mut self,
         page_index: usize,
         total_pages: usize,
-    ) -> (GrayImageRef, Option<Arc<PreparedComicPage>>, bool) {
+        wait_budget: Duration,
+    ) -> PageAcquireOutcome {
         if let Some(hit) = self.page_overrides.get(&page_index).cloned() {
-            self.ensure_prefetch().set_current_page(page_index, total_pages);
-            let img = hit.image.clone();
-            return (img, Some(hit), true);
+            self.ensure_prefetch()
+                .set_current_page(page_index, total_pages);
+            return PageAcquireOutcome::WarmHit(hit);
         }
         if let Some(hit) = self.prefetch.as_ref().and_then(|p| p.get_cached(page_index)) {
             if let Some(p) = self.prefetch.as_ref() {
                 p.set_current_page(page_index, total_pages);
             }
-            let img = hit.image.clone();
-            return (img, Some(hit), true);
+            return PageAcquireOutcome::WarmHit(hit);
         }
         let has_source = self.decoder.has_source_or_fallback(page_index);
         let ready = {
             let prefetch = self.ensure_prefetch();
             prefetch.set_current_page(page_index, total_pages);
-            if has_source {
-                prefetch.wait_for_page(page_index, Duration::from_secs(3))
+            if has_source && !wait_budget.is_zero() {
+                let deadline = Instant::now() + wait_budget;
+                let slice = INTERACTIVE_PAGE_WAIT.max(Duration::from_millis(25));
+                let mut found = None;
+                loop {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    if let Some(page) = prefetch.wait_for_page(page_index, rem.min(slice)) {
+                        found = Some(page);
+                        break;
+                    }
+                    // Re-assert target if budget remains so a previously cancelled
+                    // in-flight job for `page_index` that just aborted gets re-queued.
+                    if Instant::now() < deadline {
+                        prefetch.set_current_page(page_index, total_pages);
+                    }
+                }
+                found
             } else {
                 None
             }
         };
         if let Some(ready) = ready {
-            let img = ready.image.clone();
-            return (img, Some(ready), false);
+            PageAcquireOutcome::Ready(ready)
+        } else {
+            PageAcquireOutcome::Pending
         }
-        let fb_spec = self.fb_spec();
-        let (cw, ch) = upright_canvas_size(fb_spec);
-        let mut canvas = synthetic_manga_gray8(cw, ch, page_index);
-        let _ = apply_spatial_dither(&mut canvas, cw as usize, ch as usize, self.dither.to_imaging());
-        let fallback = pack_upright_buffer_to_fb(
-            &canvas,
-            cw,
-            ch,
-            cw,
-            ch,
-            fb_spec,
-            self.dark_mode,
-            next_image_generation(),
-        );
-        (fallback, None, false)
+    }
+
+    /// Synchronous page acquisition helper for headless capture, benchmarks, and
+    /// deterministic tests. Interactive UI code should prefer [`Self::try_acquire_page`]
+    /// with [`INTERACTIVE_PAGE_WAIT`].
+    pub fn acquire_page(
+        &mut self,
+        page_index: usize,
+        total_pages: usize,
+    ) -> (GrayImageRef, Option<Arc<PreparedComicPage>>, bool) {
+        match self.try_acquire_page(page_index, total_pages, SYNC_PAGE_WAIT) {
+            PageAcquireOutcome::WarmHit(hit) => {
+                let img = hit.image.clone();
+                (img, Some(hit), true)
+            }
+            PageAcquireOutcome::Ready(ready) => {
+                let img = ready.image.clone();
+                (img, Some(ready), false)
+            }
+            PageAcquireOutcome::Pending => {
+                let fb_spec = self.fb_spec();
+                let (cw, ch) = upright_canvas_size(fb_spec);
+                let mut canvas = synthetic_manga_gray8(cw, ch, page_index);
+                let _ = apply_spatial_dither(
+                    &mut canvas,
+                    cw as usize,
+                    ch as usize,
+                    self.dither.to_imaging(),
+                );
+                let fallback = pack_upright_buffer_to_fb(
+                    &canvas,
+                    cw,
+                    ch,
+                    cw,
+                    ch,
+                    fb_spec,
+                    self.dark_mode,
+                    next_image_generation(),
+                );
+                (fallback, None, false)
+            }
+        }
     }
 
     /// Render a zoomed/panned view of `prepared` directly into native physical
@@ -1349,6 +1422,63 @@ impl MangaImagePipeline {
         self.render_vertical_strip_window(page_index, off_y, total_pages)
     }
 
+    /// Bounded non-blocking double-spread composition. Returns `None` when one or
+    /// both spread halves are still decoding/downloading within `wait_budget`.
+    pub fn try_render_double_spread(
+        &mut self,
+        spread: SpreadPair,
+        total_pages: usize,
+        wait_budget: Duration,
+    ) -> Option<GrayImageRef> {
+        match spread {
+            SpreadPair::Single(page_idx) => {
+                match self.try_acquire_page(page_idx, total_pages, wait_budget) {
+                    PageAcquireOutcome::WarmHit(p) | PageAcquireOutcome::Ready(p) => {
+                        Some(p.image.clone())
+                    }
+                    PageAcquireOutcome::Pending => None,
+                }
+            }
+            SpreadPair::Pair {
+                left,
+                right,
+                primary,
+            } => {
+                let started = Instant::now();
+                let partner = if primary == right { left } else { right };
+                let primary_p = match self.try_acquire_page(primary, total_pages, wait_budget) {
+                    PageAcquireOutcome::WarmHit(p) | PageAcquireOutcome::Ready(p) => Some(p),
+                    PageAcquireOutcome::Pending => None,
+                };
+                let remaining = wait_budget.saturating_sub(started.elapsed());
+                let partner_p = match self.try_acquire_page(partner, total_pages, remaining) {
+                    PageAcquireOutcome::WarmHit(p) | PageAcquireOutcome::Ready(p) => Some(p),
+                    PageAcquireOutcome::Pending => None,
+                };
+                let is_rtl = primary == right && left != right;
+                let (first_opt, second_opt) = (primary_p, partner_p);
+                if let (Some(p1), Some(p2)) = (first_opt.as_ref(), second_opt.as_ref()) {
+                    if let (Some(g1), Some(g2)) =
+                        (p1.canonical_gray.as_deref(), p2.canonical_gray.as_deref())
+                        && let Some(img) = render_double_spread_to_fb(
+                            spread,
+                            (g1, p1.display_width, p1.display_height),
+                            Some((g2, p2.display_width, p2.display_height)),
+                            is_rtl,
+                            self.fb_spec(),
+                            self.render_options(),
+                            next_image_generation(),
+                        )
+                    {
+                        return Some(img);
+                    }
+                    return Some(p1.image.clone());
+                }
+                None
+            }
+        }
+    }
+
     /// Composite a `SpreadPair` (side-by-side portrait pages or solo wide spread)
     /// into a single pre-encoded physical scanout buffer via
     /// `kindle_comic_kit::render_double_spread_to_fb`.
@@ -1357,39 +1487,10 @@ impl MangaImagePipeline {
         spread: SpreadPair,
         total_pages: usize,
     ) -> GrayImageRef {
-        match spread {
-            SpreadPair::Single(page_idx) => self.acquire_page(page_idx, total_pages).0,
-            SpreadPair::Pair {
-                left,
-                right,
-                primary,
-            } => {
-                let (_, left_p, _) = self.acquire_page(left, total_pages);
-                let (_, right_p, _) = self.acquire_page(right, total_pages);
-                let is_rtl = primary == right && left != right;
-                let (first_opt, second_opt) = if is_rtl {
-                    (right_p, left_p)
-                } else {
-                    (left_p, right_p)
-                };
-                if let (Some(p1), Some(p2)) = (first_opt.as_ref(), second_opt.as_ref())
-                    && let (Some(g1), Some(g2)) =
-                        (p1.canonical_gray.as_deref(), p2.canonical_gray.as_deref())
-                    && let Some(img) = render_double_spread_to_fb(
-                        spread,
-                        (g1, p1.display_width, p1.display_height),
-                        Some((g2, p2.display_width, p2.display_height)),
-                        is_rtl,
-                        self.fb_spec(),
-                        self.render_options(),
-                        next_image_generation(),
-                    )
-                {
-                    return img;
-                }
-                self.acquire_page(primary, total_pages).0
-            }
+        if let Some(img) = self.try_render_double_spread(spread, total_pages, SYNC_PAGE_WAIT) {
+            return img;
         }
+        self.acquire_page(spread.primary_page(), total_pages).0
     }
 
     /// Split a wide landscape spread into two portrait viewport halves in RTL or

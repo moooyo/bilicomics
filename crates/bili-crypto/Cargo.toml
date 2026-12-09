@@ -1,0 +1,10 @@
+[package]
+name = "bili-crypto"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Constant-time ring-backed and audited pure-Rust P-256, AES-192/256, and AES-256-GCM primitives for BiliComics"
+publish = false
+
+[dependencies]
+ring = "0.17"

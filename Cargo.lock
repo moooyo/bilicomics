@@ -60,11 +60,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "bili-crypto"
+version = "0.1.0"
+dependencies = [
+ "ring",
+]
+
+[[package]]
 name = "bilicomics"
 version = "0.1.25"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bili-crypto",
  "cc",
  "chrono",
  "crc32fast",
@@ -745,12 +753,14 @@ dependencies = [
 name = "kindle-bench"
 version = "0.1.0"
 dependencies = [
+ "image-webp",
  "kindle-fonts",
  "kindle-hot-pages",
  "kindle-hw",
  "kindle-imaging",
  "kindle-local-import",
  "kindle-text-layout",
+ "png",
 ]
 
 [[package]]
@@ -829,6 +839,8 @@ version = "0.1.0"
 dependencies = [
  "image-webp",
  "png",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

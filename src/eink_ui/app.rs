@@ -33,8 +33,8 @@ use kindle_reader_kit::{
 use crate::domain::{Comic, EpisodeAccess};
 use crate::eink_ui::backend_worker::{BackendCommand, BackendEvent, BackendWorkerHandle};
 use crate::eink_ui::imaging::{
-    ComicImageOptions, MangaImagePipeline, next_image_generation, render_qr_image,
-    synthetic_manga_page,
+    ComicImageOptions, INTERACTIVE_PAGE_WAIT, MangaImagePipeline, PageAcquireOutcome,
+    SYNC_PAGE_WAIT, next_image_generation, render_qr_image, synthetic_manga_page,
 };
 use crate::eink_ui::state::{
     AppConfig, CoreState, ExploreTab, ReaderOverlay, ReaderSession, Screen, ShelfFilter, ShelfSort,
@@ -46,6 +46,9 @@ use crate::reader::{FitMode, PageDirection, SpatialDither};
 use crate::store::DownloadStatus;
 
 const TOAST_TIMER_ID: u64 = 100;
+const PAGE_LOAD_POLL_TIMER_ID: u64 = 101;
+const PAGE_LOAD_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_PENDING_PAGE_POLLS: u16 = 60;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SearchFieldTarget {
@@ -107,6 +110,7 @@ pub enum BiliAction {
     EnterSleepCover,
     ExitSleepCover,
     SyncGeometry(SurfaceGeometry),
+    PollPendingPage,
     Backend(BackendEvent),
     DismissToast,
     Quit,
@@ -137,6 +141,9 @@ pub struct BiliEinkApp {
     pub current_scene: Option<PageScene>,
     pub current_prepared: Option<Arc<PreparedComicPage>>,
     pub last_turn_was_warm: bool,
+    pub async_page_loading: bool,
+    pub pending_reader_page: Option<(String, usize)>,
+    pending_poll_attempts: u16,
     pub reader_chrome_visible: bool,
     pub reader_overlay: ReaderOverlay,
     pub reader_episode_page: usize,
@@ -208,6 +215,9 @@ impl BiliEinkApp {
             current_scene: None,
             current_prepared: None,
             last_turn_was_warm: false,
+            async_page_loading: false,
+            pending_reader_page: None,
+            pending_poll_attempts: 0,
             reader_chrome_visible: false,
             reader_overlay: ReaderOverlay::None,
             reader_episode_page: 1,
@@ -364,6 +374,15 @@ impl BiliEinkApp {
         if let Some(scene) = &self.current_scene {
             return scene.clone();
         }
+        if self.pending_reader_page.is_some() {
+            let paper = if self.core.prefs.dark_mode {
+                0x00u8
+            } else {
+                0xFFu8
+            };
+            let blank = GrayImageRef::from_vec(vec![paper], 1, 1, 0, SurfaceClass::Binary);
+            return PageScene::FullBleedRaster(blank);
+        }
         let img = self.current_page_image.clone().unwrap_or_else(|| {
             let geom = self.core.surface_geom;
             let seed = self.reader.as_ref().map_or(0, |r| r.page_index);
@@ -389,12 +408,20 @@ impl BiliEinkApp {
 
     /// Attach the live `EventLoopCore` `AppProxy` so the background Tokio actor
     /// can push online QR, catalog, decrypted page, and download updates directly
-    /// into the UI event loop via `WakePipe`.
+    /// into the UI event loop via `WakePipe`, and switch cold page turns onto the
+    /// non-blocking interactive loading path.
     pub fn attach_proxy(&mut self, proxy: AppProxy<BiliAction>) {
+        self.async_page_loading = true;
         self.backend.attach_proxy(proxy);
         if self.backend.is_online_capable() {
             let _ = self.backend.send(BackendCommand::SyncShelf);
         }
+    }
+
+    /// Explicitly toggle non-blocking interactive page loading (enabled
+    /// automatically when an event-loop proxy is attached via [`Self::attach_proxy`]).
+    pub fn set_async_page_loading(&mut self, enabled: bool) {
+        self.async_page_loading = enabled;
     }
 
     fn apply_initial_screen(&mut self, target: Screen) {
@@ -583,6 +610,61 @@ impl BiliEinkApp {
         }
     }
 
+    #[inline]
+    fn page_wait_budget(&self) -> Duration {
+        if self.async_page_loading {
+            INTERACTIVE_PAGE_WAIT
+        } else {
+            SYNC_PAGE_WAIT
+        }
+    }
+
+    fn clear_pending_reader_page(&mut self) {
+        self.pending_reader_page = None;
+        self.pending_poll_attempts = 0;
+    }
+
+    fn mark_current_page_pending(&mut self, episode_id: String, page_index: usize) {
+        let same_target = self
+            .pending_reader_page
+            .as_ref()
+            .is_some_and(|(ep, idx)| ep == &episode_id && *idx == page_index);
+        if !same_target {
+            self.pending_poll_attempts = 0;
+        }
+        self.pending_reader_page = Some((episode_id, page_index));
+        self.current_page_image = None;
+        self.current_scene = None;
+        self.current_prepared = None;
+        self.sync_unified_reader_from_session();
+    }
+
+    fn pending_page_has_active_decode(&self, page_idx: usize) -> bool {
+        if self.reader_ctrl.mode() == ReadingMode::DoubleSpread
+            && let Some(kindle_comic_kit::SpreadPair::Pair { left, right, .. }) =
+                self.reader_ctrl.current_spread()
+        {
+            return self.pipeline.has_page_source(left) && self.pipeline.has_page_source(right);
+        }
+        self.pipeline.has_page_source(page_idx)
+    }
+
+    fn sync_page_load_timer(&self, ctx: &mut AppContext<BiliAction>) {
+        if self.screen == Screen::Reader
+            && let Some((_, page_idx)) = self.pending_reader_page.as_ref()
+            && self.pending_page_has_active_decode(*page_idx)
+            && self.pending_poll_attempts < MAX_PENDING_PAGE_POLLS
+        {
+            ctx.schedule_timer(
+                PAGE_LOAD_POLL_TIMER_ID,
+                PAGE_LOAD_POLL_INTERVAL,
+                BiliAction::PollPendingPage,
+            );
+        } else {
+            ctx.cancel_timer(PAGE_LOAD_POLL_TIMER_ID);
+        }
+    }
+
     fn set_current_raster_page(&mut self, img: GrayImageRef, prepared: Option<Arc<PreparedComicPage>>) {
         self.current_scene = Some(PageScene::FullBleedRaster(img.clone()));
         self.current_page_image = Some(img);
@@ -590,11 +672,18 @@ impl BiliEinkApp {
     }
 
     fn refresh_current_reader_page(&mut self) {
-        let Some(session) = self.reader.as_ref() else {
+        let wait = self.page_wait_budget();
+        self.refresh_current_reader_page_with_wait(wait);
+    }
+
+    fn refresh_current_reader_page_with_wait(&mut self, wait_budget: Duration) {
+        let Some((episode_id, page_idx, total)) = self
+            .reader
+            .as_ref()
+            .map(|s| (s.episode_id.clone(), s.page_index, s.total_pages))
+        else {
             return;
         };
-        let page_idx = session.page_index;
-        let total = session.total_pages;
 
         // Mode-aware rendering backed by `ComicPrefetchPipeline`,
         // `VerticalStripCompositor`, `DoubleSpreadComposer`, and `ComicReaderController`.
@@ -602,9 +691,17 @@ impl BiliEinkApp {
             && let Some(spread) = self.reader_ctrl.current_spread()
         {
             self.last_turn_was_warm = self.pipeline.is_page_warm(page_idx);
-            let img = self.pipeline.render_double_spread(spread, total);
-            self.set_current_raster_page(img, None);
-            self.sync_unified_reader_from_session();
+            if let Some(img) = self
+                .pipeline
+                .try_render_double_spread(spread, total, wait_budget)
+            {
+                self.clear_pending_reader_page();
+                self.set_current_raster_page(img, None);
+                self.sync_unified_reader_from_session();
+            } else {
+                self.last_turn_was_warm = false;
+                self.mark_current_page_pending(episode_id, page_idx);
+            }
             return;
         }
 
@@ -619,14 +716,28 @@ impl BiliEinkApp {
                         .vertical
                         .reset_for_strip(total_strip_h, false);
                 }
+                self.clear_pending_reader_page();
                 self.set_current_raster_page(sliced, None);
                 self.sync_unified_reader_from_session();
                 return;
             }
         }
 
-        let (base_img, prepared, was_warm) = self.pipeline.acquire_page(page_idx, total);
+        let (prepared_arc, was_warm) =
+            match self.pipeline.try_acquire_page(page_idx, total, wait_budget) {
+                PageAcquireOutcome::WarmHit(prep) => (prep, true),
+                PageAcquireOutcome::Ready(prep) => (prep, false),
+                PageAcquireOutcome::Pending => {
+                    self.last_turn_was_warm = false;
+                    self.mark_current_page_pending(episode_id, page_idx);
+                    return;
+                }
+            };
         self.last_turn_was_warm = was_warm;
+        self.clear_pending_reader_page();
+
+        let base_img = prepared_arc.image.clone();
+        let prepared = Some(prepared_arc);
 
         if let Some(prep) = prepared.as_ref() {
             if self.reader_ctrl.mode() == ReadingMode::PanelSplit
@@ -689,8 +800,14 @@ impl BiliEinkApp {
                 }
                 self.toast_message = None;
                 self.refresh_current_reader_page();
+                self.sync_page_load_timer(ctx);
                 self.anchor_dirty = true;
-                ctx.request_refresh(intent);
+                let effective_intent = if self.pending_reader_page.is_some() {
+                    RefreshIntent::FastUi
+                } else {
+                    intent
+                };
+                ctx.request_refresh(effective_intent);
             }
             ComicAction::SpreadChanged { spread, intent, .. } => {
                 let primary = spread.primary_page();
@@ -699,8 +816,14 @@ impl BiliEinkApp {
                 }
                 self.toast_message = None;
                 self.refresh_current_reader_page();
+                self.sync_page_load_timer(ctx);
                 self.anchor_dirty = true;
-                ctx.request_refresh(intent);
+                let effective_intent = if self.pending_reader_page.is_some() {
+                    RefreshIntent::FastUi
+                } else {
+                    intent
+                };
+                ctx.request_refresh(effective_intent);
             }
             ComicAction::VerticalScrolled {
                 page_index, intent, ..
@@ -714,13 +837,20 @@ impl BiliEinkApp {
                         .render_vertical_slice(page_index, &self.reader_ctrl.vertical, total)
                 {
                     self.reader_ctrl.vertical.total_scaled_height = total_strip_h;
+                    self.clear_pending_reader_page();
                     self.set_current_raster_page(sliced, None);
                     self.sync_unified_reader_from_session();
                 } else {
                     self.refresh_current_reader_page();
                 }
+                self.sync_page_load_timer(ctx);
                 self.anchor_dirty = true;
-                ctx.request_refresh(intent);
+                let effective_intent = if self.pending_reader_page.is_some() {
+                    RefreshIntent::FastUi
+                } else {
+                    intent
+                };
+                ctx.request_refresh(effective_intent);
             }
             ComicAction::PanelChanged {
                 panel_box, intent, ..
@@ -743,6 +873,7 @@ impl BiliEinkApp {
                         }
                     } else {
                         self.refresh_current_reader_page();
+                        self.sync_page_load_timer(ctx);
                     }
                 }
                 ctx.request_refresh(intent);
@@ -756,7 +887,13 @@ impl BiliEinkApp {
                 if let Some((cid, idx)) = next_ep {
                     self.flush_reading_progress();
                     self.open_reader_session(&cid, Some(idx));
-                    ctx.request_refresh(RefreshIntent::PageTurn { swipe: None });
+                    self.sync_page_load_timer(ctx);
+                    let intent = if self.pending_reader_page.is_some() {
+                        RefreshIntent::FastUi
+                    } else {
+                        RefreshIntent::PageTurn { swipe: None }
+                    };
+                    ctx.request_refresh(intent);
                 } else {
                     self.show_toast(i18n::text("eink_reader_end_of_ep"), ctx);
                     ctx.request_refresh(RefreshIntent::UiNormal);
@@ -769,7 +906,13 @@ impl BiliEinkApp {
                 if let Some((cid, idx)) = prev_ep {
                     self.flush_reading_progress();
                     self.open_reader_session(&cid, Some(idx));
-                    ctx.request_refresh(RefreshIntent::PageTurn { swipe: None });
+                    self.sync_page_load_timer(ctx);
+                    let intent = if self.pending_reader_page.is_some() {
+                        RefreshIntent::FastUi
+                    } else {
+                        RefreshIntent::PageTurn { swipe: None }
+                    };
+                    ctx.request_refresh(intent);
                 } else {
                     self.show_toast(i18n::text("eink_reader_first_page"), ctx);
                     ctx.request_refresh(RefreshIntent::UiNormal);
@@ -906,6 +1049,7 @@ impl BiliEinkApp {
             match nav {
                 NavigationRequest::ExitReader => {
                     self.flush_reading_progress();
+                    self.clear_pending_reader_page();
                     self.screen = Screen::Detail;
                 }
                 NavigationRequest::LoadChapter {
@@ -948,7 +1092,16 @@ impl BiliEinkApp {
             self.flush_reading_progress();
         }
 
-        ctx.request_refresh(res.refresh_intent);
+        self.sync_page_load_timer(ctx);
+        let effective_intent = if self.screen == Screen::Reader
+            && self.pending_reader_page.is_some()
+            && matches!(res.refresh_intent, RefreshIntent::PageTurn { .. })
+        {
+            RefreshIntent::FastUi
+        } else {
+            res.refresh_intent
+        };
+        ctx.request_refresh(effective_intent);
     }
 
     fn handle_reader_extension(&mut self, ext_id: &str, ctx: &mut AppContext<BiliAction>) {
@@ -1634,6 +1787,35 @@ impl BiliEinkApp {
             return;
         }
 
+        if self.pending_reader_page.is_some() {
+            let t = *ui.theme();
+            let chrome_open = self.unified_reader.chrome_visible()
+                || self.unified_reader.panel.active_tab != ReaderPanelTab::None;
+            let show_card = self.unified_reader.panel.active_tab == ReaderPanelTab::None;
+            ui.zstack(LayoutStyle::fill(), |ui| {
+                if chrome_open {
+                    let scene = self.current_page_scene();
+                    let toc = self.current_reader_toc();
+                    render_reader_view_mapped(
+                        ui,
+                        &self.unified_reader,
+                        &scene,
+                        &toc,
+                        BiliAction::Reader,
+                    );
+                } else {
+                    ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |_| {});
+                }
+                if show_card {
+                    self.render_reader_loading_card(ui);
+                }
+                if let Some(msg) = self.toast_message.as_deref() {
+                    self.render_reader_toast(ui, msg);
+                }
+            });
+            return;
+        }
+
         let scene = self.current_page_scene();
         let toc = self.current_reader_toc();
         if let Some(msg) = self.toast_message.as_deref() {
@@ -1656,6 +1838,54 @@ impl BiliEinkApp {
                 BiliAction::Reader,
             );
         }
+    }
+
+    fn render_reader_loading_card(&self, ui: &mut Ui<'_, BiliAction>) {
+        let t = *ui.theme();
+        let Some(session) = self.reader.as_ref() else {
+            return;
+        };
+        let page_idx = session.page_index;
+        let label = if self.pipeline.has_page_source(page_idx) {
+            i18n::text("read_loading")
+        } else {
+            i18n::text("eink_reader_loading_page")
+        };
+        let progress = format!("{} / {}", page_idx + 1, session.total_pages.max(1));
+        ui.vstack(
+            LayoutStyle::fill()
+                .with_align(Align::Center)
+                .with_justify(Justify::Center)
+                .with_padding(Edges::all(t.margin)),
+            |ui| {
+                ui.panel(
+                    LayoutStyle::default()
+                        .with_padding(Edges::vh(t.gap_md, t.margin))
+                        .with_gap(t.gap_sm)
+                        .with_align(Align::Center),
+                    BoxStyle::bordered(
+                        Some(t.palette.paper),
+                        t.palette.line,
+                        t.control_border,
+                    )
+                    .with_surface_class(SurfaceClass::Binary),
+                    |ui| {
+                        ui.icon(IconId::Book, t.icon_size + 4, t.palette.ink, false);
+                        ui.text(
+                            &label,
+                            TextStyle::new(t.body_size, t.palette.ink)
+                                .with_bold(true)
+                                .with_align(TextAlign::Center),
+                        );
+                        ui.text(
+                            &progress,
+                            TextStyle::new(t.meta_size, t.palette.muted)
+                                .with_align(TextAlign::Center),
+                        );
+                    },
+                );
+            },
+        );
     }
 
     fn render_reader_toast(&self, ui: &mut Ui<'_, BiliAction>, msg: &str) {
@@ -2021,6 +2251,8 @@ impl EinkApp for BiliEinkApp {
             BiliAction::Navigate(target) => {
                 if self.screen == Screen::Reader && target != Screen::Reader {
                     self.flush_reading_progress();
+                    self.clear_pending_reader_page();
+                    ctx.cancel_timer(PAGE_LOAD_POLL_TIMER_ID);
                 }
                 self.sort_popover_open = false;
                 self.toast_message = None;
@@ -2169,7 +2401,13 @@ impl EinkApp for BiliEinkApp {
                 episode_index,
             } => {
                 self.open_reader_session(&comic_id, episode_index);
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                self.sync_page_load_timer(ctx);
+                let intent = if self.pending_reader_page.is_some() {
+                    RefreshIntent::FastUi
+                } else {
+                    RefreshIntent::UiNormal
+                };
+                ctx.request_refresh(intent);
             }
             BiliAction::Reader(reader_action) => {
                 self.apply_reader_action(reader_action, ctx);
@@ -2221,7 +2459,13 @@ impl EinkApp for BiliEinkApp {
                 if let Some(comic_id) = self.reader.as_ref().map(|r| r.comic_id.clone()) {
                     self.open_reader_session(&comic_id, Some(ep_idx));
                 }
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                self.sync_page_load_timer(ctx);
+                let intent = if self.pending_reader_page.is_some() {
+                    RefreshIntent::FastUi
+                } else {
+                    RefreshIntent::UiNormal
+                };
+                ctx.request_refresh(intent);
             }
             BiliAction::ReaderEpisodePage(delta) => {
                 self.reader_episode_page = (self.reader_episode_page as i32 + delta).max(1) as usize;
@@ -2237,6 +2481,7 @@ impl EinkApp for BiliEinkApp {
                 self.reader_ctrl.set_mode(mode);
                 self.core.save_preferences();
                 self.refresh_current_reader_page();
+                self.sync_page_load_timer(ctx);
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             BiliAction::SetPageDirection(dir) => {
@@ -2265,6 +2510,7 @@ impl EinkApp for BiliEinkApp {
                     current,
                 );
                 self.refresh_current_reader_page();
+                self.sync_page_load_timer(ctx);
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             BiliAction::SetSpatialDither(dither) => {
@@ -2281,6 +2527,7 @@ impl EinkApp for BiliEinkApp {
                     current,
                 );
                 self.refresh_current_reader_page();
+                self.sync_page_load_timer(ctx);
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             BiliAction::SetZoom(pct) => {
@@ -2288,6 +2535,7 @@ impl EinkApp for BiliEinkApp {
                 let (cw, ch) = self.core.surface_geom.canvas_size();
                 self.reader_ctrl.zoom_pan.set_zoom(factor, cw, ch);
                 self.refresh_current_reader_page();
+                self.sync_page_load_timer(ctx);
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             BiliAction::SetBrightness(level) => {
@@ -2353,6 +2601,7 @@ impl EinkApp for BiliEinkApp {
                     current,
                 );
                 self.refresh_current_reader_page();
+                self.sync_page_load_timer(ctx);
                 self.core.save_preferences();
                 ctx.request_refresh(RefreshIntent::CleanFlash);
             }
@@ -2436,6 +2685,7 @@ impl EinkApp for BiliEinkApp {
             }
             BiliAction::EnterSleepCover => {
                 self.flush_reading_progress();
+                ctx.cancel_timer(PAGE_LOAD_POLL_TIMER_ID);
                 if self.screen != Screen::Sleep {
                     self.return_screen = self.screen;
                 }
@@ -2446,11 +2696,27 @@ impl EinkApp for BiliEinkApp {
                 if self.screen == Screen::Sleep {
                     self.screen = self.return_screen;
                 }
+                self.sync_page_load_timer(ctx);
                 ctx.request_refresh(RefreshIntent::CleanFlash);
             }
             BiliAction::SyncGeometry(geom) => {
                 self.sync_surface_geometry(geom);
+                self.sync_page_load_timer(ctx);
                 ctx.request_refresh(RefreshIntent::CleanFlash);
+            }
+            BiliAction::PollPendingPage => {
+                if self.screen != Screen::Reader || self.pending_reader_page.is_none() {
+                    ctx.cancel_timer(PAGE_LOAD_POLL_TIMER_ID);
+                    return;
+                }
+                self.refresh_current_reader_page_with_wait(Duration::ZERO);
+                if self.pending_reader_page.is_none() {
+                    ctx.cancel_timer(PAGE_LOAD_POLL_TIMER_ID);
+                    ctx.request_refresh(RefreshIntent::PageTurn { swipe: None });
+                } else {
+                    self.pending_poll_attempts = self.pending_poll_attempts.saturating_add(1);
+                    self.sync_page_load_timer(ctx);
+                }
             }
             BiliAction::Backend(event) => {
                 self.handle_backend_event(event, ctx);
@@ -2463,6 +2729,7 @@ impl EinkApp for BiliEinkApp {
             BiliAction::Quit => {
                 self.flush_reading_progress();
                 ctx.cancel_timer(TOAST_TIMER_ID);
+                ctx.cancel_timer(PAGE_LOAD_POLL_TIMER_ID);
                 ctx.quit();
             }
             BiliAction::Noop => {}
@@ -2676,7 +2943,10 @@ impl BiliEinkApp {
                 }
                 if needs_refresh {
                     self.refresh_current_reader_page();
-                    ctx.request_refresh(RefreshIntent::PageTurn { swipe: None });
+                    self.sync_page_load_timer(ctx);
+                    if self.pending_reader_page.is_none() {
+                        ctx.request_refresh(RefreshIntent::PageTurn { swipe: None });
+                    }
                 }
             }
             BackendEvent::CoverDownloaded { comic_id, path } => {
