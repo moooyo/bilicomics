@@ -144,6 +144,7 @@ pub struct BiliEinkApp {
     pub qr_image: Option<GrayImageRef>,
     pub anchor_dirty: bool,
     pub toast_message: Option<String>,
+    pub covers_warmed: bool,
 }
 
 impl Drop for BiliEinkApp {
@@ -214,10 +215,14 @@ impl BiliEinkApp {
             qr_image: None,
             anchor_dirty: false,
             toast_message: None,
+            covers_warmed: initial_screen != Screen::Shelf,
         };
 
-        // On Frame #1 only check bounded CoverThumbStore cache without blocking on PNG decode.
-        app.prewarm_cached_shelf_covers();
+        // Defer shelf cover disk I/O until WarmVisibleCovers (16 ms after Frame #1)
+        // so Frame #1 paints the shelf immediately without blocking on eMMC reads.
+        if initial_screen != Screen::Shelf {
+            app.prewarm_cached_shelf_covers();
+        }
         app.apply_initial_screen(initial_screen);
         app
     }
@@ -489,6 +494,7 @@ impl BiliEinkApp {
     }
 
     pub fn prewarm_shelf_covers(&mut self) -> usize {
+        self.covers_warmed = true;
         let before = self.pipeline.cached_cover_count();
         let ids: Vec<String> = self
             .core
@@ -506,10 +512,14 @@ impl BiliEinkApp {
     }
 
     fn cover_for(&self, comic_id: &str) -> Option<GrayImageRef> {
+        if !self.covers_warmed {
+            return None;
+        }
         self.pipeline.get_cover(comic_id)
     }
 
     fn ensure_cover_loaded(&mut self, comic_id: &str) {
+        self.covers_warmed = true;
         if self.pipeline.get_cover(comic_id).is_some() {
             return;
         }
@@ -519,6 +529,7 @@ impl BiliEinkApp {
     }
 
     pub fn open_reader_session(&mut self, comic_id: &str, episode_index: Option<usize>) {
+        self.core.finish_deferred_startup();
         if let Some(session) = self.core.build_reader_session(comic_id, episode_index) {
             self.selected_comic_id = Some(comic_id.to_owned());
             let (cw, ch) = self.core.surface_geom.canvas_size();
@@ -2014,6 +2025,9 @@ impl EinkApp for BiliEinkApp {
                 self.sort_popover_open = false;
                 self.toast_message = None;
                 self.screen = target;
+                if matches!(target, Screen::Downloads | Screen::Account | Screen::Detail) {
+                    self.core.finish_deferred_startup();
+                }
                 if target == Screen::Account {
                     self.ensure_qr_ready();
                     if self.backend.is_online_capable() && self.core.signed_in {
@@ -2105,6 +2119,7 @@ impl EinkApp for BiliEinkApp {
                 ctx.request_refresh(refresh);
             }
             BiliAction::OpenDetail(comic_id) => {
+                self.core.finish_deferred_startup();
                 self.sort_popover_open = false;
                 self.ime.close();
                 self.search_input.set_focused(false);
@@ -2411,6 +2426,7 @@ impl EinkApp for BiliEinkApp {
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             BiliAction::WarmVisibleCovers => {
+                self.core.finish_deferred_startup();
                 if self.prewarm_shelf_covers() > 0 {
                     ctx.request_refresh(RefreshIntent::UiNormal);
                 }

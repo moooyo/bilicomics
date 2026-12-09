@@ -92,51 +92,6 @@ pub fn load_shared_fonts(
         return (registry, report);
     }
 
-    let primary = SharedAssetStore::default();
-    let fallback_root = data_dir.join("shared-fonts");
-    let fallback = SharedAssetStore::with_min_free_bytes(&fallback_root, 0);
-
-    let had_sans = primary
-        .find_existing_with_min_bytes(
-            FONTS_SUBDIR,
-            DEFAULT_SANS_STEM,
-            "otf",
-            MIN_FULL_CJK_FONT_BYTES,
-        )
-        .ok()
-        .flatten()
-        .is_some()
-        || fallback
-            .find_existing_with_min_bytes(
-                FONTS_SUBDIR,
-                DEFAULT_SANS_STEM,
-                "otf",
-                MIN_FULL_CJK_FONT_BYTES,
-            )
-            .ok()
-            .flatten()
-            .is_some();
-    let had_serif = primary
-        .find_existing_with_min_bytes(
-            FONTS_SUBDIR,
-            DEFAULT_SERIF_STEM,
-            "otf",
-            MIN_FULL_CJK_FONT_BYTES,
-        )
-        .ok()
-        .flatten()
-        .is_some()
-        || fallback
-            .find_existing_with_min_bytes(
-                FONTS_SUBDIR,
-                DEFAULT_SERIF_STEM,
-                "otf",
-                MIN_FULL_CJK_FONT_BYTES,
-            )
-            .ok()
-            .flatten()
-            .is_some();
-
     let bundle = SharedFontBundle::load_from_shared_store_with_startup_fallback(
         data_dir,
         DEFAULT_SANS_STEM,
@@ -149,6 +104,12 @@ pub fn load_shared_fonts(
     } else {
         compute_font_fingerprint(&[bundle.sans_path.as_deref(), bundle.serif_path.as_deref()])
     };
+    let sans_reused = bundle.sans_path.as_ref().is_some_and(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| !n.starts_with(STARTUP_SUBSET_SANS_STEM))
+    });
+    let serif_reused = bundle.serif_path.is_some();
     let report = SharedFontReport {
         store_root: if bundle.sans_path.is_some() {
             bundle.store_root
@@ -158,8 +119,8 @@ pub fn load_shared_fonts(
         sans_path: bundle.sans_path.clone(),
         serif_path: bundle.serif_path.clone(),
         font_fingerprint: fp,
-        sans_reused: had_sans,
-        serif_reused: had_serif,
+        sans_reused,
+        serif_reused,
         using_fallback: bundle.sans_path.is_none(),
     };
     (registry, report)

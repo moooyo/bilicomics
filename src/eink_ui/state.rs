@@ -220,6 +220,7 @@ pub struct CoreState {
     pub qr_status: String,
     pub qr_revision: u64,
     pub surface_geom: SurfaceGeometry,
+    pub deferred_loaded: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -284,6 +285,8 @@ impl CoreState {
             i18n::text("eink_acct_guest")
         };
 
+        let defer_non_shelf = config.initial_screen == Screen::Shelf;
+
         if config.demo {
             let demo_dir = config.data_dir.join("demo");
             let existing_comics = store
@@ -297,7 +300,9 @@ impl CoreState {
                 comics = existing_comics;
                 cover_paths = cached.cover_paths;
                 episode_pages = cached.episode_pages;
-                if let Some(st) = store.as_ref() {
+                if !defer_non_shelf
+                    && let Some(st) = store.as_ref()
+                {
                     for comic in &comics {
                         if let Ok(Some(detail)) = st.load_detail(&account_id, &comic.id) {
                             details.insert(comic.id.clone(), detail);
@@ -335,22 +340,32 @@ impl CoreState {
             if let Ok(saved) = st.load_comics(&account_id) {
                 comics = saved;
             }
-            for comic in &comics {
-                if let Ok(Some(detail)) = st.load_detail(&account_id, &comic.id) {
-                    details.insert(comic.id.clone(), detail);
+            if !defer_non_shelf {
+                for comic in &comics {
+                    if let Ok(Some(detail)) = st.load_detail(&account_id, &comic.id) {
+                        details.insert(comic.id.clone(), detail);
+                    }
                 }
             }
         }
 
-        let downloads = store
-            .as_ref()
-            .and_then(|st| st.downloads(&account_id).ok())
-            .unwrap_or_default();
+        let downloads = if defer_non_shelf {
+            Vec::new()
+        } else {
+            store
+                .as_ref()
+                .and_then(|st| st.downloads(&account_id).ok())
+                .unwrap_or_default()
+        };
 
-        let storage_usage_bytes = store
-            .as_ref()
-            .and_then(|st| st.storage_usage(&account_id).ok())
-            .unwrap_or(0);
+        let storage_usage_bytes = if defer_non_shelf {
+            0
+        } else {
+            store
+                .as_ref()
+                .and_then(|st| st.storage_usage(&account_id).ok())
+                .unwrap_or(0)
+        };
 
         let prefs = load_preferences(store.as_ref(), &account_id);
         let caps = LightCapabilities::from_profile(config.hw_profile().name());
@@ -390,16 +405,24 @@ impl CoreState {
             qr_status,
             qr_revision: 1,
             surface_geom,
+            deferred_loaded: !defer_non_shelf,
         };
 
-        if state.config.demo && state.downloads.is_empty() && !state.comics.is_empty() {
-            let first = state.comics[0].clone();
-            let ep = state
-                .details
-                .get(&first.id)
+        if !defer_non_shelf {
+            state.seed_demo_download_if_empty();
+        }
+
+        state
+    }
+
+    fn seed_demo_download_if_empty(&mut self) {
+        if self.config.demo && self.downloads.is_empty() && !self.comics.is_empty() {
+            let first = self.comics[0].clone();
+            let ep = self
+                .detail_for(&first.id)
                 .and_then(|d| d.episodes.first().cloned());
             if let Some(ep) = ep {
-                let total = state
+                let total = self
                     .episode_pages
                     .get(&ep.id)
                     .map_or(8, |p| p.len() as u32);
@@ -423,11 +446,34 @@ impl CoreState {
                     refresh_source: false,
                     terminal_event: None,
                 };
-                state.persist_download(rec);
+                self.persist_download(rec);
             }
         }
+    }
 
-        state
+    /// Complete deferred SQLite reads (per-comic details, downloads, and storage usage)
+    /// after Frame #1 has been presented.
+    pub fn finish_deferred_startup(&mut self) {
+        if self.deferred_loaded {
+            return;
+        }
+        self.deferred_loaded = true;
+        if let Some(st) = self.store.as_ref() {
+            for comic in &self.comics {
+                if !self.details.contains_key(&comic.id)
+                    && let Ok(Some(detail)) = st.load_detail(&self.account_id, &comic.id)
+                {
+                    self.details.insert(comic.id.clone(), detail);
+                }
+            }
+            if let Ok(dl) = st.downloads(&self.account_id) {
+                self.downloads = dl;
+            }
+            if let Ok(usage) = st.storage_usage(&self.account_id) {
+                self.storage_usage_bytes = usage;
+            }
+        }
+        self.seed_demo_download_if_empty();
     }
 
     pub fn save_preferences(&self) {
@@ -756,6 +802,11 @@ impl CoreState {
     pub fn detail_for(&self, comic_id: &str) -> Option<ComicDetail> {
         if let Some(detail) = self.details.get(comic_id) {
             return Some(detail.clone());
+        }
+        if let Some(st) = self.store.as_ref()
+            && let Ok(Some(detail)) = st.load_detail(&self.account_id, comic_id)
+        {
+            return Some(detail);
         }
         let comic = self
             .comics

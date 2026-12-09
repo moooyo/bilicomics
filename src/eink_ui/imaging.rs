@@ -833,7 +833,7 @@ pub struct MangaImagePipeline {
     thumbs: Mutex<CoverThumbStore>,
     thumb_size: (u32, u32),
     decoder: Arc<BiliPageDecoder>,
-    prefetch: ComicPrefetchPipeline,
+    prefetch: Option<ComicPrefetchPipeline>,
     /// Incremental per-page replacements when an online page supersedes an
     /// already-cached placeholder without clearing cached neighbors.
     page_overrides: HashMap<usize, Arc<PreparedComicPage>>,
@@ -886,13 +886,11 @@ impl MangaImagePipeline {
         let thumb_size = if is_scribe { (360, 480) } else { (280, 360) };
         let (cw, ch) = upright_canvas_size(geom.fb_width, geom.fb_height, geom.rotation);
         let decoder = Arc::new(BiliPageDecoder::new(cw, ch, fit, comic_opts));
-        let cfg = Self::build_prefetch_config(geom, dither, dark_mode, comic_opts, is_scribe);
-        let prefetch = ComicPrefetchPipeline::new(Arc::clone(&decoder), cfg);
         Self {
             thumbs: Mutex::new(CoverThumbStore::new(cover_thumb_dir, thumb_cfg)),
             thumb_size,
             decoder,
-            prefetch,
+            prefetch: None,
             page_overrides: HashMap::new(),
             raw_strip_cache: HashMap::new(),
             geom,
@@ -938,6 +936,20 @@ impl MangaImagePipeline {
                 PrefetchPipelineConfig::for_kpw6()
             }
         }
+    }
+
+    fn ensure_prefetch(&mut self) -> &mut ComicPrefetchPipeline {
+        if self.prefetch.is_none() {
+            let cfg = Self::build_prefetch_config(
+                self.geom,
+                self.dither,
+                self.dark_mode,
+                self.comic_opts,
+                self.is_scribe,
+            );
+            self.prefetch = Some(ComicPrefetchPipeline::new(Arc::clone(&self.decoder), cfg));
+        }
+        self.prefetch.as_mut().expect("prefetch initialized")
     }
 
     pub fn thumb_dimensions(&self) -> (u32, u32) {
@@ -1021,8 +1033,9 @@ impl MangaImagePipeline {
             self.fit,
             allow_synthetic_fallback,
         );
-        self.prefetch.clear();
-        self.prefetch.set_current_page(initial_page, total_pages);
+        let prefetch = self.ensure_prefetch();
+        prefetch.clear();
+        prefetch.set_current_page(initial_page, total_pages);
     }
 
     /// Incrementally register a newly downloaded online page file into the active
@@ -1046,7 +1059,12 @@ impl MangaImagePipeline {
         // If `page_index` was previously cached (e.g., as a placeholder), replace
         // ONLY this single page via `page_overrides` rather than clearing `prefetch`
         // and throwing away all warm neighbor pages.
-        if self.prefetch.get_cached(page_index).is_some() {
+        if self
+            .prefetch
+            .as_ref()
+            .and_then(|p| p.get_cached(page_index))
+            .is_some()
+        {
             let cfg = Self::build_prefetch_config(
                 self.geom,
                 self.dither,
@@ -1061,7 +1079,8 @@ impl MangaImagePipeline {
             // Re-target prefetch around `current_page`: already-cached neighbors
             // are preserved (promoted to MRU), and only newly uncached pages
             // (including `page_index` if within the active window) are decoded.
-            self.prefetch.set_current_page(current_page, total_pages);
+            self.ensure_prefetch()
+                .set_current_page(current_page, total_pages);
         }
     }
 
@@ -1118,22 +1137,32 @@ impl MangaImagePipeline {
             snap.fit = fit;
             snap.comic_opts = comic_opts;
         }
-        let cfg = Self::build_prefetch_config(geom, dither, dark_mode, comic_opts, self.is_scribe);
-        self.prefetch.reconfigure(cfg);
-        if let Some((cur, total)) = current_page {
-            self.prefetch.set_current_page(cur, total);
+        if let Some(prefetch) = self.prefetch.as_mut() {
+            let cfg = Self::build_prefetch_config(geom, dither, dark_mode, comic_opts, self.is_scribe);
+            prefetch.reconfigure(cfg);
+            if let Some((cur, total)) = current_page {
+                prefetch.set_current_page(cur, total);
+            }
+        } else if let Some((cur, total)) = current_page {
+            self.ensure_prefetch().set_current_page(cur, total);
         }
     }
 
     /// Update the active prefetch window (`current > +1 > +2 > -1`) on every page turn.
     pub fn notify_current_page(&self, page_index: usize, total_pages: usize) {
-        self.prefetch.set_current_page(page_index, total_pages);
+        if let Some(prefetch) = self.prefetch.as_ref() {
+            prefetch.set_current_page(page_index, total_pages);
+        }
     }
 
     /// Non-blocking cache probe indicating whether `page_index` is already warm.
     pub fn is_page_warm(&self, page_index: usize) -> bool {
         self.page_overrides.contains_key(&page_index)
-            || self.prefetch.get_cached(page_index).is_some()
+            || self
+                .prefetch
+                .as_ref()
+                .and_then(|p| p.get_cached(page_index))
+                .is_some()
     }
 
     /// Retrieve the prepared page (instant RAM hit if prefetched; otherwise waits
@@ -1145,21 +1174,28 @@ impl MangaImagePipeline {
         total_pages: usize,
     ) -> (GrayImageRef, Option<Arc<PreparedComicPage>>, bool) {
         if let Some(hit) = self.page_overrides.get(&page_index).cloned() {
-            self.prefetch.set_current_page(page_index, total_pages);
+            self.ensure_prefetch().set_current_page(page_index, total_pages);
             let img = hit.image.clone();
             return (img, Some(hit), true);
         }
-        if let Some(hit) = self.prefetch.get_cached(page_index) {
-            self.prefetch.set_current_page(page_index, total_pages);
+        if let Some(hit) = self.prefetch.as_ref().and_then(|p| p.get_cached(page_index)) {
+            if let Some(p) = self.prefetch.as_ref() {
+                p.set_current_page(page_index, total_pages);
+            }
             let img = hit.image.clone();
             return (img, Some(hit), true);
         }
-        self.prefetch.set_current_page(page_index, total_pages);
-        if self.decoder.has_source_or_fallback(page_index)
-            && let Some(ready) = self
-                .prefetch
-                .wait_for_page(page_index, Duration::from_secs(3))
-        {
+        let has_source = self.decoder.has_source_or_fallback(page_index);
+        let ready = {
+            let prefetch = self.ensure_prefetch();
+            prefetch.set_current_page(page_index, total_pages);
+            if has_source {
+                prefetch.wait_for_page(page_index, Duration::from_secs(3))
+            } else {
+                None
+            }
+        };
+        if let Some(ready) = ready {
             let img = ready.image.clone();
             return (img, Some(ready), false);
         }
@@ -1524,19 +1560,23 @@ impl MangaImagePipeline {
     pub fn clear_pages(&mut self) {
         self.page_overrides.clear();
         self.raw_strip_cache.clear();
-        self.prefetch.clear();
+        if let Some(prefetch) = self.prefetch.as_ref() {
+            prefetch.clear();
+        }
     }
 
     pub fn clear_all(&mut self) {
         self.page_overrides.clear();
         self.raw_strip_cache.clear();
-        self.prefetch.clear();
+        if let Some(prefetch) = self.prefetch.as_ref() {
+            prefetch.clear();
+        }
         if let Ok(mut thumbs) = self.thumbs.lock() {
             thumbs.clear_ram();
         }
     }
 
     pub fn cached_page_count(&self) -> usize {
-        self.prefetch.cached_page_count()
+        self.prefetch.as_ref().map_or(0, |p| p.cached_page_count())
     }
 }
