@@ -81,7 +81,7 @@ mod tests {
     fn native_framebuffers_do_not_inherit_desktop_design_sizes() {
         for (profile, design, native, scribe) in [
             (DeviceProfile::Paperwhite5, (618, 824), (1236, 1648), false),
-            (DeviceProfile::Paperwhite6, (632, 840), (1272, 1696), false),
+            (DeviceProfile::Paperwhite6, (636, 848), (1272, 1696), false),
             (DeviceProfile::Scribe, (930, 1240), (1860, 2480), true),
             (DeviceProfile::Scribe2025, (990, 1320), (1980, 2640), true),
         ] {

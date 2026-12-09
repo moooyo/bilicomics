@@ -1,4 +1,4 @@
-//! Dual-device KSC (930x1240 / 1860x2480) and KPW6 (632x840 / 1272x1696)
+//! Dual-device KSC (930x1240 / 1860x2480) and KPW6 (636x848 / 1272x1696)
 //! `HeadlessBackend` verification suite for the zero-Slint `bilicomics-eink` UI.
 
 use std::time::{Duration, Instant};
@@ -1007,4 +1007,129 @@ fn unified_kindle_reader_kit_view_comic_controls_and_extension_slots_on_ksc_and_
 
         rt.backend().assert_du_updates_strictly_binary();
     }
+}
+
+#[test]
+fn kpw6_636x848_ergonomics_chrome_dirty_ratio_warmth_modal_and_account_qr() {
+    use kindle_reader_kit::{ReaderAction, ReaderPanelTab};
+
+    let tmp = TempDir::new().unwrap();
+    let mut rt = make_runtime(DeviceProfile::Paperwhite6, tmp.path());
+
+    // 1. KPW6 geometry consistency: ThemeMetrics == SurfaceGeometry.logical_size() == ComicReaderController.
+    let geom = rt.backend().geometry();
+    assert_eq!((rt.theme().logical_width, rt.theme().logical_height), (636, 848));
+    assert_eq!((rt.theme().physical_width, rt.theme().physical_height), (1272, 1696));
+    assert_eq!(geom.logical_size(), (636, 848));
+    assert_eq!(
+        (
+            rt.app().reader_ctrl.vertical.viewport_width,
+            rt.app().reader_ctrl.vertical.viewport_height
+        ),
+        (636, 848)
+    );
+
+    // 2. Shelf sort popover uses modal_barrier so underlying comic cards are blocked while open.
+    let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+    let _ = rt.dispatch(BiliAction::ToggleSortPopover).unwrap();
+    rt.backend().assert_min_touch_targets(rt.arena());
+    assert!(
+        rt.arena()
+            .hit_boxes()
+            .iter()
+            .any(|hb| hb.action == BiliAction::SetShelfSort(ShelfSort::Title)),
+        "sort popover items must be reachable"
+    );
+    // Tap in the lower shelf area outside the popover must dismiss popover (not open a comic).
+    let _ = rt.tap(318, 600).unwrap();
+    assert_eq!(rt.app().screen, Screen::Shelf);
+    assert!(!rt.app().sort_popover_open);
+
+    // 3. Account QR card stacks right-column buttons vertically on 636px KPW6 without crowding.
+    let _ = rt.dispatch(BiliAction::Navigate(Screen::Account)).unwrap();
+    rt.backend().assert_min_touch_targets(rt.arena());
+    let qr_btn = rt
+        .arena()
+        .hit_boxes()
+        .iter()
+        .find(|hb| hb.action == BiliAction::RefreshQr)
+        .expect("RefreshQr button hit box")
+        .touch_rect;
+    let sleep_btn = rt
+        .arena()
+        .hit_boxes()
+        .iter()
+        .find(|hb| hb.action == BiliAction::EnterSleepCover)
+        .expect("EnterSleepCover button hit box")
+        .touch_rect;
+    assert!(
+        sleep_btn.y >= qr_btn.y + qr_btn.h,
+        "KPW6 Account QR buttons must stack vertically without horizontal crowding: qr={qr_btn:?} sleep={sleep_btn:?}"
+    );
+    assert!(qr_btn.x + qr_btn.w <= 636 && sleep_btn.x + sleep_btn.w <= 636);
+
+    // 4. Reader chrome toggle dirty ratio < 0.25 on KPW6.
+    let first_comic = rt.app().core.comics[0].id.clone();
+    let _ = rt
+        .dispatch(BiliAction::OpenReader {
+            comic_id: first_comic,
+            episode_index: Some(0),
+        })
+        .unwrap();
+    let (phys_w, phys_h) = geom.canvas_size();
+    let open_plan = rt.dispatch(BiliAction::ReaderToggleChrome).unwrap();
+    let open_dirty = open_plan.dirty_ratio(phys_w, phys_h);
+    assert!(
+        open_dirty < 0.25,
+        "KPW6 chrome open dirty ratio must be < 0.25, got {open_dirty:.4}"
+    );
+    rt.backend().assert_min_touch_targets(rt.arena());
+
+    // 5. Display tab (via render_reader_view_mapped) exposes Warmth slider on KPW6!
+    let _ = rt
+        .dispatch(BiliAction::Reader(ReaderAction::SelectTab(
+            ReaderPanelTab::Display,
+        )))
+        .unwrap();
+    rt.backend().assert_min_touch_targets(rt.arena());
+    let warmth_hb = rt
+        .arena()
+        .hit_boxes()
+        .iter()
+        .find(|hb| matches!(hb.action, BiliAction::Reader(ReaderAction::SetFrontlightWarmth(_))))
+        .expect("Warmth slider hit boxes must be available on KPW6")
+        .clone();
+    let BiliAction::Reader(ReaderAction::SetFrontlightWarmth(target_warmth)) = warmth_hb.action
+    else {
+        unreachable!();
+    };
+    let _ = rt.dispatch(warmth_hb.action).unwrap();
+    assert_eq!(rt.app().core.prefs.warmth, target_warmth);
+    assert_eq!(
+        rt.app().unified_reader.panel.display.frontlight_warmth,
+        target_warmth
+    );
+
+    // 6. Extensions tab & Lightbox rendered via render_reader_view_mapped satisfy KPW6 targets & DU audit.
+    let _ = rt
+        .dispatch(BiliAction::Reader(ReaderAction::SelectTab(
+            ReaderPanelTab::Extensions,
+        )))
+        .unwrap();
+    rt.backend().assert_min_touch_targets(rt.arena());
+    assert!(
+        rt.arena().hit_boxes().iter().any(|hb| {
+            matches!(hb.action, BiliAction::Reader(ReaderAction::Extension(ref id)) if id == "unlock")
+        }),
+        "unlock extension slot must be present in render_reader_view_mapped Extensions tab"
+    );
+    let _ = rt
+        .dispatch(BiliAction::Reader(ReaderAction::OpenLightbox))
+        .unwrap();
+    rt.backend().assert_min_touch_targets(rt.arena());
+    let _ = rt
+        .dispatch(BiliAction::Reader(ReaderAction::CloseLightbox))
+        .unwrap();
+
+    rt.backend().assert_du_updates_strictly_binary();
 }

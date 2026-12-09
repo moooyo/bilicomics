@@ -1,5 +1,5 @@
 //! Complete zero-Slint `EinkApp` implementation for BiliComics on Kindle Scribe
-//! (KSC, 930x1240 / 1860x2480) and Kindle Paperwhite 6 (KPW6, 632x840 / 1272x1696).
+//! (KSC, 930x1240 / 1860x2480) and Kindle Paperwhite 6 (KPW6, 636x848 / 1272x1696).
 //!
 //! Powered by `kindle-comic-kit` (`ComicReaderController`, `ComicPrefetchPipeline`,
 //! `CoverThumbStore`), `kindle-eink-ui` (`AppContext` live dark mode, frontlight,
@@ -11,23 +11,22 @@ use std::time::{Duration, Instant};
 
 use kindle_comic_kit::{
     ComicAction, ComicReaderController, PreparedComicPage, ReaderTurnIntent, ReadingMode,
-    SpreadOptions,
+    SpreadOptions, VerticalStripState,
 };
 use kindle_eink_ui::{
     AdmissionPolicy, Align, AppContext, AppProxy, BoxStyle, Edges, EinkApp, Gesture, Gray,
     GrayImageRef, IconId, ImageFit, Justify, KeyboardAction, LayoutStyle, NodeId, PopoverItem,
     PressStyle, RefreshIntent, Size, SurfaceClass, SurfaceGeometry, TextAlign, TextInputState,
     TextStyle, Ui, action_button, bottom_nav, cover_card, empty_state, filter_chip, icon_button,
-    page_bar, page_header, popover_menu, reader_toolbar, segmented_control, sleep_screen, slider,
-    tab_strip, text_input, toast, toggle_row, touch_keyboard,
+    page_bar, page_header, popover_menu, reader_toolbar, sleep_screen, tab_strip, text_input,
+    toast, toggle_row, touch_keyboard,
 };
-use kindle_hw::frontlight::FRONTLIGHT_MAX_LEVEL;
 use kindle_hw::refresh_policy::RefreshPreset;
 use kindle_ime::ImeController;
 use kindle_reader_kit::{
-    ComicControlState, ComicDirection, ComicLayoutMode, ControlProfile, ImageLightboxState,
-    NavigationRequest, PageScene, ReaderAction, ReaderController, ReaderExtensionSlot,
-    ReaderPanelTab, SlotPlacement, TocItem, render_reader_view,
+    ComicControlState, ComicDirection, ComicLayoutMode, ControlProfile, NavigationRequest,
+    PageScene, ReaderAction, ReaderController, ReaderExtensionSlot, ReaderPanelTab, SlotPlacement,
+    TocItem, render_reader_view, render_reader_view_mapped,
 };
 
 use crate::domain::{Comic, EpisodeAccess};
@@ -453,6 +452,12 @@ impl BiliEinkApp {
     pub fn sync_surface_geometry(&mut self, geom: SurfaceGeometry) {
         if self.core.surface_geom != geom {
             self.core.surface_geom = geom;
+            let (log_w, log_h) = geom.logical_size();
+            self.reader_ctrl.vertical = VerticalStripState::new(
+                log_w,
+                log_h,
+                self.reader_ctrl.vertical.total_scaled_height,
+            );
             let current = self.reader.as_ref().map(|r| (r.page_index, r.total_pages));
             let opts = self.current_comic_image_options();
             self.pipeline.reconfigure_with_options(
@@ -1152,25 +1157,43 @@ impl BiliEinkApp {
                 let s_recent = i18n::text("eink_sort_recent");
                 let s_name = i18n::text("eink_sort_name");
                 let s_prog = i18n::text("eink_sort_progress");
-                ui.vstack(
-                    LayoutStyle::fill()
-                        .with_padding(Edges::new(t.header_height + 6, t.margin, 0, t.margin))
-                        .with_align(Align::Start),
+                ui.modal_barrier(
+                    LayoutStyle::fill(),
+                    BoxStyle::default(),
+                    Some(BiliAction::ToggleSortPopover),
                     |ui| {
-                        popover_menu(
-                            ui,
-                            Some(&sort_title),
-                            &[
-                                PopoverItem::new(&s_recent, BiliAction::SetShelfSort(ShelfSort::Recent))
-                                    .with_checked(self.shelf_sort == ShelfSort::Recent),
-                                PopoverItem::new(&s_name, BiliAction::SetShelfSort(ShelfSort::Title))
-                                    .with_checked(self.shelf_sort == ShelfSort::Title),
-                                PopoverItem::new(
-                                    &s_prog,
-                                    BiliAction::SetShelfSort(ShelfSort::Progress),
-                                )
-                                .with_checked(self.shelf_sort == ShelfSort::Progress),
-                            ],
+                        ui.vstack(
+                            LayoutStyle::fill()
+                                .with_padding(Edges::new(
+                                    t.header_height + 6,
+                                    t.margin,
+                                    0,
+                                    t.margin,
+                                ))
+                                .with_align(Align::Start),
+                            |ui| {
+                                popover_menu(
+                                    ui,
+                                    Some(&sort_title),
+                                    &[
+                                        PopoverItem::new(
+                                            &s_recent,
+                                            BiliAction::SetShelfSort(ShelfSort::Recent),
+                                        )
+                                        .with_checked(self.shelf_sort == ShelfSort::Recent),
+                                        PopoverItem::new(
+                                            &s_name,
+                                            BiliAction::SetShelfSort(ShelfSort::Title),
+                                        )
+                                        .with_checked(self.shelf_sort == ShelfSort::Title),
+                                        PopoverItem::new(
+                                            &s_prog,
+                                            BiliAction::SetShelfSort(ShelfSort::Progress),
+                                        )
+                                        .with_checked(self.shelf_sort == ShelfSort::Progress),
+                                    ],
+                                );
+                            },
                         );
                     },
                 );
@@ -1594,15 +1617,14 @@ impl BiliEinkApp {
     }
 
     fn render_reader(&self, ui: &mut Ui<'_, BiliAction>) {
-        let t = *ui.theme();
         let Some(session) = self.reader.as_ref() else {
             self.render_shelf(ui);
             return;
         };
 
         let scene = self.current_page_scene();
-        let page_img = match scene {
-            PageScene::FullBleedRaster(img) => img,
+        let page_img = match &scene {
+            PageScene::FullBleedRaster(img) => img.clone(),
             PageScene::Composite(_) => {
                 let geom = self.core.surface_geom;
                 synthetic_manga_page(
@@ -1616,7 +1638,7 @@ impl BiliEinkApp {
             }
         };
 
-        // Direct scanout fast path: when chrome, lightbox, and toast are hidden,
+        // 1. Direct scanout fast path: when chrome, lightbox, and toast are hidden,
         // emit ONLY a single full-bleed `DrawImage` command so `EinkRuntime` hits
         // Wave 2B's `detect_direct_scanout_image` / `present_direct_scanout`.
         if !self.unified_reader.chrome_visible()
@@ -1629,32 +1651,58 @@ impl BiliEinkApp {
             return;
         }
 
-        let toc = self.current_reader_toc();
+        // 2. Delegate active control-panel tabs and the 2x physical-resolution
+        // ImageLightbox directly to the shared `kindle_reader_kit::render_reader_view_mapped`
+        // component (preserving localized unlock/download extension slots and
+        // KPW6 + KSC Warmth slider support).
+        if self.unified_reader.lightbox().is_some()
+            || (self.unified_reader.chrome_visible()
+                && self.unified_reader.panel.active_tab != ReaderPanelTab::None)
+        {
+            let toc = self.current_reader_toc();
+            ui.zstack(LayoutStyle::fill(), |ui| {
+                render_reader_view_mapped(
+                    ui,
+                    &self.unified_reader,
+                    &scene,
+                    &toc,
+                    BiliAction::Reader,
+                );
+                if let Some(msg) = self.toast_message.as_deref() {
+                    self.render_reader_toast(ui, msg);
+                }
+            });
+            return;
+        }
+
+        // 3. Lightweight chrome-bar-only / toast overlay directly over the raw
+        // `DrawImage` so clean <-> chrome toggle keeps dirty ratio strictly < 25%
+        // on both KSC and KPW6 while leaving center manga pixels untouched.
         ui.zstack(LayoutStyle::fill(), |ui| {
             ui.image(page_img, ImageFit::Stretch, LayoutStyle::fill());
 
-            if let Some(lb) = self.unified_reader.lightbox() {
-                self.render_reader_lightbox(ui, lb);
-                return;
-            }
-
             if self.unified_reader.chrome_visible() {
-                self.render_unified_reader_chrome(ui, session, &toc);
+                self.render_reader_chrome_bars(ui, session);
             }
 
             if let Some(msg) = self.toast_message.as_deref() {
-                ui.vstack(
-                    LayoutStyle::fill()
-                        .with_padding(Edges::all(t.margin))
-                        .with_align(Align::Center)
-                        .with_justify(Justify::End),
-                    |ui| {
-                        let tnode = toast(ui, msg);
-                        ui.on_touch(tnode, BiliAction::DismissToast, PressStyle::None);
-                    },
-                );
+                self.render_reader_toast(ui, msg);
             }
         });
+    }
+
+    fn render_reader_toast(&self, ui: &mut Ui<'_, BiliAction>, msg: &str) {
+        let t = *ui.theme();
+        ui.vstack(
+            LayoutStyle::fill()
+                .with_padding(Edges::all(t.margin))
+                .with_align(Align::Center)
+                .with_justify(Justify::End),
+            |ui| {
+                let tnode = toast(ui, msg);
+                ui.on_touch(tnode, BiliAction::DismissToast, PressStyle::None);
+            },
+        );
     }
 
     fn render_reader_pill(
@@ -1699,101 +1747,7 @@ impl BiliEinkApp {
         }
     }
 
-    fn render_reader_lightbox(&self, ui: &mut Ui<'_, BiliAction>, lb: &ImageLightboxState) {
-        let t = *ui.theme();
-        let zoom_text = format!("{:.0}%", lb.zoom_pan.zoom * 100.0);
-        let default_caption = i18n::text("eink_reader_lightbox_title");
-        let caption = lb.caption.as_deref().unwrap_or(default_caption.as_str());
-        let target_w = t.logical_width.saturating_sub(u32::from(t.margin) * 2).max(64);
-        let target_h = t
-            .logical_height
-            .saturating_sub(u32::from(t.header_height) + u32::from(t.toolbar_height) + 32)
-            .max(64);
-        let view_img = lb.render_image(target_w, target_h);
-
-        ui.modal_barrier(
-            LayoutStyle::fill(),
-            BoxStyle::solid(t.palette.paper),
-            None,
-            |ui| {
-                ui.vstack(LayoutStyle::fill(), |ui| {
-                    ui.panel(
-                        LayoutStyle::fill_width()
-                            .with_height(Size::Fixed(t.header_height))
-                            .with_padding(Edges::vh(0, t.gap_md)),
-                        BoxStyle::bordered(Some(t.palette.paper), t.palette.ink, t.control_border),
-                        |ui| {
-                            ui.hstack(
-                                LayoutStyle::fill()
-                                    .with_align(Align::Center)
-                                    .with_gap(t.gap_sm),
-                                |ui| {
-                                    ui.text_with_layout(
-                                        caption,
-                                        TextStyle::new(t.heading_size, t.palette.ink)
-                                            .with_bold(true)
-                                            .with_max_lines(1),
-                                        LayoutStyle::fill_width(),
-                                    );
-                                    ui.text_with_layout(
-                                        &zoom_text,
-                                        TextStyle::new(t.caption_size, t.palette.secondary)
-                                            .with_bold(true)
-                                            .with_align(TextAlign::Center),
-                                        LayoutStyle::fixed(64, t.touch),
-                                    );
-                                    self.render_reader_pill(
-                                        ui,
-                                        "-",
-                                        t.touch,
-                                        false,
-                                        lb.is_zoomed(),
-                                        Some(BiliAction::Reader(ReaderAction::LightboxZoomStep(-1))),
-                                    );
-                                    self.render_reader_pill(
-                                        ui,
-                                        "1:1",
-                                        t.touch + 12,
-                                        false,
-                                        lb.is_zoomed(),
-                                        Some(BiliAction::Reader(ReaderAction::LightboxResetZoom)),
-                                    );
-                                    self.render_reader_pill(
-                                        ui,
-                                        "+",
-                                        t.touch,
-                                        false,
-                                        lb.zoom_pan.zoom < 2.99,
-                                        Some(BiliAction::Reader(ReaderAction::LightboxZoomStep(1))),
-                                    );
-                                    icon_button(
-                                        ui,
-                                        IconId::Close,
-                                        false,
-                                        BiliAction::Reader(ReaderAction::CloseLightbox),
-                                    );
-                                },
-                            );
-                        },
-                    );
-                    ui.panel(
-                        LayoutStyle::fill().with_padding(Edges::all(t.gap_md)),
-                        BoxStyle::solid(t.palette.paper),
-                        |ui| {
-                            ui.image(view_img, ImageFit::Contain, LayoutStyle::fill());
-                        },
-                    );
-                });
-            },
-        );
-    }
-
-    fn render_unified_reader_chrome(
-        &self,
-        ui: &mut Ui<'_, BiliAction>,
-        session: &ReaderSession,
-        toc: &[TocItem],
-    ) {
+    fn render_reader_chrome_bars(&self, ui: &mut Ui<'_, BiliAction>, session: &ReaderSession) {
         let t = *ui.theme();
         let ctrl = &self.unified_reader;
         let max_top_slots = if t.scribe { 3 } else { 1 };
@@ -1851,7 +1805,7 @@ impl BiliEinkApp {
                                 },
                             );
                             for slot in top_slots {
-                                let chip_w = if t.scribe { 116 } else { 96 };
+                                let chip_w = if t.scribe { 116 } else { 104 };
                                 self.render_reader_pill(
                                     ui,
                                     &slot.label,
@@ -1874,8 +1828,7 @@ impl BiliEinkApp {
                 },
             );
 
-            // Middle flex ZStack: transparent dismiss area (leaves center manga pixels untouched!)
-            // plus docked unified ReaderControlPanel when a tab is active.
+            // Middle flex transparent dismiss area (leaves center manga pixels untouched!).
             ui.zstack(LayoutStyle::fill().with_justify(Justify::End), |ui| {
                 let dismiss = ui.panel(LayoutStyle::fill(), BoxStyle::default(), |_| {});
                 ui.on_touch(
@@ -1883,9 +1836,6 @@ impl BiliEinkApp {
                     BiliAction::Reader(ReaderAction::CloseChrome),
                     PressStyle::None,
                 );
-                if active_tab != ReaderPanelTab::None {
-                    self.render_unified_control_panel(ui, toc);
-                }
             });
 
             // Compact shared bottom toolbar keeping chrome-toggle dirty ratio < 25% on KSC & KPW6.
@@ -1932,469 +1882,6 @@ impl BiliEinkApp {
                 &page_label,
             );
         });
-    }
-
-    fn render_unified_control_panel(&self, ui: &mut Ui<'_, BiliAction>, toc: &[TocItem]) {
-        let t = *ui.theme();
-        let ctrl = &self.unified_reader;
-        ui.panel(
-            LayoutStyle::fill_width()
-                .with_padding(Edges::all(t.gap_md))
-                .with_gap(t.gap_sm),
-            BoxStyle::bordered(Some(t.palette.paper), t.palette.ink, t.popup_border),
-            |ui| match ctrl.panel.active_tab {
-                ReaderPanelTab::None => {}
-                ReaderPanelTab::Toc => {
-                    let per_page = if t.scribe { 6 } else { 4 };
-                    let total_pages = toc.len().div_ceil(per_page).max(1);
-                    let cur_page = ctrl.panel.toc_page.min(total_pages - 1);
-                    let start = cur_page * per_page;
-                    let end = (start + per_page).min(toc.len());
-                    ui.text(
-                        &format!("{} ({}/{})", i18n::text("read_toc"), cur_page + 1, total_pages),
-                        TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
-                    );
-                    if toc.is_empty() {
-                        let empty_toc = i18n::text("eink_reader_toc_empty");
-                        empty_state(ui, IconId::Toc, &empty_toc, None, None);
-                        return;
-                    }
-                    for item in &toc[start..end] {
-                        let is_current = item.chapter_index == ctrl.chapter_index();
-                        let row = ui.panel(
-                            LayoutStyle::fill_width()
-                                .with_height(Size::Fixed(t.touch))
-                                .with_padding(Edges::vh(0, t.gap_md)),
-                            BoxStyle::bordered(
-                                Some(t.palette.paper),
-                                t.palette.weak_line,
-                                t.rule_width,
-                            ),
-                            |ui| {
-                                ui.hstack(
-                                    LayoutStyle::fill()
-                                        .with_align(Align::Center)
-                                        .with_justify(Justify::SpaceBetween)
-                                        .with_gap(t.gap_sm),
-                                    |ui| {
-                                        ui.text_with_layout(
-                                            &item.title,
-                                            TextStyle::new(t.body_size, t.palette.ink)
-                                                .with_bold(is_current)
-                                                .with_max_lines(1),
-                                            LayoutStyle::fill_width(),
-                                        );
-                                        if let Some(meta) = &item.meta {
-                                            ui.text_with_layout(
-                                                meta,
-                                                TextStyle::new(t.meta_size, t.palette.muted)
-                                                    .with_align(TextAlign::Right)
-                                                    .with_max_lines(1),
-                                                LayoutStyle::fixed(72, t.touch),
-                                            );
-                                        }
-                                        if is_current {
-                                            ui.icon(IconId::Check, t.icon_size, t.palette.ink, true);
-                                        }
-                                    },
-                                );
-                            },
-                        );
-                        ui.on_touch(
-                            row,
-                            BiliAction::Reader(ReaderAction::SelectChapter(item.chapter_index)),
-                            PressStyle::InvertBinary,
-                        );
-                    }
-                    if total_pages > 1 {
-                        let prev_lbl = i18n::text("eink_reader_prev_page_btn");
-                        let next_lbl = i18n::text("eink_reader_next_page_btn");
-                        ui.hstack(
-                            LayoutStyle::fill_width()
-                                .with_justify(Justify::SpaceBetween)
-                                .with_align(Align::Center),
-                            |ui| {
-                                action_button(
-                                    ui,
-                                    &prev_lbl,
-                                    Some(IconId::Prev),
-                                    false,
-                                    cur_page > 0,
-                                    Some(BiliAction::Reader(ReaderAction::TocPageStep(-1))),
-                                );
-                                ui.text(
-                                    &format!("{} / {}", cur_page + 1, total_pages),
-                                    TextStyle::new(t.caption_size, t.palette.secondary),
-                                );
-                                action_button(
-                                    ui,
-                                    &next_lbl,
-                                    Some(IconId::Next),
-                                    false,
-                                    cur_page + 1 < total_pages,
-                                    Some(BiliAction::Reader(ReaderAction::TocPageStep(1))),
-                                );
-                            },
-                        );
-                    }
-                }
-                ReaderPanelTab::Bookmarks => {
-                    let bm_hdr = i18n::text("eink_reader_tab_bookmarks");
-                    ui.text(
-                        &bm_hdr,
-                        TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
-                    );
-                    let bookmarks = ctrl.bookmarks();
-                    if bookmarks.is_empty() {
-                        let empty_t = i18n::text("eink_reader_bm_empty_title");
-                        let empty_h = i18n::text("eink_reader_bm_empty_hint");
-                        let add_lbl = i18n::text("eink_reader_bm_add");
-                        empty_state(
-                            ui,
-                            IconId::Bookmark,
-                            &empty_t,
-                            Some(&empty_h),
-                            Some((&add_lbl, BiliAction::Reader(ReaderAction::ToggleBookmark))),
-                        );
-                        return;
-                    }
-                    let max_rows = if t.scribe { 6 } else { 4 };
-                    for (idx, bm) in bookmarks.iter().take(max_rows).enumerate() {
-                        ui.hstack(
-                            LayoutStyle::fill_width()
-                                .with_height(Size::Fixed(t.touch))
-                                .with_align(Align::Center)
-                                .with_gap(t.gap_sm),
-                            |ui| {
-                                let row = ui.panel(
-                                    LayoutStyle::fill()
-                                        .with_padding(Edges::vh(0, t.gap_md))
-                                        .with_align(Align::Start)
-                                        .with_justify(Justify::Center),
-                                    BoxStyle::bordered(
-                                        Some(t.palette.paper),
-                                        t.palette.weak_line,
-                                        t.rule_width,
-                                    ),
-                                    |ui| {
-                                        ui.text(
-                                            &bm.label,
-                                            TextStyle::new(t.body_size, t.palette.ink)
-                                                .with_max_lines(1),
-                                        );
-                                    },
-                                );
-                                ui.on_touch(
-                                    row,
-                                    BiliAction::Reader(ReaderAction::JumpToBookmark(idx)),
-                                    PressStyle::InvertBinary,
-                                );
-                                icon_button(
-                                    ui,
-                                    IconId::Trash,
-                                    false,
-                                    BiliAction::Reader(ReaderAction::RemoveBookmark(idx)),
-                                );
-                            },
-                        );
-                    }
-                }
-                ReaderPanelTab::Display => {
-                    let d = ctrl.panel.display;
-                    let disp_hdr = i18n::text("eink_reader_display_title");
-                    let bright_lbl = i18n::text("eink_reader_brightness");
-                    let warmth_lbl = i18n::text("eink_reader_warmth");
-                    let hq_lbl = i18n::text("eink_reader_refresh_hq");
-                    let bal_lbl = i18n::text("eink_reader_refresh_bal");
-                    let fast_lbl = i18n::text("eink_reader_refresh_fast");
-                    let full_lbl = i18n::text("eink_reader_full_refresh");
-                    let lb_lbl = i18n::text("eink_reader_open_lightbox");
-                    ui.text(
-                        &disp_hdr,
-                        TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
-                    );
-                    toggle_row(
-                        ui,
-                        &i18n::text("eink_acct_dark_mode"),
-                        None,
-                        d.dark_mode,
-                        BiliAction::Reader(ReaderAction::ToggleDarkMode),
-                    );
-                    slider(
-                        ui,
-                        &bright_lbl,
-                        i32::from(d.frontlight_brightness),
-                        0,
-                        i32::from(FRONTLIGHT_MAX_LEVEL),
-                        2,
-                        Some(&format!("{}/{}", d.frontlight_brightness, FRONTLIGHT_MAX_LEVEL)),
-                        |val| {
-                            BiliAction::Reader(ReaderAction::SetFrontlightBrightness(
-                                val.clamp(0, i32::from(FRONTLIGHT_MAX_LEVEL)) as u8,
-                            ))
-                        },
-                    );
-                    if d.supports_warmth && t.scribe {
-                        slider(
-                            ui,
-                            &warmth_lbl,
-                            i32::from(d.frontlight_warmth),
-                            0,
-                            i32::from(FRONTLIGHT_MAX_LEVEL),
-                            2,
-                            Some(&format!("{}/{}", d.frontlight_warmth, FRONTLIGHT_MAX_LEVEL)),
-                            |val| {
-                                BiliAction::Reader(ReaderAction::SetFrontlightWarmth(
-                                    val.clamp(0, i32::from(FRONTLIGHT_MAX_LEVEL)) as u8,
-                                ))
-                            },
-                        );
-                    }
-                    let refresh_idx = match d.refresh_preset {
-                        RefreshPreset::HighQuality => 0,
-                        RefreshPreset::Normal | RefreshPreset::KindleSwipe => 1,
-                        RefreshPreset::Fast => 2,
-                    };
-                    segmented_control(
-                        ui,
-                        &[
-                            (
-                                &hq_lbl,
-                                BiliAction::Reader(ReaderAction::SetRefreshPreset(
-                                    RefreshPreset::HighQuality,
-                                )),
-                            ),
-                            (
-                                &bal_lbl,
-                                BiliAction::Reader(ReaderAction::SetRefreshPreset(
-                                    RefreshPreset::Normal,
-                                )),
-                            ),
-                            (
-                                &fast_lbl,
-                                BiliAction::Reader(ReaderAction::SetRefreshPreset(
-                                    RefreshPreset::Fast,
-                                )),
-                            ),
-                        ],
-                        refresh_idx,
-                    );
-                    ui.hstack(
-                        LayoutStyle::fill_width()
-                            .with_align(Align::Center)
-                            .with_justify(Justify::SpaceBetween)
-                            .with_gap(t.gap_sm),
-                        |ui| {
-                            action_button(
-                                ui,
-                                &full_lbl,
-                                Some(IconId::Refresh),
-                                false,
-                                true,
-                                Some(BiliAction::Reader(ReaderAction::TriggerFullRefresh)),
-                            );
-                            action_button(
-                                ui,
-                                &lb_lbl,
-                                Some(IconId::Search),
-                                false,
-                                true,
-                                Some(BiliAction::Reader(ReaderAction::OpenLightbox)),
-                            );
-                        },
-                    );
-                }
-                ReaderPanelTab::ModeSettings => {
-                    let ControlProfile::Comic(comic) = &ctrl.panel.profile else {
-                        return;
-                    };
-                    let l_single = i18n::text("eink_reader_layout_single");
-                    let l_spread = i18n::text("eink_reader_layout_spread");
-                    let l_strip = i18n::text("eink_reader_layout_strip");
-                    let l_panel = i18n::text("eink_reader_layout_panel");
-                    let d_rtl = i18n::text("eink_reader_dir_rtl");
-                    let d_ltr = i18n::text("eink_reader_dir_ltr");
-                    let d_vert = i18n::text("eink_reader_dir_vert");
-                    let di_off = i18n::text("eink_reader_dither_off");
-                    let di_bn = i18n::text("eink_reader_dither_bluenoise");
-                    let di_fs = i18n::text("eink_reader_dither_floyd");
-                    let l_contrast = i18n::text("eink_reader_contrast");
-                    let l_crop = i18n::text("eink_reader_smart_crop");
-                    let l_sharpen = i18n::format(
-                        "eink_reader_sharpen",
-                        &[("value", format!("{:.1}", comic.sharpen))],
-                    );
-                    let l_reset = i18n::text("eink_reader_zoom_reset");
-                    ui.text(
-                        &i18n::text("read_settings"),
-                        TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
-                    );
-                    let layout_idx = match comic.layout_mode {
-                        ComicLayoutMode::Single => 0,
-                        ComicLayoutMode::DoubleSpread => 1,
-                        ComicLayoutMode::VerticalStrip => 2,
-                        ComicLayoutMode::PanelSplit => 3,
-                    };
-                    segmented_control(
-                        ui,
-                        &[
-                            (
-                                &l_single,
-                                BiliAction::Reader(ReaderAction::SetComicLayout(
-                                    ComicLayoutMode::Single,
-                                )),
-                            ),
-                            (
-                                &l_spread,
-                                BiliAction::Reader(ReaderAction::SetComicLayout(
-                                    ComicLayoutMode::DoubleSpread,
-                                )),
-                            ),
-                            (
-                                &l_strip,
-                                BiliAction::Reader(ReaderAction::SetComicLayout(
-                                    ComicLayoutMode::VerticalStrip,
-                                )),
-                            ),
-                            (
-                                &l_panel,
-                                BiliAction::Reader(ReaderAction::SetComicLayout(
-                                    ComicLayoutMode::PanelSplit,
-                                )),
-                            ),
-                        ],
-                        layout_idx,
-                    );
-                    let dir_idx = match comic.direction {
-                        ComicDirection::Rtl => 0,
-                        ComicDirection::Ltr => 1,
-                        ComicDirection::Vertical => 2,
-                    };
-                    segmented_control(
-                        ui,
-                        &[
-                            (
-                                &d_rtl,
-                                BiliAction::Reader(ReaderAction::SetComicDirection(
-                                    ComicDirection::Rtl,
-                                )),
-                            ),
-                            (
-                                &d_ltr,
-                                BiliAction::Reader(ReaderAction::SetComicDirection(
-                                    ComicDirection::Ltr,
-                                )),
-                            ),
-                            (
-                                &d_vert,
-                                BiliAction::Reader(ReaderAction::SetComicDirection(
-                                    ComicDirection::Vertical,
-                                )),
-                            ),
-                        ],
-                        dir_idx,
-                    );
-                    let dither_idx = match comic.dither {
-                        kindle_imaging::SpatialDither::Off => 0,
-                        kindle_imaging::SpatialDither::Bayer8 => 1,
-                        kindle_imaging::SpatialDither::BlueNoise => 2,
-                        kindle_imaging::SpatialDither::FloydSteinberg => 3,
-                    };
-                    segmented_control(
-                        ui,
-                        &[
-                            (
-                                &di_off,
-                                BiliAction::Reader(ReaderAction::SetComicDither(
-                                    kindle_imaging::SpatialDither::Off,
-                                )),
-                            ),
-                            (
-                                "Bayer8",
-                                BiliAction::Reader(ReaderAction::SetComicDither(
-                                    kindle_imaging::SpatialDither::Bayer8,
-                                )),
-                            ),
-                            (
-                                &di_bn,
-                                BiliAction::Reader(ReaderAction::SetComicDither(
-                                    kindle_imaging::SpatialDither::BlueNoise,
-                                )),
-                            ),
-                            (
-                                &di_fs,
-                                BiliAction::Reader(ReaderAction::SetComicDither(
-                                    kindle_imaging::SpatialDither::FloydSteinberg,
-                                )),
-                            ),
-                        ],
-                        dither_idx,
-                    );
-                    slider(
-                        ui,
-                        &l_contrast,
-                        comic.contrast,
-                        -60,
-                        60,
-                        10,
-                        Some(&format!("{:+}", comic.contrast)),
-                        |val| BiliAction::Reader(ReaderAction::SetComicContrast(val)),
-                    );
-                    ui.hstack(
-                        LayoutStyle::fill_width()
-                            .with_align(Align::Center)
-                            .with_justify(Justify::SpaceBetween)
-                            .with_gap(t.gap_sm),
-                        |ui| {
-                            filter_chip(
-                                ui,
-                                &l_crop,
-                                comic.smart_crop,
-                                BiliAction::Reader(ReaderAction::ToggleSmartCrop),
-                            );
-                            filter_chip(
-                                ui,
-                                &l_sharpen,
-                                comic.sharpen > 0.05,
-                                BiliAction::Reader(ReaderAction::SetComicSharpenPercent(
-                                    if comic.sharpen > 0.05 { 0 } else { 80 },
-                                )),
-                            );
-                            action_button(
-                                ui,
-                                &l_reset,
-                                None,
-                                false,
-                                true,
-                                Some(BiliAction::Reader(ReaderAction::ResetComicZoom)),
-                            );
-                        },
-                    );
-                }
-                ReaderPanelTab::Extensions => {
-                    let ext_hdr = i18n::text("eink_reader_ext_title");
-                    ui.text(
-                        &ext_hdr,
-                        TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
-                    );
-                    if let Some(wallet) = self.core.wallet_summary.as_deref() {
-                        ui.text(
-                            wallet,
-                            TextStyle::new(t.meta_size, t.palette.muted).with_max_lines(1),
-                        );
-                    }
-                    for slot in &ctrl.panel.extensions {
-                        toggle_row(
-                            ui,
-                            &slot.label,
-                            None,
-                            slot.active,
-                            BiliAction::Reader(ReaderAction::Extension(slot.id.clone())),
-                        );
-                    }
-                }
-            },
-        );
     }
 
     fn render_downloads(&self, ui: &mut Ui<'_, BiliAction>) {
@@ -2610,27 +2097,51 @@ impl BiliEinkApp {
                                                 .with_max_lines(2),
                                             LayoutStyle::fill_width(),
                                         );
-                                        ui.hstack(
-                                            LayoutStyle::fill_width().with_gap(t.gap_sm),
-                                            |ui| {
-                                                action_button(
-                                                    ui,
-                                                    &btn_qr,
-                                                    Some(IconId::Refresh),
-                                                    true,
-                                                    true,
-                                                    Some(BiliAction::RefreshQr),
-                                                );
-                                                action_button(
-                                                    ui,
-                                                    &btn_sleep,
-                                                    Some(IconId::Power),
-                                                    false,
-                                                    true,
-                                                    Some(BiliAction::EnterSleepCover),
-                                                );
-                                            },
-                                        );
+                                        if t.scribe {
+                                            ui.hstack(
+                                                LayoutStyle::fill_width().with_gap(t.gap_sm),
+                                                |ui| {
+                                                    action_button(
+                                                        ui,
+                                                        &btn_qr,
+                                                        Some(IconId::Refresh),
+                                                        true,
+                                                        true,
+                                                        Some(BiliAction::RefreshQr),
+                                                    );
+                                                    action_button(
+                                                        ui,
+                                                        &btn_sleep,
+                                                        Some(IconId::Power),
+                                                        false,
+                                                        true,
+                                                        Some(BiliAction::EnterSleepCover),
+                                                    );
+                                                },
+                                            );
+                                        } else {
+                                            ui.vstack(
+                                                LayoutStyle::fill_width().with_gap(t.gap_sm),
+                                                |ui| {
+                                                    action_button(
+                                                        ui,
+                                                        &btn_qr,
+                                                        Some(IconId::Refresh),
+                                                        true,
+                                                        true,
+                                                        Some(BiliAction::RefreshQr),
+                                                    );
+                                                    action_button(
+                                                        ui,
+                                                        &btn_sleep,
+                                                        Some(IconId::Power),
+                                                        false,
+                                                        true,
+                                                        Some(BiliAction::EnterSleepCover),
+                                                    );
+                                                },
+                                            );
+                                        }
                                     });
                                 },
                             );

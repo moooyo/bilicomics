@@ -9,6 +9,7 @@
 //! - `KHOT0001` hot-pages recording via `kindle_hot_pages::record_current_exe` on exit.
 
 use std::env;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -19,19 +20,24 @@ use bilicomics::eink_ui::{
     AppConfig, BiliAction, BiliEinkApp, Screen, load_shared_fonts,
 };
 use bilicomics::platform::DeviceProfile;
+use bilicomics::source::BiliClient;
 use kindle_eink_ui::{
     DisplayBackend, EinkRuntime, HeadlessBackend, PreviewConfig, RefreshIntent, Rotation,
     ThemeMetrics, serve_preview_with_event_loop,
 };
 use kindle_hot_pages::{RecordConfig, record_current_exe};
 use kindle_hw::profile::DeviceProfile as HwProfile;
+use serde::Serialize;
 
 const DEFAULT_PREVIEW_ADDR: &str = "127.0.0.1:7878";
+const DEFAULT_DEBUG_KEYWORD: &str = "\u{6d77}\u{8d3c}";
 
 struct CliArgs {
     kindle: bool,
     demo: bool,
     offline: bool,
+    debug_source: bool,
+    keyword: Option<String>,
     preview_addr: Option<String>,
     screen: Screen,
     device: DeviceProfile,
@@ -48,6 +54,8 @@ impl Default for CliArgs {
             kindle: false,
             demo: false,
             offline: false,
+            debug_source: false,
+            keyword: None,
             preview_addr: None,
             screen: Screen::Shelf,
             device: DeviceProfile::Scribe,
@@ -61,8 +69,16 @@ impl Default for CliArgs {
 }
 
 fn parse_cli_args() -> Result<CliArgs> {
+    parse_cli_args_from(env::args_os().skip(1))
+}
+
+fn parse_cli_args_from<I, T>(raw_args: I) -> Result<CliArgs>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
     let mut args = CliArgs::default();
-    let mut iter = env::args_os().skip(1);
+    let mut iter = raw_args.into_iter().map(Into::into);
     while let Some(raw) = iter.next() {
         let Some(flag) = raw.to_str() else {
             bail!("non-UTF8 command-line argument");
@@ -75,6 +91,14 @@ fn parse_cli_args() -> Result<CliArgs> {
             "--kindle" => args.kindle = true,
             "--demo" => args.demo = true,
             "--offline" => args.offline = true,
+            "--debug-source" => args.debug_source = true,
+            "--keyword" => {
+                let val = iter
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .context("--keyword requires a search query")?;
+                args.keyword = Some(val);
+            }
             "--preview" => args.preview_addr = Some(DEFAULT_PREVIEW_ADDR.to_owned()),
             "--preview-addr" => {
                 let val = iter
@@ -139,6 +163,8 @@ fn print_usage() {
            --preview-addr <ADDR>    Run interactive desktop HTTP preview on custom host:port\n  \
            --demo                   Load isolated bundled demo manga catalog\n  \
            --offline                Read local metadata/cache without network access\n  \
+           --debug-source           Probe live public recommendations + search APIs and print JSON\n  \
+           --keyword <QUERY>        Search keyword for --debug-source (default: {DEFAULT_DEBUG_KEYWORD})\n  \
            --screen <NAME>          Initial screen (shelf|explore|search|detail|reader|downloads|account)\n  \
            --device <PROFILE>       Target profile (scribe|pw6|pw5|scribe2025)\n  \
            --data-dir <DIR>         Data & SQLite directory\n  \
@@ -147,6 +173,101 @@ fn print_usage() {
            --exit-after-ms <MS>     Exit automatically after bounded duration\n  \
            -h, --help               Show this help text"
     );
+}
+
+#[derive(Debug, Serialize)]
+struct DebugSourceSummary {
+    recommendations_count: usize,
+    search_count: usize,
+    first_title: Option<String>,
+    elapsed_ms: u64,
+    ok: bool,
+    error: Option<String>,
+}
+
+fn run_debug_source(data_dir: &Path, keyword: Option<&str>) -> Result<ExitCode> {
+    let started = Instant::now();
+    let query = keyword
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .unwrap_or(DEFAULT_DEBUG_KEYWORD);
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut recommendations_count = 0usize;
+    let mut search_count = 0usize;
+    let mut first_title: Option<String> = None;
+
+    if let Err(err) = std::fs::create_dir_all(data_dir) {
+        errors.push(format!("create_data_dir: {err}"));
+    }
+
+    let summary = if errors.is_empty() {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => match BiliClient::new(None, data_dir) {
+                Ok(client) => {
+                    let (rec_res, search_res) = rt.block_on(async {
+                        let rec = client.recommendations().await;
+                        let srch = client.search(query, 1, 20).await;
+                        (rec, srch)
+                    });
+                    match rec_res {
+                        Ok(comics) => {
+                            recommendations_count = comics.len();
+                            if first_title.is_none() {
+                                first_title = comics.first().map(|c| c.title.clone());
+                            }
+                        }
+                        Err(err) => errors.push(format!("recommendations: {err}")),
+                    }
+                    match search_res {
+                        Ok(comics) => {
+                            search_count = comics.len();
+                            if let Some(title) = comics.first().map(|c| c.title.clone()) {
+                                first_title = Some(title);
+                            }
+                        }
+                        Err(err) => errors.push(format!("search: {err}")),
+                    }
+                }
+                Err(err) => errors.push(format!("client_init: {err}")),
+            },
+            Err(err) => errors.push(format!("tokio_runtime: {err}")),
+        }
+        let ok = errors.is_empty() && (recommendations_count > 0 || search_count > 0);
+        if !ok && errors.is_empty() {
+            errors.push("empty_catalog_response".to_owned());
+        }
+        DebugSourceSummary {
+            recommendations_count,
+            search_count,
+            first_title,
+            elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            ok,
+            error: (!errors.is_empty()).then(|| errors.join("; ")),
+        }
+    } else {
+        DebugSourceSummary {
+            recommendations_count: 0,
+            search_count: 0,
+            first_title: None,
+            elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            ok: false,
+            error: Some(errors.join("; ")),
+        }
+    };
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).context("serialize debug-source summary")?
+    );
+    Ok(if summary.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 fn default_data_dir(demo: bool) -> PathBuf {
@@ -169,7 +290,7 @@ fn record_hot_pages(data_dir: &Path) {
 fn main() -> ExitCode {
     let process_start = Instant::now();
     match run(process_start) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("bilicomics: {err:#}");
             ExitCode::FAILURE
@@ -177,17 +298,22 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(process_start: Instant) -> Result<()> {
+fn run(process_start: Instant) -> Result<ExitCode> {
     let cli = parse_cli_args()?;
     if cli.show_help {
         print_usage();
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let data_dir = cli
         .data_dir
         .clone()
         .unwrap_or_else(|| default_data_dir(cli.demo));
+
+    if cli.debug_source {
+        return run_debug_source(&data_dir, cli.keyword.as_deref());
+    }
+
     let _diag_guard = kindle_diag::init_app_diagnostics(
         &data_dir,
         "bilicomics",
@@ -231,7 +357,7 @@ fn run(process_start: Instant) -> Result<()> {
             }
         })
         .context("run desktop E-ink preview server")?;
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     if cli.kindle {
@@ -243,7 +369,8 @@ fn run(process_start: Instant) -> Result<()> {
             process_start,
         );
         record_hot_pages(&data_dir);
-        return res;
+        res?;
+        return Ok(ExitCode::SUCCESS);
     }
 
     // Headless execution mode (KSC / KPW6 simulator, PNG capture, honest perf benchmark).
@@ -281,7 +408,7 @@ fn run(process_start: Instant) -> Result<()> {
             report.cold_miss_count,
             report.all_non_flashing
         );
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let _ = rt
@@ -299,7 +426,7 @@ fn run(process_start: Instant) -> Result<()> {
     {
         std::thread::sleep(Duration::from_millis(ms.min(5_000)));
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(target_os = "linux")]
@@ -456,4 +583,28 @@ fn run_kindle(
     _process_start: Instant,
 ) -> Result<()> {
     bail!("--kindle requires a Linux Kindle framebuffer target")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_debug_source_cli_flags() {
+        let cli = parse_cli_args_from([
+            "--debug-source",
+            "--keyword",
+            "naruto",
+            "--data-dir",
+            "/tmp/bili-debug",
+        ])
+        .unwrap();
+        assert!(cli.debug_source);
+        assert_eq!(cli.keyword.as_deref(), Some("naruto"));
+        assert_eq!(cli.data_dir, Some(PathBuf::from("/tmp/bili-debug")));
+
+        let cli_default = parse_cli_args_from(["--debug-source"]).unwrap();
+        assert!(cli_default.debug_source);
+        assert!(cli_default.keyword.is_none());
+    }
 }
