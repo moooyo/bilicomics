@@ -1,18 +1,22 @@
 use std::{
     ops::{Deref, DerefMut},
     path::Path,
+    sync::OnceLock,
 };
 
+use kindle_eink_ui::app_runner::load_shared_pinyin_dictionary;
 pub use kindle_ime::{Candidate, Dictionary, InputIntent, InputLanguage};
 
 const DEFAULT_PAGE_SIZE: usize = 6;
 
+static SHARED_DICTIONARY: OnceLock<Dictionary> = OnceLock::new();
+
 pub fn bundled_dictionary() -> &'static Dictionary {
-    Dictionary::shared_global(None)
+    bundled_dictionary_in(None)
 }
 
 pub fn bundled_dictionary_in(data_dir: Option<&Path>) -> &'static Dictionary {
-    Dictionary::shared_global(data_dir)
+    SHARED_DICTIONARY.get_or_init(|| load_shared_pinyin_dictionary(data_dir))
 }
 
 /// BiliComics Pinyin soft-keyboard state backed by `kindle-ime`.

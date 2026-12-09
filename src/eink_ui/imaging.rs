@@ -1,9 +1,8 @@
 //! Zero-copy E-ink manga page, cover thumbnail, webtoon strip, double-spread,
 //! and binary QR imaging pipeline backed directly by `kindle-comic-kit`
-//! (`CoverThumbStore`, `ComicPrefetchPipeline`), `kindle-imaging` (`turbo-jpeg`,
-//! `webp-luma`, `png-luma`, `triangle_q15`, `spatial_dither`,
-//! `VerticalStripCompositor`, `DoubleSpreadComposer`, `preencode_native_gray`),
-//! and `kindle_eink_ui::render_qr_image_gray8`.
+//! (`CoverThumbStore`, `ComicPrefetchPipeline`, `kindle_comic_kit::render`),
+//! `kindle-imaging` (`turbo-jpeg`, `webp-luma`, `png-luma`, `triangle_q15`,
+//! `spatial_dither`), and `kindle_eink_ui::render_qr_image_gray8`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -16,21 +15,23 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use image::{ImageReader, Limits};
 use kindle_comic_kit::{
-    ComicPageDecoder, ComicPrefetchPipeline, CoverThumbConfig, CoverThumbStore, DecodedGrayPage,
-    KPW6_RAM_BUDGET_BYTES, PrefetchPipelineConfig, PreparedComicPage, SCRIBE_RAM_BUDGET_BYTES,
-    SpreadPair, VerticalStripState, ZoomPanState,
+    ComicPageDecoder, ComicPrefetchPipeline, ComicRenderOptions, CoverThumbConfig, CoverThumbStore,
+    DecodedGrayPage, KPW6_RAM_BUDGET_BYTES, PrefetchPipelineConfig, PreparedComicPage,
+    SCRIBE_RAM_BUDGET_BYTES, SpreadPair, VerticalStripState, ZoomPanState,
+    pack_upright_buffer_to_fb, render_double_spread_to_fb, render_panel_box_to_fb,
+    render_vertical_strip_to_fb, render_zoomed_page_to_fb, shared_decode_buffer_pool,
+    split_wide_spread_to_fb, upright_canvas_size,
 };
 use kindle_eink_ui::{
     GrayImageRef, Rotation, SurfaceClass, SurfaceGeometry, render_qr_image_gray8,
 };
 use kindle_hw::epdc::FrameRenderSpec;
 use kindle_imaging::{
-    DoubleSpreadComposer, FitMode as ImagingFitMode, FitOptions, ImageAdmissionLimits,
-    PixelBufferPool, PngDecodeError, SourceRect, SpreadOrder, TurboJpegError,
-    VerticalStripCompositor, WebpDecodeError, apply_contrast_lut_inplace, apply_lut_inplace,
+    FitMode as ImagingFitMode, FitOptions, ImageAdmissionLimits, PngDecodeError, SourceRect,
+    SpreadOrder, TurboJpegError, WebpDecodeError, apply_contrast_lut_inplace, apply_lut_inplace,
     apply_spatial_dither, apply_unsharp_mask_gray8, build_linear_contrast_lut,
     decode_png_direct_luma_with_cancel, decode_turbo_jpeg_gray_with_cancel,
-    decode_webp_direct_luma_pooled, detect_content_crop_box, plan_image_fit, preencode_native_gray,
+    decode_webp_direct_luma_pooled, detect_content_crop_box, plan_image_fit,
     preencode_output_dimensions, resize_gray_triangle_q15,
     resize_gray_triangle_q15_fused_into_canvas, validate_dimensions,
 };
@@ -43,10 +44,28 @@ const MAX_IMAGE_HEIGHT: u32 = 16_384;
 const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RAW_STRIP_CACHE_ENTRIES: usize = 6;
 
-static DECODE_BUFFER_POOL: PixelBufferPool =
-    PixelBufferPool::new(4, 32 * 1024 * 1024, 256 * 1024);
-
 static NEXT_IMAGE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn make_fb_spec(
+    fb_width: u32,
+    fb_height: u32,
+    rotation: Rotation,
+    invert: bool,
+) -> FrameRenderSpec {
+    FrameRenderSpec {
+        width: fb_width.max(1),
+        height: fb_height.max(1),
+        rotation: rotation.degrees(),
+        invert,
+        black_and_white: false,
+    }
+}
+
+#[inline]
+fn geom_fb_spec(geom: SurfaceGeometry) -> FrameRenderSpec {
+    make_fb_spec(geom.fb_width, geom.fb_height, geom.rotation, geom.inverted_gray8)
+}
 
 #[inline]
 pub fn next_image_generation() -> u64 {
@@ -113,7 +132,7 @@ pub fn decode_bytes_to_gray8_with_cancel(
             bytes,
             limits,
             true,
-            Some(&DECODE_BUFFER_POOL),
+            Some(shared_decode_buffer_pool()),
             &is_cancelled,
         ) {
             Ok((w, h, pixels)) => return Ok((pixels, w, h)),
@@ -130,7 +149,7 @@ pub fn decode_bytes_to_gray8_with_cancel(
             limits.max_width as usize,
             limits.max_height as usize,
             limits.max_decoded_bytes,
-            Some(&DECODE_BUFFER_POOL),
+            Some(shared_decode_buffer_pool()),
         ) {
             Ok(Some((w, h, pixels))) => return Ok((pixels, w, h)),
             Ok(None) => {}
@@ -146,7 +165,7 @@ pub fn decode_bytes_to_gray8_with_cancel(
         match decode_png_direct_luma_with_cancel(
             bytes,
             limits,
-            Some(&DECODE_BUFFER_POOL),
+            Some(shared_decode_buffer_pool()),
             &is_cancelled,
         ) {
             Ok((w, h, pixels)) => return Ok((pixels, w, h)),
@@ -217,7 +236,7 @@ pub fn prepare_cover_thumb(
 }
 
 /// Pre-encode an upright canonical Gray8 canvas (`cw x ch`) into exact physical
-/// framebuffer scanout order via `kindle_imaging::preencode_native_gray`.
+/// framebuffer scanout order via `kindle_comic_kit::pack_upright_buffer_to_fb`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_preencoded_canvas(
     upright: &[u8],
@@ -230,41 +249,10 @@ pub fn encode_preencoded_canvas(
     generation: u64,
     class: SurfaceClass,
 ) -> GrayImageRef {
-    encode_preencoded_canvas_with_dark_mode(
-        upright, cw, ch, fb_width, fb_height, rotation, inverted, false, generation, class,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_preencoded_canvas_with_dark_mode(
-    upright: &[u8],
-    cw: u32,
-    ch: u32,
-    fb_width: u32,
-    fb_height: u32,
-    rotation: Rotation,
-    hw_inverted: bool,
-    dark_mode: bool,
-    generation: u64,
-    class: SurfaceClass,
-) -> GrayImageRef {
-    let pixel_invert = hw_inverted ^ dark_mode;
-    let native = preencode_native_gray(
-        upright,
-        cw,
-        ch,
-        rotation.degrees() as u16,
-        pixel_invert,
-        fb_width as usize,
-    );
-    let spec = FrameRenderSpec {
-        width: fb_width,
-        height: fb_height,
-        rotation: rotation.degrees(),
-        invert: hw_inverted,
-        black_and_white: false,
-    };
-    GrayImageRef::from_preencoded(Arc::from(native), spec, generation, class)
+    let spec = make_fb_spec(fb_width, fb_height, rotation, inverted);
+    let mut img = pack_upright_buffer_to_fb(upright, cw, ch, cw, ch, spec, false, generation);
+    img.class = class;
+    img
 }
 
 /// Prepare a full-screen manga page pre-encoded into the exact native physical
@@ -309,28 +297,21 @@ pub fn prepare_manga_page_from_luma(
     dither: SpatialDither,
     generation: u64,
 ) -> Result<GrayImageRef> {
-    let (cw, ch) = upright_canvas_size(fb_width, fb_height, rotation);
+    let spec = make_fb_spec(fb_width, fb_height, rotation, inverted);
+    let (cw, ch) = upright_canvas_size(spec);
     let mut canvas = fit_luma_into_canvas(src, sw, sh, cw, ch, fit)?;
     apply_spatial_dither(&mut canvas, cw as usize, ch as usize, dither.to_imaging())
         .map_err(|e| anyhow::anyhow!("manga page dither failed: {e}"))?;
-    Ok(encode_preencoded_canvas(
+    Ok(pack_upright_buffer_to_fb(
         &canvas,
         cw,
         ch,
-        fb_width,
-        fb_height,
-        rotation,
-        inverted,
+        cw,
+        ch,
+        spec,
+        false,
         generation,
-        SurfaceClass::PhotoRaw,
     ))
-}
-
-fn upright_canvas_size(fb_width: u32, fb_height: u32, rotation: Rotation) -> (u32, u32) {
-    match rotation {
-        Rotation::Deg0 | Rotation::Deg180 => (fb_width.max(1), fb_height.max(1)),
-        Rotation::Deg90 | Rotation::Deg270 => (fb_height.max(1), fb_width.max(1)),
-    }
 }
 
 fn fit_luma_into_canvas(
@@ -429,20 +410,11 @@ pub fn synthetic_manga_page(
     page_seed: usize,
     dither: SpatialDither,
 ) -> GrayImageRef {
-    let (cw, ch) = upright_canvas_size(fb_width, fb_height, rotation);
+    let spec = make_fb_spec(fb_width, fb_height, rotation, inverted);
+    let (cw, ch) = upright_canvas_size(spec);
     let mut canvas = synthetic_manga_gray8(cw, ch, page_seed);
     let _ = apply_spatial_dither(&mut canvas, cw as usize, ch as usize, dither.to_imaging());
-    encode_preencoded_canvas(
-        &canvas,
-        cw,
-        ch,
-        fb_width,
-        fb_height,
-        rotation,
-        inverted,
-        next_image_generation(),
-        SurfaceClass::PhotoRaw,
-    )
+    pack_upright_buffer_to_fb(&canvas, cw, ch, cw, ch, spec, false, next_image_generation())
 }
 
 /// Render a strict 0/255 binary QR code [`GrayImageRef`] via `qrcode` and
@@ -799,46 +771,12 @@ fn prepare_single_page_direct(
         None
     };
 
-    let pixel_invert = cfg.invert_y8 ^ cfg.dark_mode;
-    let (pre_src_w, pre_src_h, pre_src_buf) = if cfg.pad_to_viewport
-        && cfg.viewport_w > 0
-        && cfg.viewport_h > 0
-        && (plan.dst_width != cfg.viewport_w || plan.dst_height != cfg.viewport_h)
-    {
-        let cw = cfg.viewport_w as usize;
-        let ch = cfg.viewport_h as usize;
-        let dw = plan.dst_width as usize;
-        let dh = plan.dst_height as usize;
-        let mut canvas = vec![0xFFu8; cw.checked_mul(ch)?];
-        let ox = cw.saturating_sub(dw) / 2;
-        let oy = ch.saturating_sub(dh) / 2;
-        let copy_w = dw.min(cw.saturating_sub(ox));
-        let copy_h = dh.min(ch.saturating_sub(oy));
-        for row in 0..copy_h {
-            let src_off = row * dw;
-            let dst_off = (oy + row) * cw + ox;
-            canvas[dst_off..dst_off + copy_w]
-                .copy_from_slice(&resized[src_off..src_off + copy_w]);
-        }
-        (cfg.viewport_w, cfg.viewport_h, canvas)
+    let (canvas_w, canvas_h) = if cfg.pad_to_viewport && cfg.viewport_w > 0 && cfg.viewport_h > 0 {
+        (cfg.viewport_w, cfg.viewport_h)
     } else {
-        (plan.dst_width, plan.dst_height, resized)
+        (plan.dst_width, plan.dst_height)
     };
-
-    let (fb_w, fb_h) = preencode_output_dimensions(pre_src_w, pre_src_h, cfg.rotation_deg);
-    let stride = cfg.dst_stride.max(fb_w as usize);
-    let preencoded = preencode_native_gray(
-        &pre_src_buf,
-        pre_src_w,
-        pre_src_h,
-        cfg.rotation_deg,
-        pixel_invert,
-        stride,
-    );
-    if preencoded.is_empty() {
-        return None;
-    }
-
+    let (fb_w, fb_h) = preencode_output_dimensions(canvas_w, canvas_h, cfg.rotation_deg);
     let spec = FrameRenderSpec {
         width: fb_w,
         height: fb_h,
@@ -846,12 +784,19 @@ fn prepare_single_page_direct(
         invert: cfg.invert_y8,
         black_and_white: false,
     };
-    let image = GrayImageRef::from_preencoded(
-        Arc::from(preencoded),
+    let image = pack_upright_buffer_to_fb(
+        &resized,
+        plan.dst_width,
+        plan.dst_height,
+        canvas_w,
+        canvas_h,
         spec,
+        cfg.dark_mode,
         next_image_generation(),
-        SurfaceClass::PhotoRaw,
     );
+    if image.pixels.is_empty() {
+        return None;
+    }
 
     Some(PreparedComicPage {
         page_index,
@@ -923,7 +868,7 @@ impl MangaImagePipeline {
             CoverThumbConfig::for_kpw6()
         };
         let thumb_size = if is_scribe { (360, 480) } else { (280, 360) };
-        let (cw, ch) = upright_canvas_size(geom.fb_width, geom.fb_height, geom.rotation);
+        let (cw, ch) = upright_canvas_size(geom_fb_spec(geom));
         let decoder = Arc::new(BiliPageDecoder::new(cw, ch, fit, comic_opts));
         Self {
             thumbs: Mutex::new(CoverThumbStore::new(cover_thumb_dir, thumb_cfg)),
@@ -943,6 +888,21 @@ impl MangaImagePipeline {
         }
     }
 
+    fn fb_spec(&self) -> FrameRenderSpec {
+        geom_fb_spec(self.geom)
+    }
+
+    fn render_options(&self) -> ComicRenderOptions {
+        ComicRenderOptions {
+            dark_mode: self.dark_mode,
+            contrast: 0,
+            sharpen: 0.0,
+            dither: self.dither.to_imaging(),
+            fit_mode: ImagingFitMode::Contain,
+            spread_gutter_px: 4,
+        }
+    }
+
     fn build_prefetch_config(
         geom: SurfaceGeometry,
         dither: SpatialDither,
@@ -950,7 +910,7 @@ impl MangaImagePipeline {
         comic_opts: ComicImageOptions,
         is_scribe: bool,
     ) -> PrefetchPipelineConfig {
-        let (cw, ch) = upright_canvas_size(geom.fb_width, geom.fb_height, geom.rotation);
+        let (cw, ch) = upright_canvas_size(geom_fb_spec(geom));
         PrefetchPipelineConfig {
             viewport_w: cw,
             viewport_h: ch,
@@ -1055,11 +1015,7 @@ impl MangaImagePipeline {
         initial_page: usize,
         allow_synthetic_fallback: bool,
     ) {
-        let (cw, ch) = upright_canvas_size(
-            self.geom.fb_width,
-            self.geom.fb_height,
-            self.geom.rotation,
-        );
+        let (cw, ch) = upright_canvas_size(self.fb_spec());
         self.active_episode_id = episode_id.to_owned();
         self.active_total_pages = total_pages;
         self.page_overrides.clear();
@@ -1169,7 +1125,7 @@ impl MangaImagePipeline {
         self.comic_opts = comic_opts;
         self.page_overrides.clear();
         self.raw_strip_cache.clear();
-        let (cw, ch) = upright_canvas_size(geom.fb_width, geom.fb_height, geom.rotation);
+        let (cw, ch) = upright_canvas_size(geom_fb_spec(geom));
         if let Ok(mut snap) = self.decoder.snapshot.write() {
             snap.canvas_w = cw;
             snap.canvas_h = ch;
@@ -1238,125 +1194,60 @@ impl MangaImagePipeline {
             let img = ready.image.clone();
             return (img, Some(ready), false);
         }
-        let (cw, ch) = upright_canvas_size(
-            self.geom.fb_width,
-            self.geom.fb_height,
-            self.geom.rotation,
-        );
+        let fb_spec = self.fb_spec();
+        let (cw, ch) = upright_canvas_size(fb_spec);
         let mut canvas = synthetic_manga_gray8(cw, ch, page_index);
         let _ = apply_spatial_dither(&mut canvas, cw as usize, ch as usize, self.dither.to_imaging());
-        let fallback = encode_preencoded_canvas_with_dark_mode(
+        let fallback = pack_upright_buffer_to_fb(
             &canvas,
             cw,
             ch,
-            self.geom.fb_width,
-            self.geom.fb_height,
-            self.geom.rotation,
-            self.geom.inverted_gray8,
+            cw,
+            ch,
+            fb_spec,
             self.dark_mode,
             next_image_generation(),
-            SurfaceClass::PhotoRaw,
         );
         (fallback, None, false)
     }
 
     /// Render a zoomed/panned view of `prepared` directly into native physical
-    /// framebuffer scanout order via `ZoomPanState::rerasterize_for_framebuffer`.
+    /// framebuffer scanout order via `kindle_comic_kit::render_zoomed_page_to_fb`.
     pub fn render_zoomed_page(
         &self,
         prepared: &PreparedComicPage,
         zoom_pan: &ZoomPanState,
     ) -> Option<GrayImageRef> {
         let gray = prepared.canonical_gray.as_deref()?;
-        let (cw, ch) = upright_canvas_size(
-            self.geom.fb_width,
-            self.geom.fb_height,
-            self.geom.rotation,
-        );
-        let pixel_invert = self.geom.inverted_gray8 ^ self.dark_mode;
-        let bytes = zoom_pan
-            .rerasterize_for_framebuffer(
-                gray,
-                prepared.display_width,
-                prepared.display_height,
-                cw,
-                ch,
-                self.dither.to_imaging(),
-                self.geom.rotation.degrees() as u16,
-                pixel_invert,
-                self.geom.fb_width as usize,
-            )
-            .ok()?;
-        let spec = FrameRenderSpec {
-            width: self.geom.fb_width,
-            height: self.geom.fb_height,
-            rotation: self.geom.rotation.degrees(),
-            invert: self.geom.inverted_gray8,
-            black_and_white: false,
-        };
-        Some(GrayImageRef::from_preencoded(
-            Arc::from(bytes),
-            spec,
+        render_zoomed_page_to_fb(
+            gray,
+            prepared.display_width,
+            prepared.display_height,
+            zoom_pan,
+            self.fb_spec(),
+            self.render_options(),
             next_image_generation(),
-            SurfaceClass::PhotoRaw,
-        ))
+        )
     }
 
     /// Render a single manga panel box (`x, y, w, h`) from `prepared` zoomed to
-    /// fill the viewport cleanly for `ReadingMode::PanelSplit`.
+    /// fill the viewport cleanly for `ReadingMode::PanelSplit` via
+    /// `kindle_comic_kit::render_panel_box_to_fb`.
     pub fn render_panel_box(
         &self,
         prepared: &PreparedComicPage,
         panel_box: (u32, u32, u32, u32),
     ) -> Option<GrayImageRef> {
         let gray = prepared.canonical_gray.as_deref()?;
-        let (cw, ch) = upright_canvas_size(
-            self.geom.fb_width,
-            self.geom.fb_height,
-            self.geom.rotation,
-        );
-        let crop = SourceRect {
-            x: panel_box.0.min(prepared.display_width.saturating_sub(1)),
-            y: panel_box.1.min(prepared.display_height.saturating_sub(1)),
-            width: panel_box.2.max(1).min(prepared.display_width),
-            height: panel_box.3.max(1).min(prepared.display_height),
-        };
-        let (dw, dh) = fit_dimensions(crop.width, crop.height, cw, ch, FitMode::Page);
-        let mut canvas = vec![0xFFu8; (cw as usize) * (ch as usize)];
-        let dst_x = ((cw.saturating_sub(dw)) / 2) as usize;
-        let dst_y = ((ch.saturating_sub(dh)) / 2) as usize;
-        let _ = resize_gray_triangle_q15_fused_into_canvas::<()>(
+        render_panel_box_to_fb(
             gray,
             prepared.display_width,
             prepared.display_height,
-            crop,
-            dw,
-            dh,
-            &mut canvas,
-            cw as usize,
-            dst_x,
-            dst_y,
-            None,
-            || Ok(()),
-            &|_row_idx, src_row, dst_row| {
-                dst_row.copy_from_slice(src_row);
-                0
-            },
-        )
-        .ok()?;
-        let _ = apply_spatial_dither(&mut canvas, cw as usize, ch as usize, self.dither.to_imaging());
-        Some(encode_preencoded_canvas_with_dark_mode(
-            &canvas,
-            cw,
-            ch,
-            self.geom.fb_width,
-            self.geom.fb_height,
-            self.geom.rotation,
-            self.geom.inverted_gray8,
-            self.dark_mode,
+            panel_box,
+            self.fb_spec(),
+            self.render_options(),
             next_image_generation(),
-            SurfaceClass::PhotoRaw,
-        ))
+        )
     }
 
     fn load_raw_strip_tile(&mut self, page_index: usize) -> Option<(Arc<[u8]>, u32, u32)> {
@@ -1383,9 +1274,9 @@ impl MangaImagePipeline {
     }
 
     /// Compose an explicit slice of raw Gray8 webtoon strip images via
-    /// [`kindle_imaging::VerticalStripCompositor`], scaling each strip proportionally
-    /// to `viewport_width` (never crushing tall strips into `viewport_height`) and
-    /// slicing seamlessly across adjacent strip boundaries.
+    /// `kindle_comic_kit::render_vertical_strip_to_fb`, scaling each strip
+    /// proportionally to `viewport_width` and slicing seamlessly across adjacent
+    /// strip boundaries.
     ///
     /// Returns `(preencoded_viewport_frame, total_virtual_strip_height)`.
     pub fn compose_vertical_strip_tiles(
@@ -1393,41 +1284,33 @@ impl MangaImagePipeline {
         tiles: &[(Arc<[u8]>, u32, u32)],
         scroll_y: u32,
     ) -> Result<(GrayImageRef, u32)> {
-        let (cw, ch) = upright_canvas_size(
-            self.geom.fb_width,
-            self.geom.fb_height,
-            self.geom.rotation,
-        );
-        let mut comp = VerticalStripCompositor::new(cw).with_background(0xFF);
-        for (pixels, w, h) in tiles {
-            comp.push_image(Arc::clone(pixels), *w, *h)
-                .map_err(|e| anyhow::anyhow!("push vertical strip tile failed: {e}"))?;
-        }
-        let total_height = comp.total_height().max(ch);
-        let max_scroll = total_height.saturating_sub(ch);
-        let clamped_y = scroll_y.min(max_scroll);
-        let mut frame = comp
-            .render_viewport(clamped_y, ch)
-            .map_err(|e| anyhow::anyhow!("render vertical strip viewport failed: {e}"))?;
-        let _ = apply_spatial_dither(&mut frame, cw as usize, ch as usize, self.dither.to_imaging());
-        let img = encode_preencoded_canvas_with_dark_mode(
-            &frame,
-            cw,
-            ch,
-            self.geom.fb_width,
-            self.geom.fb_height,
-            self.geom.rotation,
-            self.geom.inverted_gray8,
-            self.dark_mode,
+        let fb_spec = self.fb_spec();
+        let (cw, ch) = upright_canvas_size(fb_spec);
+        let img = render_vertical_strip_to_fb(
+            tiles,
+            scroll_y,
+            fb_spec,
+            self.render_options(),
             next_image_generation(),
-            SurfaceClass::PhotoRaw,
-        );
+        )
+        .context("render vertical strip viewport failed")?;
+        let total_height = tiles
+            .iter()
+            .filter(|(px, w, h)| {
+                *w > 0 && *h > 0 && px.len() >= (*w as usize).saturating_mul(*h as usize)
+            })
+            .fold(0u32, |acc, (_, w, h)| {
+                let scaled = ((u64::from(*h) * u64::from(cw) + u64::from(*w) / 2) / u64::from(*w))
+                    .max(1) as u32;
+                acc.saturating_add(scaled)
+            })
+            .max(ch);
         Ok((img, total_height))
     }
 
     /// Render a true aspect-preserving vertical webtoon strip window starting at
     /// `page_index` (and seamlessly stitching adjacent strip pages across tile
-    /// seams) using [`kindle_imaging::VerticalStripCompositor`].
+    /// seams) using `kindle_comic_kit::render_vertical_strip_to_fb`.
     ///
     /// Returns `(preencoded_viewport_frame, total_virtual_strip_height)`.
     pub fn render_vertical_strip_window(
@@ -1455,7 +1338,7 @@ impl MangaImagePipeline {
     }
 
     /// Render a vertical slice of a webtoon strip for `ReadingMode::VerticalStrip`
-    /// backed by [`kindle_imaging::VerticalStripCompositor`].
+    /// backed by `kindle_comic_kit::render_vertical_strip_to_fb`.
     pub fn render_vertical_slice(
         &mut self,
         page_index: usize,
@@ -1468,7 +1351,7 @@ impl MangaImagePipeline {
 
     /// Composite a `SpreadPair` (side-by-side portrait pages or solo wide spread)
     /// into a single pre-encoded physical scanout buffer via
-    /// [`kindle_imaging::DoubleSpreadComposer`].
+    /// `kindle_comic_kit::render_double_spread_to_fb`.
     pub fn render_double_spread(
         &mut self,
         spread: SpreadPair,
@@ -1483,64 +1366,34 @@ impl MangaImagePipeline {
             } => {
                 let (_, left_p, _) = self.acquire_page(left, total_pages);
                 let (_, right_p, _) = self.acquire_page(right, total_pages);
-                let (cw, ch) = upright_canvas_size(
-                    self.geom.fb_width,
-                    self.geom.fb_height,
-                    self.geom.rotation,
-                );
                 let is_rtl = primary == right && left != right;
-                let (first_opt, second_opt, order) = if is_rtl {
-                    (right_p, left_p, SpreadOrder::Rtl)
+                let (first_opt, second_opt) = if is_rtl {
+                    (right_p, left_p)
                 } else {
-                    (left_p, right_p, SpreadOrder::Ltr)
+                    (left_p, right_p)
                 };
-                let composer = DoubleSpreadComposer::new(order)
-                    .with_gutter(4)
-                    .with_background(0xFF);
-                let composed = if let (Some(p1), Some(p2)) = (first_opt.as_ref(), second_opt.as_ref())
+                if let (Some(p1), Some(p2)) = (first_opt.as_ref(), second_opt.as_ref())
                     && let (Some(g1), Some(g2)) =
                         (p1.canonical_gray.as_deref(), p2.canonical_gray.as_deref())
+                    && let Some(img) = render_double_spread_to_fb(
+                        spread,
+                        (g1, p1.display_width, p1.display_height),
+                        Some((g2, p2.display_width, p2.display_height)),
+                        is_rtl,
+                        self.fb_spec(),
+                        self.render_options(),
+                        next_image_generation(),
+                    )
                 {
-                    composer
-                        .compose_pair(
-                            (g1, p1.display_width, p1.display_height),
-                            (g2, p2.display_width, p2.display_height),
-                            cw,
-                            ch,
-                        )
-                        .ok()
-                } else {
-                    None
-                };
-
-                let mut canvas = match composed {
-                    Some(c) => c.pixels,
-                    None => return self.acquire_page(primary, total_pages).0,
-                };
-                let _ = apply_spatial_dither(
-                    &mut canvas,
-                    cw as usize,
-                    ch as usize,
-                    self.dither.to_imaging(),
-                );
-                encode_preencoded_canvas_with_dark_mode(
-                    &canvas,
-                    cw,
-                    ch,
-                    self.geom.fb_width,
-                    self.geom.fb_height,
-                    self.geom.rotation,
-                    self.geom.inverted_gray8,
-                    self.dark_mode,
-                    next_image_generation(),
-                    SurfaceClass::PhotoRaw,
-                )
+                    return img;
+                }
+                self.acquire_page(primary, total_pages).0
             }
         }
     }
 
     /// Split a wide landscape spread into two portrait viewport halves in RTL or
-    /// LTR reading order via [`kindle_imaging::DoubleSpreadComposer::split_wide_spread`].
+    /// LTR reading order via `kindle_comic_kit::split_wide_spread_to_fb`.
     pub fn split_wide_spread_halves(
         &self,
         spread_gray: &[u8],
@@ -1548,51 +1401,29 @@ impl MangaImagePipeline {
         sh: u32,
         order: SpreadOrder,
     ) -> Result<[GrayImageRef; 2]> {
-        let (cw, ch) = upright_canvas_size(
-            self.geom.fb_width,
-            self.geom.fb_height,
-            self.geom.rotation,
-        );
-        let composer = DoubleSpreadComposer::new(order).with_background(0xFF);
-        let [mut first, mut second] = composer
-            .split_wide_spread(spread_gray, sw, sh, cw, ch)
-            .map_err(|e| anyhow::anyhow!("split wide spread failed: {e}"))?;
-        let _ = apply_spatial_dither(
-            &mut first.pixels,
-            cw as usize,
-            ch as usize,
-            self.dither.to_imaging(),
-        );
-        let _ = apply_spatial_dither(
-            &mut second.pixels,
-            cw as usize,
-            ch as usize,
-            self.dither.to_imaging(),
-        );
-        let img0 = encode_preencoded_canvas_with_dark_mode(
-            &first.pixels,
-            cw,
-            ch,
-            self.geom.fb_width,
-            self.geom.fb_height,
-            self.geom.rotation,
-            self.geom.inverted_gray8,
-            self.dark_mode,
+        let rtl = matches!(order, SpreadOrder::Rtl);
+        let fb_spec = self.fb_spec();
+        let opts = self.render_options();
+        let img0 = split_wide_spread_to_fb(
+            spread_gray,
+            sw,
+            sh,
+            rtl,
+            fb_spec,
+            opts,
             next_image_generation(),
-            SurfaceClass::PhotoRaw,
-        );
-        let img1 = encode_preencoded_canvas_with_dark_mode(
-            &second.pixels,
-            cw,
-            ch,
-            self.geom.fb_width,
-            self.geom.fb_height,
-            self.geom.rotation,
-            self.geom.inverted_gray8,
-            self.dark_mode,
+        )
+        .context("split wide spread first half failed")?;
+        let img1 = split_wide_spread_to_fb(
+            spread_gray,
+            sw,
+            sh,
+            !rtl,
+            fb_spec,
+            opts,
             next_image_generation(),
-            SurfaceClass::PhotoRaw,
-        );
+        )
+        .context("split wide spread second half failed")?;
         Ok([img0, img1])
     }
 

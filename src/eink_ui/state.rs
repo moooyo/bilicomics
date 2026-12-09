@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kindle_comic_kit::ReadingMode as ComicReadingMode;
+use kindle_eink_ui::app_runner::resolve_frontlight_capabilities;
 use kindle_eink_ui::{FrontlightControl, SurfaceGeometry};
-use kindle_hw::frontlight::LightCapabilities;
 use kindle_hw::profile::DeviceProfile as HwProfile;
 use kindle_hw::refresh_policy::{RefreshPolicyConfig, RefreshPreset};
 use serde::{Deserialize, Serialize};
@@ -391,12 +391,8 @@ impl CoreState {
         };
 
         let prefs = load_preferences(store.as_ref(), &account_id);
-        let hw_profile = config.hw_profile();
-        let caps = LightCapabilities {
-            brightness: hw_profile.has_frontlight(),
-            warmth: hw_profile.has_warmth(),
-        };
-        let mut frontlight = FrontlightControl::new(caps);
+        let mut frontlight =
+            FrontlightControl::new(resolve_frontlight_capabilities(config.hw_profile()));
         frontlight.set_brightness(prefs.brightness);
         frontlight.set_warmth(prefs.warmth);
 

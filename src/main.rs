@@ -437,13 +437,11 @@ fn run_kindle(
     font_fingerprint: u64,
     process_start: Instant,
 ) -> Result<()> {
-    use std::sync::Arc;
-
+    use kindle_eink_ui::app_runner::discover_hardware_frontlight;
     use kindle_eink_ui::{
-        EventLoopCore, FrontlightControl, KindleRunConfig, SysfsFrontlightBackend,
-        open_hardware_with_supervisor, run_kindle_event_loop_with_stylus,
+        EventLoopCore, KindleRunConfig, open_hardware_with_supervisor,
+        run_kindle_event_loop_with_stylus,
     };
-    use kindle_hw::frontlight::LightCapabilities;
 
     let run_cfg = KindleRunConfig::default();
     let mut hw =
@@ -506,18 +504,9 @@ fn run_kindle(
         });
 
     // Attach asynchronous SysfsFrontlightBackend so UI brightness/warmth updates hit hardware.
-    if hw.profile.has_frontlight()
-        && let Some(sysfs_fl) = SysfsFrontlightBackend::discover()
-    {
-        let sys_caps = sysfs_fl.capabilities();
-        let caps = LightCapabilities {
-            brightness: hw.profile.has_frontlight() && sys_caps.brightness,
-            warmth: hw.profile.has_warmth() && sys_caps.warmth,
-        };
-        if let Ok(mut fl) = FrontlightControl::with_worker(caps, Arc::new(sysfs_fl)) {
-            let _ = fl.request_query();
-            core = core.with_frontlight(fl);
-        }
+    if let Some(mut fl) = discover_hardware_frontlight(hw.profile) {
+        let _ = fl.request_query();
+        core = core.with_frontlight(fl);
     }
 
     // Apply initial HelloSnapshot from supervisor if already received during open.
