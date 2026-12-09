@@ -455,7 +455,7 @@ fn run_kindle(
     } else {
         HwProfile::Paperwhite6
     };
-    let landscape = matches!(geom.rotation, Rotation::Deg90 | Rotation::Deg270);
+    let landscape = false;
     let config = AppConfig {
         data_dir,
         device: if detected_profile.is_scribe() {
