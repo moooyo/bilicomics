@@ -523,7 +523,7 @@ fn supervisor_sock_endpoint_sleep_cover_and_wake_lifecycle() {
         .is_none()
     );
 
-    // 3. WakeReq rotates to Deg180 for upside-down portrait + Y8Inv, restores Shelf screen, forces CleanFlash.
+    // 3. WakeReq keeps Deg0 inside hardware-rotated fb0 + applies Y8Inv, restores Shelf screen, forces CleanFlash.
     let wake = IpcMessage::wake_req(
         7,
         2,
@@ -548,7 +548,7 @@ fn supervisor_sock_endpoint_sleep_cover_and_wake_lifecycle() {
     assert!(wake_ack.is_ok());
     assert_eq!(core.phase(), LifecyclePhase::Active);
     assert_eq!(core.runtime().app().screen, Screen::Shelf);
-    assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg180);
+    assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg0);
     assert!(core.runtime().backend().geometry().inverted_gray8);
 
     // 4. Clean quit builds OrdinaryExit.
