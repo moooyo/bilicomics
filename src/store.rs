@@ -1,4 +1,5 @@
 //! Account-scoped SQLite metadata and durable page receipts.
+#![cfg_attr(not(test), allow(dead_code))]
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},

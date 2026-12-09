@@ -180,6 +180,7 @@ pub(crate) fn decode_image(encoded: &[u8], max_pixels: Option<u64>)
     Ok((proof, decoded))
 }
 
+#[cfg(test)]
 pub(crate) enum ReusableImage<T> {
     Reused(T),
     Decoded(DynamicImage),
@@ -194,6 +195,7 @@ pub(crate) fn decode_image_with_reuse<T>(
     decode_image_with_reuse_profiled(encoded, max_pixels, find, None)
 }
 
+#[cfg(test)]
 pub(crate) fn decode_image_with_reuse_profiled<T>(
     encoded: &[u8], max_pixels: Option<u64>,
     find: impl FnOnce(&str) -> Option<(ValidatedImage, T)>,
@@ -227,6 +229,7 @@ pub(crate) fn decode_local_image_cancellable_profiled(
 /// Decode an already-committed local reader page using direct-to-luma fast paths
 /// (`turbo-jpeg` and streaming `png-luma` backed by `PIXEL_BUFFER_POOL`), while
 /// keeping strict untrusted download validation at acquisition time.
+#[cfg(test)]
 pub(crate) fn decode_committed_local_image_cancellable_profiled(
     encoded: &[u8], max_pixels: Option<u64>, is_cancelled: &dyn Fn() -> bool,
     timing: Option<&mut StageMap>,
@@ -388,6 +391,7 @@ fn check_encoded_len(encoded: &[u8]) -> Result<u64, Fault> {
     Ok(encoded.len() as u64)
 }
 
+#[cfg(test)]
 fn input_identity(encoded: &[u8]) -> Result<(String, u64), IntegrityError> {
     let byte_len = check_encoded_len(encoded).map_err(Fault::into_error)?;
     record_identity_computation();

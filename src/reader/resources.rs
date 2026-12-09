@@ -1,4 +1,5 @@
 //! Shared, bounded pixel buffer pool and decoded grayscale source cache.
+#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};

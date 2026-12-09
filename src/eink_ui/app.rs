@@ -18,7 +18,7 @@ use kindle_eink_ui::{
     GrayImageRef, IconId, ImageFit, Justify, KeyboardAction, LayoutStyle, NodeId, PopoverItem,
     PressStyle, RefreshIntent, Size, SurfaceClass, SurfaceGeometry, TextAlign, TextInputState,
     TextStyle, Ui, action_button, bottom_nav, cover_card, empty_state, filter_chip, icon_button,
-    page_bar, page_header, popover_menu, reader_toolbar, sleep_screen, tab_strip, text_input,
+    page_bar, page_header, popover_menu, sleep_screen, tab_strip, text_input,
     toast, toggle_row, touch_keyboard,
 };
 use kindle_hw::refresh_policy::RefreshPreset;
@@ -1617,49 +1617,14 @@ impl BiliEinkApp {
     }
 
     fn render_reader(&self, ui: &mut Ui<'_, BiliAction>) {
-        let Some(session) = self.reader.as_ref() else {
+        if self.reader.is_none() {
             self.render_shelf(ui);
-            return;
-        };
-
-        let scene = self.current_page_scene();
-        let page_img = match &scene {
-            PageScene::FullBleedRaster(img) => img.clone(),
-            PageScene::Composite(_) => {
-                let geom = self.core.surface_geom;
-                synthetic_manga_page(
-                    geom.fb_width,
-                    geom.fb_height,
-                    geom.rotation,
-                    geom.inverted_gray8,
-                    session.page_index,
-                    self.core.prefs.dither,
-                )
-            }
-        };
-
-        // 1. Direct scanout fast path: when chrome, lightbox, and toast are hidden,
-        // emit ONLY a single full-bleed `DrawImage` command so `EinkRuntime` hits
-        // Wave 2B's `detect_direct_scanout_image` / `present_direct_scanout`.
-        if !self.unified_reader.chrome_visible()
-            && self.unified_reader.lightbox().is_none()
-            && self.toast_message.is_none()
-        {
-            ui.zstack(LayoutStyle::fill(), |ui| {
-                ui.image(page_img, ImageFit::Stretch, LayoutStyle::fill());
-            });
             return;
         }
 
-        // 2. Delegate active control-panel tabs and the 2x physical-resolution
-        // ImageLightbox directly to the shared `kindle_reader_kit::render_reader_view_mapped`
-        // component (preserving localized unlock/download extension slots and
-        // KPW6 + KSC Warmth slider support).
-        if self.unified_reader.lightbox().is_some()
-            || (self.unified_reader.chrome_visible()
-                && self.unified_reader.panel.active_tab != ReaderPanelTab::None)
-        {
-            let toc = self.current_reader_toc();
+        let scene = self.current_page_scene();
+        let toc = self.current_reader_toc();
+        if let Some(msg) = self.toast_message.as_deref() {
             ui.zstack(LayoutStyle::fill(), |ui| {
                 render_reader_view_mapped(
                     ui,
@@ -1668,27 +1633,17 @@ impl BiliEinkApp {
                     &toc,
                     BiliAction::Reader,
                 );
-                if let Some(msg) = self.toast_message.as_deref() {
-                    self.render_reader_toast(ui, msg);
-                }
-            });
-            return;
-        }
-
-        // 3. Lightweight chrome-bar-only / toast overlay directly over the raw
-        // `DrawImage` so clean <-> chrome toggle keeps dirty ratio strictly < 25%
-        // on both KSC and KPW6 while leaving center manga pixels untouched.
-        ui.zstack(LayoutStyle::fill(), |ui| {
-            ui.image(page_img, ImageFit::Stretch, LayoutStyle::fill());
-
-            if self.unified_reader.chrome_visible() {
-                self.render_reader_chrome_bars(ui, session);
-            }
-
-            if let Some(msg) = self.toast_message.as_deref() {
                 self.render_reader_toast(ui, msg);
-            }
-        });
+            });
+        } else {
+            render_reader_view_mapped(
+                ui,
+                &self.unified_reader,
+                &scene,
+                &toc,
+                BiliAction::Reader,
+            );
+        }
     }
 
     fn render_reader_toast(&self, ui: &mut Ui<'_, BiliAction>, msg: &str) {
@@ -1703,185 +1658,6 @@ impl BiliEinkApp {
                 ui.on_touch(tnode, BiliAction::DismissToast, PressStyle::None);
             },
         );
-    }
-
-    fn render_reader_pill(
-        &self,
-        ui: &mut Ui<'_, BiliAction>,
-        label: &str,
-        width: u16,
-        active: bool,
-        enabled: bool,
-        on_tap: Option<BiliAction>,
-    ) {
-        let t = *ui.theme();
-        let (accent_bg, accent_fg) = if t.dark_surface {
-            (Gray::WHITE, Gray::BLACK)
-        } else {
-            (Gray::BLACK, Gray::WHITE)
-        };
-        let (bg, fg, border) = if !enabled {
-            (t.palette.pale, t.palette.disabled, t.palette.weak_line)
-        } else if active {
-            (accent_bg, accent_fg, accent_bg)
-        } else {
-            (t.palette.paper, t.palette.ink, t.palette.ink)
-        };
-        let btn = ui.panel(
-            LayoutStyle::fixed(width.max(t.touch), t.touch)
-                .with_align(Align::Center)
-                .with_justify(Justify::Center),
-            BoxStyle::bordered(Some(bg), border, t.control_border),
-            |ui| {
-                ui.text(
-                    label,
-                    TextStyle::new(t.caption_size, fg)
-                        .with_bold(active)
-                        .with_align(TextAlign::Center)
-                        .with_max_lines(1),
-                );
-            },
-        );
-        if enabled && let Some(act) = on_tap {
-            ui.on_touch(btn, act, PressStyle::InvertBinary);
-        }
-    }
-
-    fn render_reader_chrome_bars(&self, ui: &mut Ui<'_, BiliAction>, session: &ReaderSession) {
-        let t = *ui.theme();
-        let ctrl = &self.unified_reader;
-        let max_top_slots = if t.scribe { 3 } else { 1 };
-        let top_slots: Vec<&ReaderExtensionSlot> = ctrl
-            .panel
-            .extensions
-            .iter()
-            .filter(|s| s.placement == SlotPlacement::TopBar)
-            .take(max_top_slots)
-            .collect();
-
-        let progress_ratio = if session.total_pages <= 1 {
-            1.0
-        } else {
-            (session.page_index as f32) / ((session.total_pages - 1) as f32)
-        };
-        let page_label = format!("{} / {}", session.page_index + 1, session.total_pages);
-        let active_tab = ctrl.panel.active_tab;
-
-        ui.vstack(LayoutStyle::fill(), |ui| {
-            // Top bar with Back, title/chapter, TopBar extension slots, and bookmark.
-            ui.panel(
-                LayoutStyle::fill_width()
-                    .with_height(Size::Fixed(t.header_height))
-                    .with_padding(Edges::vh(0, t.gap_md)),
-                BoxStyle::bordered(Some(t.palette.paper), t.palette.ink, t.control_border),
-                |ui| {
-                    ui.hstack(
-                        LayoutStyle::fill()
-                            .with_align(Align::Center)
-                            .with_gap(t.gap_sm),
-                        |ui| {
-                            icon_button(
-                                ui,
-                                IconId::Back,
-                                false,
-                                BiliAction::Reader(ReaderAction::Back),
-                            );
-                            ui.vstack(
-                                LayoutStyle::fill_width().with_justify(Justify::Center),
-                                |ui| {
-                                    ui.text(
-                                        ctrl.title(),
-                                        TextStyle::new(t.heading_size, t.palette.ink)
-                                            .with_bold(true)
-                                            .with_max_lines(1),
-                                    );
-                                    if !ctrl.chapter_title().is_empty() {
-                                        ui.text(
-                                            ctrl.chapter_title(),
-                                            TextStyle::new(t.meta_size, t.palette.muted)
-                                                .with_max_lines(1),
-                                        );
-                                    }
-                                },
-                            );
-                            for slot in top_slots {
-                                let chip_w = if t.scribe { 116 } else { 104 };
-                                self.render_reader_pill(
-                                    ui,
-                                    &slot.label,
-                                    chip_w,
-                                    slot.active,
-                                    true,
-                                    Some(BiliAction::Reader(ReaderAction::Extension(
-                                        slot.id.clone(),
-                                    ))),
-                                );
-                            }
-                            icon_button(
-                                ui,
-                                IconId::Bookmark,
-                                ctrl.is_current_bookmarked(),
-                                BiliAction::Reader(ReaderAction::ToggleBookmark),
-                            );
-                        },
-                    );
-                },
-            );
-
-            // Middle flex transparent dismiss area (leaves center manga pixels untouched!).
-            ui.zstack(LayoutStyle::fill().with_justify(Justify::End), |ui| {
-                let dismiss = ui.panel(LayoutStyle::fill(), BoxStyle::default(), |_| {});
-                ui.on_touch(
-                    dismiss,
-                    BiliAction::Reader(ReaderAction::CloseChrome),
-                    PressStyle::None,
-                );
-            });
-
-            // Compact shared bottom toolbar keeping chrome-toggle dirty ratio < 25% on KSC & KPW6.
-            let b_toc = i18n::text("eink_reader_ep_btn");
-            let b_bm = i18n::text("eink_reader_tab_bookmarks");
-            let b_disp = i18n::text("eink_reader_light_btn");
-            let b_comic = i18n::text("eink_reader_read_btn");
-            let b_more = i18n::text("eink_reader_tab_more");
-            reader_toolbar(
-                ui,
-                &[
-                    (
-                        IconId::Toc,
-                        &b_toc,
-                        active_tab == ReaderPanelTab::Toc,
-                        BiliAction::Reader(ReaderAction::SelectTab(ReaderPanelTab::Toc)),
-                    ),
-                    (
-                        IconId::Bookmark,
-                        &b_bm,
-                        active_tab == ReaderPanelTab::Bookmarks,
-                        BiliAction::Reader(ReaderAction::SelectTab(ReaderPanelTab::Bookmarks)),
-                    ),
-                    (
-                        IconId::Light,
-                        &b_disp,
-                        active_tab == ReaderPanelTab::Display,
-                        BiliAction::Reader(ReaderAction::SelectTab(ReaderPanelTab::Display)),
-                    ),
-                    (
-                        IconId::Sliders,
-                        &b_comic,
-                        active_tab == ReaderPanelTab::ModeSettings,
-                        BiliAction::Reader(ReaderAction::SelectTab(ReaderPanelTab::ModeSettings)),
-                    ),
-                    (
-                        IconId::More,
-                        &b_more,
-                        active_tab == ReaderPanelTab::Extensions,
-                        BiliAction::Reader(ReaderAction::SelectTab(ReaderPanelTab::Extensions)),
-                    ),
-                ],
-                progress_ratio,
-                &page_label,
-            );
-        });
     }
 
     fn render_downloads(&self, ui: &mut Ui<'_, BiliAction>) {

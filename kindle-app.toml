@@ -15,9 +15,16 @@ offline = true
 log_file = "artifacts/verification/kindle-build.log"
 
 [launcher]
-sources = ["packaging/kindle/bilicomics_launcher.c"]
 cpu = "cortex_a7"
-cflags = ["-Os", "-fstack-protector-strong", "-s"]
+cflags = ["-Os", "-fstack-protector-strong", "-s", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
+
+[launcher.defines]
+APP_DEFAULT_PROFILE = "scribe"
+APP_HOME_ENV_VAR = "BILICOMICS_HOME"
+APP_CACHE_ENV_VAR = "BILICOMICS_APP_CACHE_DIR"
+APP_LOCK_ENV_VAR = "BILICOMICS_LOCK_DIR"
+APP_FIRMWARE_ENV_VAR = "BILICOMICS_FIRMWARE_FILE"
+APP_SQLITE_PREFETCH_1 = "state.sqlite3"
 
 [kual]
 enabled = false

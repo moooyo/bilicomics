@@ -342,6 +342,7 @@ fn mark_fixture(mut value: Value) -> Result<Value> {
     Ok(value)
 }
 
+#[cfg(test)]
 pub(crate) fn sleep_artwork_path(comic: &Comic) -> Option<PathBuf> {
     let name = comic.extra["sleep_cover_file"].as_str()?;
     let path = resolve_demo_root().ok()?.join(name);

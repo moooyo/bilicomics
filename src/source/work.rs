@@ -4,9 +4,11 @@
 //! Callers must acquire at a worker boundary and must not block on another
 //! source job while inside an admitted closure. Pure validators do not acquire.
 
+#[cfg(test)]
+use std::sync::TryLockError;
 use std::{
     cell::Cell,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak, atomic::{AtomicBool, Ordering}},
 };
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -50,6 +52,7 @@ impl Drop for CancelOnDrop {
 
 struct ComputeBudget {
     cpu: Arc<Semaphore>,
+    #[cfg(test)]
     cpu_slots: usize,
     memory: Arc<Semaphore>,
     memory_units: u32,
@@ -59,6 +62,7 @@ struct ComputeBudget {
 #[derive(Default)]
 struct AdmissionState {
     regular_waiters: usize,
+    #[cfg(test)]
     speculative_generation: u64,
     speculative: Option<(u64, Weak<AtomicBool>)>,
 }
@@ -84,11 +88,13 @@ impl Drop for RegularWaiter {
     }
 }
 
+#[cfg(test)]
 struct SpeculativeSlot {
     admission: Arc<Mutex<AdmissionState>>,
     generation: u64,
 }
 
+#[cfg(test)]
 impl Drop for SpeculativeSlot {
     fn drop(&mut self) {
         let mut state = lock_admission(&self.admission);
@@ -100,6 +106,7 @@ impl Drop for SpeculativeSlot {
 
 /// A speculative reservation belongs to its actual blocking worker, including
 /// after the UI marker or the future awaiting that worker has been discarded.
+#[cfg(test)]
 pub(crate) struct SpeculativeLease {
     // Return the memory and CPU permits before admitting another prediction.
     _compute: ComputeLease,
@@ -111,7 +118,9 @@ impl ComputeBudget {
     fn new(cpu_slots: usize, memory_bytes: u64) -> Self {
         let memory_units = u32::try_from(memory_bytes / MEMORY_UNIT_BYTES)
             .expect("the configured memory budget must fit semaphore accounting");
-        Self { cpu: Arc::new(Semaphore::new(cpu_slots)), cpu_slots,
+        Self { cpu: Arc::new(Semaphore::new(cpu_slots)),
+            #[cfg(test)]
+            cpu_slots,
             memory: Arc::new(Semaphore::new(memory_units as usize)), memory_units,
             admission: Arc::new(Mutex::new(AdmissionState::default())) }
     }
@@ -124,6 +133,7 @@ impl ComputeBudget {
         Ok(RegularWaiter(self.admission.clone()))
     }
 
+    #[cfg(test)]
     fn try_speculative(&self, memory_bytes: u64, cancelled: Arc<AtomicBool>) -> Option<SpeculativeLease> {
         if IN_BLOCKING_WORK.with(Cell::get) || cancelled.load(Ordering::Acquire) { return None; }
         let units = u32::try_from(memory_bytes.div_ceil(MEMORY_UNIT_BYTES).max(1)).ok()?;
@@ -210,6 +220,7 @@ where
 }
 
 /// Observe admission separately from execution without changing resource ownership.
+#[cfg(test)]
 pub(crate) async fn run_blocking_traced<T, F>(memory_cost: u64,
     trace: Option<crate::performance::Operation>, job: F) -> Result<T, WorkError>
 where
@@ -222,6 +233,7 @@ where
 /// Reserve a prediction synchronously, without entering either budget queue.
 /// All compute slots must be idle and no ordinary budget waiter may be present.
 /// Failed admission creates no waiter and retains no partial reservation.
+#[cfg(test)]
 pub(crate) fn try_speculative(memory_cost: u64, cancelled: Arc<AtomicBool>) -> Option<SpeculativeLease> {
     shared_budget().try_speculative(memory_cost, cancelled)
 }
@@ -229,6 +241,7 @@ pub(crate) fn try_speculative(memory_cost: u64, cancelled: Arc<AtomicBool>) -> O
 /// A result's drop guard can run during worker cleanup. Observe the exact
 /// owner until its compute permits and then its speculative slot are returned.
 /// This reads admission metadata without reserving or releasing any capacity.
+#[cfg(test)]
 pub(crate) fn speculative_in_flight_for(cancelled: &Arc<AtomicBool>) -> bool {
     let state = lock_admission(&shared_budget().admission);
     state.speculative.as_ref().and_then(|(_, owner)| owner.upgrade())
@@ -237,6 +250,7 @@ pub(crate) fn speculative_in_flight_for(cancelled: &Arc<AtomicBool>) -> bool {
 
 /// A cheap readiness observation for an already-waiting Reader prediction.
 /// It does not reserve capacity, enqueue work, or cancel another prediction.
+#[cfg(test)]
 pub(crate) fn speculative_admission_idle() -> bool {
     let budget = shared_budget();
     let state = match budget.admission.try_lock() {
@@ -252,6 +266,7 @@ pub(crate) fn speculative_admission_idle() -> bool {
 /// Keep the speculative lease inside actual blocking work. The callback also
 /// runs on cancellation so it can return its result-delivery envelope; it must
 /// check the shared cancellation before starting or retaining expensive work.
+#[cfg(test)]
 pub(crate) async fn run_speculative_traced<T, F>(lease: SpeculativeLease,
     trace: Option<crate::performance::Operation>, job: F) -> Result<T, WorkError>
 where

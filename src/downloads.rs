@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod bili_source;
+#[cfg(test)]
 mod local_source;
 
 const MAX_IMAGE_BYTES: u64 = MAX_ENCODED_BYTES;
@@ -498,6 +499,7 @@ pub struct LocalPageResolver {
     database: PathBuf,
     pages: PathBuf,
     account: String,
+    #[cfg(test)]
     connection: Arc<Mutex<Option<Store>>>,
 }
 
@@ -563,7 +565,9 @@ impl DownloadManager {
     pub fn page_resolver(&self) -> LocalPageResolver {
         LocalPageResolver {
             database: self.context.database.clone(), pages: self.context.pages.clone(),
-            account: self.context.account.clone(), connection: Arc::new(Mutex::new(None)),
+            account: self.context.account.clone(),
+            #[cfg(test)]
+            connection: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -686,6 +690,7 @@ impl DownloadManager {
     }
 
     /// A UI cancel only revokes unfinished retained work, never a chapter that finished in the meantime.
+    #[cfg(test)]
     pub(crate) fn cancel_unfinished_retained(&mut self, task_id: &str, queued_only: bool) -> Result<()> {
         self.change_state_if(task_id, DownloadStatus::Cancelled, DownloadEventKind::Cancelled, true, |record| {
             record.retained && (record.status == DownloadStatus::Queued || !queued_only
@@ -2089,6 +2094,7 @@ pub(crate) fn verify_receipt_file(root: &Path, receipt: &PageReceipt) -> Result<
 }
 
 /// Check that a committed receipt still has its matching local file on disk.
+#[cfg(test)]
 pub(crate) fn revalidate_receipt(
     store: &Store, account: &str, root: &Path, receipt: &PageReceipt,
 ) -> Result<Option<PageReceipt>> {

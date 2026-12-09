@@ -6,19 +6,19 @@
 //! `kindle-comic-kit` and `kindle-imaging` inside `crate::eink_ui`.
 
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use image::GrayImage;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    image_integrity::{IntegrityError, ValidatedImage},
-    performance::Span,
-    store::PageReceipt,
-};
+use crate::image_integrity::ValidatedImage;
+#[cfg(test)]
+use crate::{image_integrity::IntegrityError, performance::Span, store::PageReceipt};
 pub use crate::performance::{StageMap, StageTotals};
 
 pub(crate) mod resources;
+#[cfg(test)]
 pub(crate) use resources::ReaderResources;
 mod spatial_dither;
 pub use spatial_dither::SpatialDither;
@@ -169,7 +169,8 @@ pub struct ValidatedGraySource {
 }
 
 impl ValidatedGraySource {
-    pub fn proof(&self) -> &ValidatedImage {
+    #[cfg(test)]
+    pub(crate) fn proof(&self) -> &ValidatedImage {
         &self.proof
     }
 
@@ -186,6 +187,7 @@ pub struct ReaderPreparationProfile {
     pub stages: StageMap,
 }
 
+#[cfg(test)]
 pub(crate) fn lookup_cached_receipt_source(
     receipt: &PageReceipt,
     mut profile: Option<&mut ReaderPreparationProfile>,
@@ -207,6 +209,7 @@ pub(crate) fn lookup_cached_receipt_source(
     hit
 }
 
+#[cfg(test)]
 pub(crate) fn decode_receipt_source_profiled(
     receipt: &PageReceipt,
     encoded: &[u8],

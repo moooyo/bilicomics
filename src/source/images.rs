@@ -19,6 +19,7 @@ pub(crate) struct UntrustedCoverCandidate {
 }
 
 impl UntrustedCoverCandidate {
+    #[cfg(test)]
     pub(crate) fn encoded_len(&self) -> usize { self.bytes.len() }
 
     /// The caller already owns compute admission; this pure validator must not
@@ -28,6 +29,7 @@ impl UntrustedCoverCandidate {
     }
 
     /// Decode and validate a cover candidate in a single pass without SHA-256 hashing.
+    #[cfg(test)]
     pub(crate) fn decode_cancellable(self, is_cancelled: &dyn Fn() -> bool) -> Result<image::DynamicImage> {
         let (_, _, decoded) = crate::image_integrity::decode_local_image_cancellable_profiled(
             &self.bytes, Some(4_000_000), is_cancelled, None,
