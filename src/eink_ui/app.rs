@@ -34,7 +34,7 @@ use crate::eink_ui::state::{
     AppConfig, CoreState, ExploreTab, ReaderOverlay, ReaderSession, Screen, ShelfFilter, ShelfSort,
 };
 use crate::i18n;
-use crate::input::bundled_dictionary;
+use crate::input::bundled_dictionary_in;
 use crate::reader::{FitMode, PageDirection, SpatialDither};
 use crate::store::DownloadStatus;
 
@@ -819,7 +819,7 @@ impl BiliEinkApp {
 
     fn render_search(&self, ui: &mut Ui<'_, BiliAction>) {
         let t = *ui.theme();
-        let dict = bundled_dictionary();
+        let dict = bundled_dictionary_in(Some(&self.core.config.data_dir));
         let results = self.core.search_comics(self.search_input.text());
         let max_rows = if self.ime.is_open() {
             if t.scribe { 5 } else { 3 }
@@ -1889,7 +1889,7 @@ impl EinkApp for BiliEinkApp {
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             BiliAction::ImeKey(ka) => {
-                let dict = bundled_dictionary();
+                let dict = bundled_dictionary_in(Some(&self.core.config.data_dir));
                 let is_submit = matches!(ka, KeyboardAction::Submit);
                 let _ = self.search_input.apply_ime_action(&mut self.ime, dict, &ka);
                 if is_submit
