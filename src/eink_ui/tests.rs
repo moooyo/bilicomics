@@ -594,8 +594,8 @@ fn perf_benchmark_measures_first_screen_and_six_non_flashing_page_turns() {
             profile
         );
         assert!(
-            matches!(report.first_screen_waveform.as_str(), "A2" | "Gl16"),
-            "expected non-flashing A2 or Gl16 first-screen waveform on {:?}, got {}",
+            matches!(report.first_screen_waveform.as_str(), "Du" | "Gl16"),
+            "expected non-flashing Du or Gl16 first-screen waveform on {:?}, got {}",
             profile,
             report.first_screen_waveform
         );
