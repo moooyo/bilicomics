@@ -21,7 +21,7 @@ use bilicomics::eink_ui::{
 use bilicomics::platform::DeviceProfile;
 use kindle_eink_ui::{
     DisplayBackend, EinkRuntime, HeadlessBackend, PreviewConfig, RefreshIntent, Rotation,
-    ThemeMetrics, serve_preview,
+    ThemeMetrics, serve_preview_with_actions,
 };
 use kindle_hot_pages::{RecordConfig, record_current_exe};
 use kindle_hw::profile::DeviceProfile as HwProfile;
@@ -208,7 +208,8 @@ fn run(process_start: Instant) -> Result<()> {
             initial_dark_mode: app.core.prefs.dark_mode,
             initial_landscape: false,
         };
-        serve_preview(app, fonts, preview_cfg).context("run desktop E-ink preview server")?;
+        serve_preview_with_actions(app, fonts, preview_cfg, [BiliAction::WarmVisibleCovers])
+            .context("run desktop E-ink preview server")?;
         return Ok(());
     }
 
