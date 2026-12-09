@@ -216,45 +216,6 @@ pub fn decode_bytes_to_gray8_with_cancel(
     Ok((gray.into_raw(), w, h))
 }
 
-/// Decode, downscale via Q15 triangle filter, and Bayer8-dither a shelf cover
-/// thumbnail into a [`GrayImageRef`] tagged as [`SurfaceClass::PhotoRaw`].
-pub fn prepare_cover_thumb(
-    path: &Path,
-    max_w: u32,
-    max_h: u32,
-    generation: u64,
-) -> Result<GrayImageRef> {
-    let (src, sw, sh) = decode_image_to_gray8(path)?;
-    let (dw, dh) = fit_dimensions(sw, sh, max_w.max(16), max_h.max(16), FitMode::Page);
-    let mut resized = if dw == sw && dh == sh {
-        src
-    } else {
-        resize_gray_triangle_q15(
-            &src,
-            sw,
-            sh,
-            SourceRect::full(sw, sh),
-            dw,
-            dh,
-        )
-        .map_err(|e| anyhow::anyhow!("cover resize failed: {e}"))?
-    };
-    apply_spatial_dither(
-        &mut resized,
-        dw as usize,
-        dh as usize,
-        kindle_imaging::SpatialDither::Bayer8,
-    )
-    .map_err(|e| anyhow::anyhow!("cover dither failed: {e}"))?;
-    Ok(GrayImageRef::from_vec(
-        resized,
-        dw,
-        dh,
-        generation,
-        SurfaceClass::PhotoRaw,
-    ))
-}
-
 /// Pre-encode an upright canonical Gray8 canvas (`cw x ch`) into exact physical
 /// framebuffer scanout order via `kindle_comic_kit::pack_upright_buffer_to_fb`.
 #[allow(clippy::too_many_arguments)]
@@ -850,7 +811,6 @@ pub struct MangaImagePipeline {
     comic_opts: ComicImageOptions,
     is_scribe: bool,
     active_episode_id: String,
-    active_total_pages: usize,
 }
 
 impl MangaImagePipeline {
@@ -904,7 +864,6 @@ impl MangaImagePipeline {
             comic_opts,
             is_scribe,
             active_episode_id: String::new(),
-            active_total_pages: 0,
         }
     }
 
@@ -971,10 +930,6 @@ impl MangaImagePipeline {
         self.prefetch.as_mut().expect("prefetch initialized")
     }
 
-    pub fn thumb_dimensions(&self) -> (u32, u32) {
-        self.thumb_size
-    }
-
     pub fn get_cover(&self, comic_id: &str) -> Option<GrayImageRef> {
         let (w, h) = self.thumb_size;
         self.thumbs.lock().ok()?.get(comic_id, w, h).ok().flatten()
@@ -1011,18 +966,6 @@ impl MangaImagePipeline {
             .ok()
     }
 
-    /// Bind the background `ComicPrefetchPipeline` to a chapter's page sources
-    /// and immediately schedule `current > +1 > +2 > -1` prefetching.
-    pub fn set_episode(
-        &mut self,
-        episode_id: &str,
-        page_paths: Vec<Option<PathBuf>>,
-        total_pages: usize,
-        initial_page: usize,
-    ) {
-        self.set_episode_with_mode(episode_id, page_paths, total_pages, initial_page, true);
-    }
-
     /// Bind an episode with explicit control over whether missing `None` pages
     /// synthesize fallback placeholders into the prefetch cache (`true` for
     /// offline/demo, `false` for online streaming so pending downloads never
@@ -1037,7 +980,6 @@ impl MangaImagePipeline {
     ) {
         let (cw, ch) = upright_canvas_size(self.fb_spec());
         self.active_episode_id = episode_id.to_owned();
-        self.active_total_pages = total_pages;
         self.page_overrides.clear();
         self.raw_strip_cache.clear();
         self.decoder.update_episode(
@@ -1066,7 +1008,6 @@ impl MangaImagePipeline {
         if self.active_episode_id != episode_id {
             return;
         }
-        self.active_total_pages = total_pages;
         self.decoder.set_page_path(episode_id, page_index, path);
         self.raw_strip_cache.remove(&page_index);
         self.page_overrides.remove(&page_index);
@@ -1097,26 +1038,6 @@ impl MangaImagePipeline {
             self.ensure_prefetch()
                 .set_current_page(current_page, total_pages);
         }
-    }
-
-    /// Reconfigure surface geometry, fit mode, spatial dithering, or dark mode,
-    /// flushing stale pre-encoded pages and restarting prefetch around `current_page`.
-    pub fn reconfigure(
-        &mut self,
-        geom: SurfaceGeometry,
-        fit: FitMode,
-        dither: SpatialDither,
-        dark_mode: bool,
-        current_page: Option<(usize, usize)>,
-    ) {
-        self.reconfigure_with_options(
-            geom,
-            fit,
-            dither,
-            dark_mode,
-            self.comic_opts,
-            current_page,
-        );
     }
 
     /// Reconfigure geometry, fit, dither, dark mode, and comic image controls
@@ -1160,13 +1081,6 @@ impl MangaImagePipeline {
             }
         } else if let Some((cur, total)) = current_page {
             self.ensure_prefetch().set_current_page(cur, total);
-        }
-    }
-
-    /// Update the active prefetch window (`current > +1 > +2 > -1`) on every page turn.
-    pub fn notify_current_page(&self, page_index: usize, total_pages: usize) {
-        if let Some(prefetch) = self.prefetch.as_ref() {
-            prefetch.set_current_page(page_index, total_pages);
         }
     }
 
@@ -1477,20 +1391,6 @@ impl MangaImagePipeline {
                 None
             }
         }
-    }
-
-    /// Composite a `SpreadPair` (side-by-side portrait pages or solo wide spread)
-    /// into a single pre-encoded physical scanout buffer via
-    /// `kindle_comic_kit::render_double_spread_to_fb`.
-    pub fn render_double_spread(
-        &mut self,
-        spread: SpreadPair,
-        total_pages: usize,
-    ) -> GrayImageRef {
-        if let Some(img) = self.try_render_double_spread(spread, total_pages, SYNC_PAGE_WAIT) {
-            return img;
-        }
-        self.acquire_page(spread.primary_page(), total_pages).0
     }
 
     /// Split a wide landscape spread into two portrait viewport halves in RTL or

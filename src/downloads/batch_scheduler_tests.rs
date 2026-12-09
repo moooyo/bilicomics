@@ -388,7 +388,10 @@ async fn a_cancelled_async_worker_keeps_capacity_charged_until_its_blocking_work
     wait_until(|| waiting_for(&manager, &other.id) == 1).await;
     let publication = context.publication.lock().unwrap();
     source.state.page_gate.add_permits(1);
-    wait_until(|| source.state.active.load(Ordering::SeqCst) == 0).await;
+    wait_until(|| {
+        source.state.active.load(Ordering::SeqCst) == 0
+            && context.publication_waiters.load(Ordering::Acquire) == 1
+    }).await;
     manager.pause_handle().suspend();
     wait_until(|| control.changed.receiver_count() == 0 && context.capacity.lock().unwrap().waiters.is_empty()).await;
     assert_eq!(context.capacity.lock().unwrap().active, 1);

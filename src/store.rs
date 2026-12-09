@@ -1,26 +1,11 @@
 //! Account-scoped SQLite metadata and durable page receipts.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::HashSet,
     fs,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
 };
-
-static PAGE_RECEIPT_GENERATION: AtomicU64 = AtomicU64::new(1);
-
-/// Monotonic in-process generation bumped on every committed mutation to
-/// `page_receipts`, letting verified in-memory reader frames fast-path without
-/// a SQLite round-trip while invalidating immediately on any download/eviction.
-pub(crate) fn page_receipt_generation() -> u64 {
-    PAGE_RECEIPT_GENERATION.load(Ordering::Acquire)
-}
-
-fn bump_page_receipt_generation() {
-    PAGE_RECEIPT_GENERATION.fetch_add(1, Ordering::AcqRel);
-}
 
 use anyhow::{Context, Result, ensure};
 use kindle_hw::sqlite_pragma::{
@@ -35,30 +20,12 @@ use crate::{
     image_integrity::DecodedImageProof,
 };
 
-#[path = "store/catalog_maintenance_trace.rs"]
-mod catalog_maintenance_trace;
-pub(crate) use catalog_maintenance_trace::CatalogMaintenanceTrace;
-use catalog_maintenance_trace::observe;
-
 const SCHEMA_VERSION: i64 = 4;
 const MAX_RECEIPT_BYTES: u64 = 128 * 1024 * 1024;
-const CATALOG_CACHE_RECENCY_KEY: &str = "catalog_cache_recency";
-pub(crate) const CATALOG_SCOPE_CACHE_LIMIT: usize = 20;
-pub(crate) const CATALOG_COMIC_CACHE_LIMIT: usize = 512;
-pub(crate) const CATALOG_DETAIL_CACHE_LIMIT: usize = 32;
 pub const PENDING_REVISION: &str = "__pending__";
-
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
-struct CatalogCacheRecency {
-    scopes: Vec<String>,
-    comics: Vec<String>,
-    details: Vec<String>,
-}
 
 /// A SQLite connection is owned by one application thread or one worker.
 pub struct Store {
-    path: PathBuf,
     connection: Connection,
     journal_mode: JournalMode,
 }
@@ -163,20 +130,15 @@ impl Store {
             .execute_batch(&policy.pragma_batch_sql())
             .context("Configure metadata database pragmas")?;
         let store = Self {
-            path,
             connection,
             journal_mode: policy.journal_mode,
         };
         if store.migrate()? {
             set_private_permissions(&parent, true)?;
-            set_private_permissions(&store.path, false)?;
+            set_private_permissions(&path, false)?;
         }
         Ok(store)
     }
-
-    pub fn path(&self) -> &Path { &self.path }
-
-    pub fn reopen(&self) -> Result<Self> { Self::open(&self.path) }
 
     fn migrate(&self) -> Result<bool> {
         let version: i64 = self.connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -221,7 +183,6 @@ impl Store {
         validate_key(account)?;
         let transaction = self.connection.transaction()?;
         for comic in comics { upsert_comic(&transaction, account, comic)?; }
-        remember_catalog_access(&transaction, account, None, comics, None)?;
         transaction.commit()?;
         Ok(())
     }
@@ -231,75 +192,18 @@ impl Store {
     }
 
     pub fn load_comics(&self, account: &str) -> Result<Vec<Comic>> {
-        self.read_comic_list(account, None)
-    }
-
-    pub(crate) fn load_comics_with_shelf(&self, account: &str) -> Result<(Vec<Comic>, BTreeSet<String>)> {
-        let mut shelf = BTreeSet::new();
-        let comics = self.read_comic_list(account, Some(&mut shelf))?;
-        Ok((comics, shelf))
-    }
-
-    fn read_comic_list(&self, account: &str, mut shelf: Option<&mut BTreeSet<String>>) -> Result<Vec<Comic>> {
         validate_key(account)?;
-        let query = if shelf.is_some() {
-            "SELECT c.payload, m.comic_id IS NOT NULL FROM comics c
-             LEFT JOIN catalog_members m ON m.account_key=c.account_key AND m.scope='shelf' AND m.comic_id=c.comic_id
-             WHERE c.account_key=?1 ORDER BY c.last_read_at DESC,c.updated_at DESC,c.comic_id"
-        } else {
-            "SELECT payload FROM comics WHERE account_key=?1 ORDER BY last_read_at DESC,updated_at DESC,comic_id"
-        };
-        let mut statement = self.connection.prepare(query)?;
+        let mut statement = self.connection.prepare(
+            "SELECT payload FROM comics WHERE account_key=?1 ORDER BY last_read_at DESC,updated_at DESC,comic_id",
+        )?;
         let mut rows = statement.query([account])?;
         let mut comics = Vec::new();
         while let Some(row) = rows.next()? {
             let payload: String = row.get(0)?;
-            let comic = self.decorate_comic(account, from_json(&payload)?)?;
-            if let Some(ids) = shelf.as_deref_mut() && row.get::<_, bool>(1)? {
-                ids.insert(comic.id.clone());
-            }
-            comics.push(comic);
+            comics.push(self.decorate_comic(account, from_json(&payload)?)?);
         }
         comics.sort_by(|left, right| right.last_read_at.cmp(&left.last_read_at)
             .then_with(|| right.updated_at.cmp(&left.updated_at)).then_with(|| left.id.cmp(&right.id)));
-        Ok(comics)
-    }
-
-    pub fn comic(&self, account: &str, comic_id: &str) -> Result<Option<Comic>> {
-        validate_key(account)?;
-        validate_key(comic_id)?;
-        let value: Option<String> = self.connection.query_row(
-            "SELECT payload FROM comics WHERE account_key=?1 AND comic_id=?2",
-            params![account, comic_id], |row| row.get(0)).optional()?;
-        value.map(|value| self.decorate_comic(account, from_json(&value)?)).transpose()
-    }
-
-    /// A catalog is a cached ordered result set, independent of the local library.
-    pub fn save_catalog(&mut self, account: &str, scope: &str, comics: &[Comic]) -> Result<()> {
-        validate_key(account)?;
-        validate_key(scope)?;
-        let transaction = self.connection.transaction()?;
-        transaction.execute("DELETE FROM catalog_members WHERE account_key=?1 AND scope=?2", params![account,scope])?;
-        for (position, comic) in comics.iter().enumerate() {
-            upsert_comic(&transaction, account, comic)?;
-            transaction.execute(
-                "INSERT OR REPLACE INTO catalog_members(account_key,scope,comic_id,position) VALUES(?1,?2,?3,?4)",
-                params![account,scope,comic.id,position as i64])?;
-        }
-        remember_catalog_access(&transaction, account, Some(scope), comics, None)?;
-        transaction.commit()?;
-        Ok(())
-    }
-
-    pub fn load_catalog(&self, account: &str, scope: &str) -> Result<Vec<Comic>> {
-        validate_key(account)?;
-        validate_key(scope)?;
-        let mut statement = self.connection.prepare(
-            "SELECT c.payload FROM catalog_members m JOIN comics c ON c.account_key=m.account_key AND c.comic_id=m.comic_id
-             WHERE m.account_key=?1 AND m.scope=?2 ORDER BY m.position")?;
-        let values = statement.query_map(params![account,scope], |row| row.get::<_, String>(0))?;
-        let mut comics = Vec::new();
-        for value in values { comics.push(self.decorate_comic(account, from_json(&value?)?)?); }
         Ok(comics)
     }
 
@@ -311,137 +215,8 @@ impl Store {
             "INSERT INTO comic_details(account_key,comic_id,payload) VALUES(?1,?2,?3)
              ON CONFLICT(account_key,comic_id) DO UPDATE SET payload=excluded.payload",
             params![account,detail.comic.id,to_json(detail)?])?;
-        remember_catalog_access(&transaction, account, None, std::slice::from_ref(&detail.comic), Some(&detail.comic.id))?;
         transaction.commit()?;
         Ok(())
-    }
-
-    /// Remove only inactive catalog cache metadata, preserving all durable owners.
-    /// The caller supplies the complete current query/detail/reader working set.
-    /// Source indexes, page proofs, content files, and transaction preferences are untouched.
-    pub(crate) fn prune_catalog_cache(&self, account: &str, protected_comic_ids: &[String]) -> Result<Vec<String>> {
-        self.prune_catalog_cache_inner(account, protected_comic_ids, &mut None)
-    }
-
-    fn prune_catalog_cache_inner(&self, account: &str, protected_comic_ids: &[String],
-        trace: &mut Option<&mut CatalogMaintenanceTrace>) -> Result<Vec<String>> {
-        validate_key(account)?;
-        for comic in protected_comic_ids { validate_key(comic)?; }
-        let transaction = observe(trace, "begin_immediate",
-            || Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate), |_| None)?;
-        let mut recency_present = None;
-        let recency_observer = trace.is_some().then_some(&mut recency_present);
-        let recent = observe(trace, "recency",
-            || read_catalog_cache_recency(&transaction, account, recency_observer), |_| None);
-        if let Some(trace) = trace.as_mut() { trace.recency_present = recency_present; }
-        let mut recent = recent?;
-        let mut protected = observe(trace, "durable", || catalog_durable_comic_ids(&transaction, account),
-            |keys| Some(keys.len()))?;
-        protected.extend(protected_comic_ids.iter().cloned());
-
-        let retained_scopes = to_json(&recent.scopes)?;
-        // Scope membership is a replaceable result cache, not a durable owner.
-        // In particular, a favorite appearing in many searches must not pin all
-        // historical search scopes. Its comic metadata is protected separately.
-        observe(trace, "delete_scopes", || transaction.execute(
-            "DELETE FROM catalog_members WHERE account_key=?1
-               AND (scope GLOB 'search:*' OR scope GLOB 'store:*')
-               AND scope NOT IN (SELECT value FROM json_each(?2))",
-            params![account,retained_scopes]), |rows| Some(*rows))?;
-
-        let mut retained_comics = protected.clone();
-        retained_comics.extend(recent.comics.iter().cloned());
-        retained_comics.extend(recent.details.iter().cloned());
-        let retained_comics_json = to_json(&retained_comics)?;
-        let evicted = observe(trace, "eviction_candidates", || {
-            let mut statement = transaction.prepare(
-                "SELECT comic_id FROM comics WHERE account_key=?1
-                   AND comic_id NOT IN (SELECT value FROM json_each(?2)) ORDER BY comic_id")?;
-            let rows = statement.query_map(params![account,retained_comics_json], |row| row.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-        }, |keys| Some(keys.len()))?;
-
-        let mut retained_details = protected;
-        retained_details.extend(recent.details.iter().cloned());
-        observe(trace, "delete_details", || -> Result<usize> {
-            Ok(transaction.execute(
-                "DELETE FROM comic_details WHERE account_key=?1
-                   AND comic_id NOT IN (SELECT value FROM json_each(?2))",
-                params![account,to_json(&retained_details)?])?)
-        }, |rows| Some(*rows))?;
-        observe(trace, "delete_members", || transaction.execute(
-            "DELETE FROM catalog_members WHERE account_key=?1
-               AND (scope GLOB 'search:*' OR scope GLOB 'store:*')
-               AND comic_id NOT IN (SELECT value FROM json_each(?2))",
-            params![account,retained_comics_json]), |rows| Some(*rows))?;
-        observe(trace, "delete_comics", || transaction.execute(
-            "DELETE FROM comics WHERE account_key=?1
-               AND comic_id NOT IN (SELECT value FROM json_each(?2))",
-            params![account,retained_comics_json]), |rows| Some(*rows))?;
-
-        // A scope with no cached rows needs no recency entry. Bounded detail and
-        // comic LRUs likewise forget metadata removed by unrelated maintenance.
-        let _existing = observe(trace, "reconcile", || -> Result<_> {
-            let existing_comics = catalog_string_set(&transaction,
-                "SELECT comic_id FROM comics WHERE account_key=?1", account)?;
-            let existing_details = catalog_string_set(&transaction,
-                "SELECT comic_id FROM comic_details WHERE account_key=?1", account)?;
-            let existing_scopes = catalog_string_set(&transaction,
-                "SELECT DISTINCT scope FROM catalog_members WHERE account_key=?1", account)?;
-            recent.comics.retain(|id| existing_comics.contains(id));
-            recent.details.retain(|id| existing_details.contains(id));
-            recent.scopes.retain(|scope| existing_scopes.contains(scope));
-            Ok((existing_comics, existing_details, existing_scopes))
-        }, |_| None)?;
-        observe(trace, "recency_upsert", || write_catalog_cache_recency(&transaction, account, &recent), |rows| Some(*rows))?;
-        observe(trace, "commit", || transaction.commit(), |_| None)?;
-        Ok(evicted)
-    }
-
-    /// Cache maintenance never waits for another writer. Ordinary application
-    /// transactions retain their original busy timeout and durability policy.
-    pub(crate) fn try_prune_catalog_cache(&self, account: &str, protected_comic_ids: &[String]) -> Result<Option<Vec<String>>> {
-        self.try_prune_catalog_cache_inner(account, protected_comic_ids, None)
-    }
-
-    pub(crate) fn try_prune_catalog_cache_observed(&self, account: &str, protected_comic_ids: &[String],
-        trace: &mut CatalogMaintenanceTrace) -> Result<Option<Vec<String>>> {
-        trace.reset();
-        let result = self.try_prune_catalog_cache_inner(account, protected_comic_ids, Some(&mut *trace));
-        trace.outcome = match &result { Ok(Some(_)) => "committed", Ok(None) => "busy", Err(_) => "error" };
-        trace.committed = matches!(&result, Ok(Some(_)));
-        result
-    }
-
-    fn try_prune_catalog_cache_inner(&self, account: &str, protected_comic_ids: &[String],
-        mut trace: Option<&mut CatalogMaintenanceTrace>) -> Result<Option<Vec<String>>> {
-        struct RestoreTimeout<'a> { connection: &'a Connection, milliseconds: u64, restored: Option<&'a Cell<bool>> }
-        impl Drop for RestoreTimeout<'_> {
-            fn drop(&mut self) {
-                let result = self.connection.busy_timeout(Duration::from_millis(self.milliseconds));
-                if let Some(restored) = self.restored { restored.set(result.is_ok()); }
-            }
-        }
-        use std::cell::Cell;
-        let milliseconds = observe(&mut trace, "timeout_setup", || -> rusqlite::Result<u64> {
-            let milliseconds = self.connection.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
-            self.connection.busy_timeout(Duration::ZERO)?;
-            Ok(milliseconds)
-        }, |_| None)?;
-        let restored = Cell::new(false);
-        let restore = RestoreTimeout { connection: &self.connection, milliseconds, restored: trace.is_some().then_some(&restored) };
-        let attempt = if trace.is_some() { self.prune_catalog_cache_inner(account, protected_comic_ids, &mut trace) }
-            else { self.prune_catalog_cache(account, protected_comic_ids) };
-        let outcome = match attempt {
-            Ok(evicted) => Ok(Some(evicted)),
-            Err(error) if error.chain().any(|cause| matches!(cause.downcast_ref::<rusqlite::Error>(),
-                Some(rusqlite::Error::SqliteFailure(code, _)) if matches!(code.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))) => Ok(None),
-            Err(error) => Err(error),
-        };
-        drop(restore);
-        if let Some(trace) = trace { trace.timeout_restored = Some(restored.get()); }
-        outcome
     }
 
     pub fn load_detail(&self, account: &str, comic_id: &str) -> Result<Option<ComicDetail>> {
@@ -455,29 +230,6 @@ impl Store {
             detail.comic = self.decorate_comic(account, detail.comic)?;
             Ok(detail)
         }).transpose()
-    }
-
-    /// Batch-load cached comic detail records for Shelf progress projection without
-    /// N+1 per-comic queries or redundant anchor decoration.
-    pub(crate) fn load_details_for_comics(&self, account: &str, comic_ids: &[&str]) -> Result<HashMap<String, ComicDetail>> {
-        validate_key(account)?;
-        if comic_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let mut statement = self.connection.prepare(
-            "SELECT comic_id, payload FROM comic_details WHERE account_key=?1 AND comic_id IN (SELECT value FROM json_each(?2))",
-        )?;
-        let rows = statement.query_map(params![account, to_json(&comic_ids)?], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut details = HashMap::new();
-        for row in rows {
-            let (id, payload) = row?;
-            if let Ok(detail) = from_json::<ComicDetail>(&payload) {
-                details.insert(id, detail);
-            }
-        }
-        Ok(details)
     }
 
     pub fn save_index(&self, account: &str, index: &ImageIndex) -> Result<()> {
@@ -541,32 +293,6 @@ impl Store {
             "SELECT payload FROM reading_anchors WHERE account_key=?1 AND comic_id=?2",
             params![account,comic_id], |row| row.get(0)).optional()?;
         value.map(|value| from_json(&value)).transpose()
-    }
-
-    /// Batch-load all reading anchors for an account in one query to avoid N+1
-    /// SQLite lookups when sorting and rendering the Shelf.
-    pub(crate) fn load_all_anchors(&self, account: &str) -> Result<HashMap<String, ReadingAnchor>> {
-        validate_key(account)?;
-        let mut statement = self.connection.prepare(
-            "SELECT comic_id, payload FROM reading_anchors WHERE account_key=?1",
-        )?;
-        let rows = statement.query_map([account], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut anchors = HashMap::new();
-        for row in rows {
-            let (id, payload) = row?;
-            anchors.insert(id, from_json(&payload)?);
-        }
-        Ok(anchors)
-    }
-
-    pub fn latest_anchor(&self, account: &str) -> Result<Option<(String, ReadingAnchor)>> {
-        validate_key(account)?;
-        let value: Option<(String, String)> = self.connection.query_row(
-            "SELECT comic_id,payload FROM reading_anchors WHERE account_key=?1 ORDER BY updated_at DESC LIMIT 1",
-            [account], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
-        value.map(|(id, value)| Ok((id, from_json(&value)?))).transpose()
     }
 
     pub fn set_preference<T: Serialize>(&self, account: &str, key: &str, value: &T) -> Result<()> {
@@ -709,106 +435,6 @@ impl Store {
              ORDER BY CASE status WHEN 'failed' THEN 0 WHEN 'running' THEN 1 WHEN 'queued' THEN 2 WHEN 'paused' THEN 3 WHEN 'completed' THEN 4 ELSE 5 END,updated_at DESC,task_id")?;
         let values = statement.query_map([account], |row| row.get::<_, String>(0))?;
         values.map(|value| from_json(&value?)).collect()
-    }
-
-    /// Read a bounded set of still-active tasks for a suspended checkpoint.
-    pub(crate) fn active_downloads_page(&self, account: &str, after_task: Option<&str>, limit: usize) -> Result<Vec<DownloadRecord>> {
-        validate_key(account)?;
-        if let Some(task) = after_task { validate_key(task)?; }
-        if limit == 0 { return Ok(Vec::new()); }
-        let mut statement = self.connection.prepare(
-            "SELECT payload FROM downloads WHERE account_key=?1 AND task_id>?2
-             AND status IN ('queued','running') ORDER BY task_id LIMIT ?3")?;
-        let rows = statement.query_map(params![account, after_task.unwrap_or(""), limit.min(64) as i64],
-            |row| row.get::<_, String>(0))?;
-        rows.map(|row| from_json(&row?)).collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_busy_handler_for_test(&self, handler: Option<fn(i32) -> bool>) -> Result<()> {
-        self.connection.busy_handler(handler)?;
-        Ok(())
-    }
-
-    /// A background sleep snapshot cannot commit after its UI scope is revoked.
-    /// Foreground resume revokes before saving the live RAM state; transaction
-    /// ordering therefore makes that newer state the final writer.
-    pub(crate) fn write_sleep_checkpoint(
-        &self, account: &str, anchor: Option<(&str, &ReadingAnchor)>,
-        preferences: &[(String, serde_json::Value)], pause_candidates: &[DownloadRecord],
-        now: i64, revoked: &std::sync::atomic::AtomicBool,
-    ) -> Result<()> {
-        use std::sync::atomic::Ordering;
-        validate_key(account)?;
-        ensure!(!revoked.load(Ordering::Acquire), "Sleep checkpoint was superseded");
-        let transaction = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        ensure!(!revoked.load(Ordering::Acquire), "Sleep checkpoint was superseded");
-        if let Some((comic, anchor)) = anchor { self.save_anchor(account, comic, anchor)?; }
-        for (key, value) in preferences {
-            ensure!(!revoked.load(Ordering::Acquire), "Sleep checkpoint was superseded");
-            self.set_preference(account, key, value)?;
-        }
-        for candidate in pause_candidates {
-            ensure!(!revoked.load(Ordering::Acquire), "Sleep checkpoint was superseded");
-            let Some(mut current) = self.load_download(account, &candidate.id)? else { continue; };
-            if current.generation != candidate.generation || current.episode_id != candidate.episode_id
-                || current.revision != candidate.revision || current.retained != candidate.retained
-                || !matches!(current.status, DownloadStatus::Running | DownloadStatus::Queued) { continue; }
-            current.generation = current.generation.checked_add(1).context("Download generation overflow")?;
-            current.status = DownloadStatus::Paused;
-            current.error_code = None;
-            current.terminal_event = Some(serde_json::json!({"kind":"paused"}));
-            current.updated_at = now;
-            validate_download(&current)?;
-            let changed = transaction.execute(
-                "UPDATE downloads SET status='paused',payload=?1,updated_at=?2
-                 WHERE account_key=?3 AND task_id=?4 AND status IN ('queued','running')
-                 AND COALESCE(json_extract(payload,'$.generation'),0)=?5",
-                params![to_json(&current)?, now, account, current.id, candidate.generation as i64])?;
-            if changed == 1 {
-                transaction.execute("DELETE FROM download_event_outbox WHERE account_key=?1 AND task_id=?2",
-                    params![account, current.id])?;
-            }
-        }
-        ensure!(!revoked.load(Ordering::Acquire), "Sleep checkpoint was superseded");
-        transaction.commit()?;
-        Ok(())
-    }
-
-    /// Count active retained comic groups without materializing chapter payloads.
-    /// The wake state still includes non-retained reader tasks.
-    pub(crate) fn download_queue_activity(&self, account: &str, deferred_comics: &[&str]) -> Result<(bool, u32)> {
-        validate_key(account)?;
-        self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM downloads WHERE account_key=?1 AND status='running'),
-                (SELECT COUNT(*) FROM (
-                    SELECT json_extract(payload,'$.comic_id') FROM downloads WHERE account_key=?1
-                        AND status IN ('running','queued') AND json_extract(payload,'$.retained')=1
-                    UNION SELECT value FROM json_each(?2)))",
-            params![account, to_json(&deferred_comics)?], |row| Ok((row.get(0)?, row.get(1)?)))
-            .context("Read active retained download group count")
-    }
-
-    /// Read the episode's retained scheduling state through the episode index.
-    pub(crate) fn episode_download_pending(&self, account: &str, episode: &str) -> Result<bool> {
-        validate_key(account)?;
-        validate_key(episode)?;
-        self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM downloads WHERE account_key=?1 AND episode_id=?2
-             AND status IN ('queued','running','paused') AND json_extract(payload,'$.retained')=1)",
-            params![account, episode], |row| row.get(0))
-            .context("Read retained episode queue state")
-    }
-
-    /// Project the global wake state and retained-comic failure count.
-    pub fn download_activity(&self, account: &str) -> Result<(bool, u32)> {
-        validate_key(account)?;
-        self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM downloads WHERE account_key=?1 AND status='running'),
-                (SELECT COUNT(DISTINCT json_extract(payload,'$.comic_id')) FROM downloads
-                 WHERE account_key=?1 AND status='failed' AND json_extract(payload,'$.retained')=1)",
-            [account], |row| Ok((row.get(0)?, row.get(1)?)))
-            .context("Read global download activity")
     }
 
     /// Reconcile terminal notifications with a bounded seek page rather than a full task snapshot.
@@ -973,13 +599,7 @@ impl Store {
             "UPDATE page_receipts SET payload=json_set(payload,'$.retained',json('true'))
              WHERE account_key=?1 AND episode_id=?2 AND revision=?3 AND page_id=?4",
             params![account,episode_id,revision,page_id])? > 0;
-        if changed { bump_page_receipt_generation(); }
         Ok(changed)
-    }
-
-    pub fn begin_page_commit(&self, account: &str, task_id: &str, receipt: &PageReceipt) -> Result<()> {
-        let generation = self.load_download(account, task_id)?.context("The download task does not exist")?.generation;
-        self.begin_page_commit_generation(account, task_id, generation, receipt)
     }
 
     pub fn begin_page_commit_generation(&self, account: &str, task_id: &str, generation: u64, receipt: &PageReceipt) -> Result<()> {
@@ -1010,11 +630,6 @@ impl Store {
     }
 
     /// The caller has already synchronized and atomically published the verified object.
-    pub fn commit_page(&mut self, account: &str, task_id: &str, receipt: &PageReceipt) -> Result<()> {
-        let generation = self.load_download(account, task_id)?.context("The download task does not exist")?.generation;
-        self.commit_page_generation(account, task_id, generation, receipt)
-    }
-
     pub fn commit_page_generation(&mut self, account: &str, task_id: &str, generation: u64, receipt: &PageReceipt) -> Result<()> {
         self.commit_page_inner(account, task_id, generation, receipt)
     }
@@ -1079,7 +694,6 @@ impl Store {
         transaction.execute("DELETE FROM page_commit_journal WHERE account_key=?1 AND task_id=?2 AND page_id=?3",
             params![account,task_id,receipt.page_id])?;
         transaction.commit()?;
-        bump_page_receipt_generation();
         Ok(())
     }
 
@@ -1108,12 +722,7 @@ impl Store {
         transaction.execute("DELETE FROM downloads WHERE account_key=?1 AND episode_id=?2 AND revision=?3", params![account,episode_id,revision])?;
         transaction.execute("DELETE FROM page_receipts WHERE account_key=?1 AND episode_id=?2 AND revision=?3", params![account,episode_id,revision])?;
         transaction.commit()?;
-        bump_page_receipt_generation();
         Ok(receipts)
-    }
-
-    pub fn remove_page_receipt(&self, account: &str, episode_id: &str, revision: &str, page_id: &str) -> Result<()> {
-        self.invalidate_page(account, episode_id, revision, page_id)
     }
 
     /// Missing or corrupt files revoke their receipts before download recovery resumes.
@@ -1168,127 +777,6 @@ impl Store {
         }
         Ok(comic)
     }
-}
-
-fn is_transient_catalog_scope(scope: &str) -> bool {
-    scope.starts_with("search:") || scope.starts_with("store:")
-}
-
-fn touch_catalog_names<'a>(recent: &mut Vec<String>, incoming: impl IntoIterator<Item = &'a str>, limit: usize) {
-    let mut seen = HashSet::new();
-    let mut ordered = Vec::with_capacity(limit);
-    for value in incoming.into_iter().map(str::to_owned).chain(recent.iter().cloned()) {
-        if ordered.len() == limit { break; }
-        if seen.insert(value.clone()) { ordered.push(value); }
-    }
-    *recent = ordered;
-}
-
-fn catalog_cache_recency(connection: &Connection, account: &str) -> Result<CatalogCacheRecency> {
-    read_catalog_cache_recency(connection, account, None)
-}
-
-fn read_catalog_cache_recency(connection: &Connection, account: &str, present: Option<&mut Option<bool>>) -> Result<CatalogCacheRecency> {
-    let saved: Option<String> = connection.query_row(
-        "SELECT payload FROM preferences WHERE account_key=?1 AND key=?2",
-        params![account,CATALOG_CACHE_RECENCY_KEY], |row| row.get(0)).optional()?;
-    if let Some(present) = present { *present = Some(saved.is_some()); }
-    let mut recent = match saved {
-        Some(saved) => from_json(&saved)?,
-        None => {
-            // Older databases have no access history. Keep a deterministic,
-            // bounded recent subset rather than retaining every old query.
-            let mut scopes = connection.prepare(
-                "SELECT m.scope FROM catalog_members m LEFT JOIN comics c
-                   ON c.account_key=m.account_key AND c.comic_id=m.comic_id
-                 WHERE m.account_key=?1 AND (m.scope GLOB 'search:*' OR m.scope GLOB 'store:*')
-                 GROUP BY m.scope ORDER BY MAX(c.updated_at) DESC,m.scope LIMIT ?2")?;
-            let mut comics = connection.prepare(
-                "SELECT comic_id FROM comics WHERE account_key=?1
-                 ORDER BY updated_at DESC,comic_id LIMIT ?2")?;
-            let mut details = connection.prepare(
-                "SELECT d.comic_id FROM comic_details d JOIN comics c
-                   ON c.account_key=d.account_key AND c.comic_id=d.comic_id
-                 WHERE d.account_key=?1 ORDER BY c.updated_at DESC,d.comic_id LIMIT ?2")?;
-            let scopes = scopes.query_map(params![account,CATALOG_SCOPE_CACHE_LIMIT as i64], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
-            let comics = comics.query_map(params![account,CATALOG_COMIC_CACHE_LIMIT as i64], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
-            let details = details.query_map(params![account,CATALOG_DETAIL_CACHE_LIMIT as i64], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
-            CatalogCacheRecency { scopes, comics, details }
-        },
-    };
-    recent.scopes.retain(|scope| is_transient_catalog_scope(scope));
-    touch_catalog_names(&mut recent.scopes, std::iter::empty(), CATALOG_SCOPE_CACHE_LIMIT);
-    touch_catalog_names(&mut recent.comics, std::iter::empty(), CATALOG_COMIC_CACHE_LIMIT);
-    touch_catalog_names(&mut recent.details, std::iter::empty(), CATALOG_DETAIL_CACHE_LIMIT);
-    Ok(recent)
-}
-
-fn save_catalog_cache_recency(connection: &Connection, account: &str, recent: &CatalogCacheRecency) -> Result<()> {
-    write_catalog_cache_recency(connection, account, recent).map(|_| ())
-}
-
-fn write_catalog_cache_recency(connection: &Connection, account: &str, recent: &CatalogCacheRecency) -> Result<usize> {
-    Ok(connection.execute(
-        "INSERT INTO preferences(account_key,key,payload) VALUES(?1,?2,?3)
-         ON CONFLICT(account_key,key) DO UPDATE SET payload=excluded.payload
-           WHERE preferences.payload<>excluded.payload",
-        params![account,CATALOG_CACHE_RECENCY_KEY,to_json(recent)?])?)
-}
-
-fn remember_catalog_access(
-    connection: &Connection, account: &str, scope: Option<&str>, comics: &[Comic], detail: Option<&str>,
-) -> Result<()> {
-    let mut recent = catalog_cache_recency(connection, account)?;
-    if let Some(scope) = scope.filter(|scope| is_transient_catalog_scope(scope)) {
-        touch_catalog_names(&mut recent.scopes, [scope], CATALOG_SCOPE_CACHE_LIMIT);
-    }
-    touch_catalog_names(&mut recent.comics, comics.iter().map(|comic| comic.id.as_str()), CATALOG_COMIC_CACHE_LIMIT);
-    if let Some(detail) = detail {
-        touch_catalog_names(&mut recent.details, [detail], CATALOG_DETAIL_CACHE_LIMIT);
-    }
-    save_catalog_cache_recency(connection, account, &recent)
-}
-
-fn catalog_string_set(connection: &Connection, sql: &str, account: &str) -> Result<HashSet<String>> {
-    let mut statement = connection.prepare(sql)?;
-    let rows = statement.query_map([account], |row| row.get::<_, String>(0))?;
-    Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
-}
-
-fn catalog_durable_comic_ids(connection: &Connection, account: &str) -> Result<HashSet<String>> {
-    // Materialize direct durable owners first so SQLite skips expanding
-    // comic_details.payload episodes for comics already protected elsewhere.
-    catalog_string_set(connection,
-        "WITH direct(comic_id) AS MATERIALIZED (
-           SELECT comic_id FROM comics WHERE account_key=?1
-             AND (json_extract(payload,'$.favorite')=1 OR last_read_at>0)
-           UNION SELECT comic_id FROM catalog_members WHERE account_key=?1
-             AND scope NOT GLOB 'search:*' AND scope NOT GLOB 'store:*'
-           UNION SELECT comic_id FROM reading_anchors WHERE account_key=?1
-           UNION SELECT json_extract(payload,'$.comic_id') FROM downloads WHERE account_key=?1
-             AND json_type(payload,'$.comic_id')='text'
-           UNION SELECT json_extract(j.value,'$.quote.comic_id') FROM preferences p,json_each(p.payload) j
-             WHERE p.account_key=?1 AND p.key='purchase_journal'
-               AND json_type(j.value,'$.quote.comic_id')='text'
-           UNION SELECT json_extract(j.value,'$.comic_id') FROM preferences p,json_each(p.payload) j
-             WHERE p.account_key=?1 AND p.key='queued_download_intents'
-               AND json_type(j.value,'$.comic_id')='text'
-           UNION SELECT substr(key,20) FROM preferences WHERE account_key=?1
-             AND substr(key,1,19)='reader_preferences_' AND length(key)>19
-         )
-         SELECT comic_id FROM direct
-         UNION SELECT d.comic_id FROM comic_details d
-           WHERE d.account_key=?1
-             AND d.comic_id NOT IN (SELECT comic_id FROM direct WHERE comic_id IS NOT NULL)
-             AND EXISTS (
-               SELECT 1 FROM json_each(d.payload,'$.episodes') e
-               WHERE EXISTS(SELECT 1 FROM image_indices i WHERE i.account_key=?1 AND i.episode_id=json_extract(e.value,'$.id'))
-                  OR EXISTS(SELECT 1 FROM page_receipts p WHERE p.account_key=?1 AND p.episode_id=json_extract(e.value,'$.id'))
-                  OR EXISTS(SELECT 1 FROM page_commit_journal j WHERE j.account_key=?1 AND json_extract(j.payload,'$.episode_id')=json_extract(e.value,'$.id')))",
-        account)
 }
 
 fn create_base_schema(transaction: &mut Transaction<'_>) -> Result<()> {
@@ -1512,7 +1000,6 @@ fn receipt_progress_from(
 
 fn invalidate_page_from(transaction: &Transaction<'_>, account: &str, episode_id: &str, revision: &str, page_id: &str) -> Result<()> {
     transaction.execute("DELETE FROM page_receipts WHERE account_key=?1 AND episode_id=?2 AND revision=?3 AND page_id=?4", params![account,episode_id,revision,page_id])?;
-    bump_page_receipt_generation();
     transaction.execute(
         "DELETE FROM page_commit_journal WHERE account_key=?1 AND page_id=?4
          AND task_id IN (SELECT task_id FROM downloads WHERE account_key=?1 AND episode_id=?2 AND revision=?3)",
@@ -1591,9 +1078,9 @@ mod tests {
         let receipt = PageReceipt { episode_id: "episode".into(), revision: "revision".into(), page_id: "page".into(),
             file_name: format!("{digest}.png"), sha256: digest, bytes: 42, width: 1200, height: 900,
             retained: true, verified_at: 20, ..Default::default() };
-        store.begin_page_commit("account", "task", &receipt)?;
+        store.begin_page_commit_generation("account", "task", 1, &receipt)?;
         assert_eq!(store.pending_page_commits("account")?.len(), 1);
-        store.commit_page("account", "task", &receipt)?;
+        store.commit_page_generation("account", "task", 1, &receipt)?;
         assert!(store.pending_page_commits("account")?.is_empty());
         let task = store.load_download("account", "task")?.unwrap();
         assert_eq!(task.status, DownloadStatus::Running);
@@ -1698,11 +1185,3 @@ mod integrity_tests;
 #[cfg(test)]
 #[path = "store/resource_tests.rs"]
 mod resource_tests;
-
-#[cfg(test)]
-#[path = "store/sleep_checkpoint_tests.rs"]
-mod sleep_checkpoint_tests;
-
-#[cfg(test)]
-#[path = "store/catalog_cache_tests.rs"]
-mod catalog_cache_tests;

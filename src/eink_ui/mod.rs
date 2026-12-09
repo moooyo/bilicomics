@@ -22,7 +22,7 @@ pub use bench::{PerfBenchReport, run_perf_benchmark};
 pub use fonts::{SharedFontReport, load_shared_fonts};
 pub use imaging::{
     ComicImageOptions, MangaImagePipeline, decode_image_to_gray8, encode_preencoded_canvas,
-    prepare_cover_thumb, prepare_manga_page, render_qr_image,
+    prepare_manga_page, render_qr_image,
 };
 pub use state::{
     AppConfig, ExploreTab, ReaderOverlay, Screen, ShelfFilter, ShelfSort, UnlockQuoteState,

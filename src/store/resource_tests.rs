@@ -6,29 +6,6 @@ const ACCOUNT: &str = "store-resource-fixture";
 const EPISODE: &str = "episode";
 const REVISION: &str = "revision";
 
-#[test]
-fn global_download_activity_counts_retained_comic_groups_and_accounts() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let store = Store::open(directory.path().join("state.sqlite3"))?;
-    let failed = DownloadRecord { status: DownloadStatus::Failed, retained: true,
-        ..task("failed-first", REVISION, 0) };
-    store.save_download(ACCOUNT, &failed)?;
-    store.save_download(ACCOUNT, &DownloadRecord { id: "failed-second".into(), ..failed.clone() })?;
-    store.save_download(ACCOUNT, &DownloadRecord { id: "failed-other-comic".into(), comic_id: "second-comic".into(), ..failed.clone() })?;
-    store.save_download(ACCOUNT, &DownloadRecord { id: "prefetch-error".into(), comic_id: "prefetch-only".into(), retained: false, ..failed.clone() })?;
-    store.save_download(ACCOUNT, &DownloadRecord { id: "cancelled".into(), comic_id: "cancelled-comic".into(), status: DownloadStatus::Cancelled, ..failed.clone() })?;
-    store.save_download("other-account", &DownloadRecord { id: "foreign".into(), ..failed })?;
-    assert_eq!(store.download_activity(ACCOUNT)?, (false, 2));
-    store.save_download(ACCOUNT, &task("running-prefetch", REVISION, 0))?;
-    assert_eq!(store.download_activity(ACCOUNT)?, (true, 2));
-    store.update_download_state(ACCOUNT, "failed-first", DownloadStatus::Cancelled, None, 1)?;
-    store.update_download_state(ACCOUNT, "failed-second", DownloadStatus::Cancelled, None, 1)?;
-    assert_eq!(store.download_activity(ACCOUNT)?, (true, 1));
-    assert_eq!(store.download_activity("other-account")?, (false, 1));
-    assert_eq!(store.download_activity("empty-account")?, (false, 0));
-    Ok(())
-}
-
 fn manifest(revision: &str, count: usize) -> ImageIndex {
     ImageIndex { episode_id: EPISODE.to_owned(), revision: revision.to_owned(),
         images: (0..count).map(|index| PageDescriptor {

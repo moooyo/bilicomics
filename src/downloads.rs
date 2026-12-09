@@ -32,8 +32,6 @@ use crate::{
 };
 
 mod bili_source;
-#[cfg(test)]
-mod local_source;
 
 const MAX_IMAGE_BYTES: u64 = MAX_ENCODED_BYTES;
 const MAX_PAGES: usize = 10_000;
@@ -242,6 +240,8 @@ struct ContextState {
     capacity: Mutex<Capacity>,
     capacity_changed: Notify,
     publication: Arc<Mutex<()>>,
+    #[cfg(test)]
+    publication_waiters: AtomicU64,
     reader_pins: Mutex<HashMap<u64, HashSet<(String, String)>>>,
 }
 
@@ -499,14 +499,12 @@ pub struct LocalPageResolver {
     database: PathBuf,
     pages: PathBuf,
     account: String,
-    #[cfg(test)]
-    connection: Arc<Mutex<Option<Store>>>,
 }
 
 impl LocalPageResolver {
     /// Resolve only receipt-backed bytes whose digest and container geometry still match.
     pub fn local_page(&self, episode_id: &str, revision: &str, page_id: &str) -> Result<Option<PathBuf>> {
-        let publication = publication_lock();
+        let publication = publication_lock(&self.database);
         let _publication = publication.lock().map_err(|_| anyhow!("page publication lock failed"))?;
         let store = Store::open(&self.database)?;
         let Some(receipt) = store.page_receipt(&self.account, episode_id, revision, page_id)? else {
@@ -543,6 +541,7 @@ impl DownloadManager {
         ensure!(pages.starts_with(&root), "account page directory escapes application data");
         let database = root.join("state.sqlite3");
         Store::open(&database)?;
+        let publication = publication_lock(&database);
         Ok(Self {
             context: Arc::new(ContextState {
                 database, pages, account: account_key, epoch: AtomicU64::new(account_epoch),
@@ -551,7 +550,9 @@ impl DownloadManager {
                 readers: Mutex::new(ReaderOwners::default()), active: AtomicBool::new(true),
                 reader_gc_needed: AtomicBool::new(true), capacity: Mutex::new(Capacity { limit: 2, active: 0,
                     next_ticket: 0, retained_streak: 0, waiters: Vec::new() }),
-                capacity_changed: Notify::new(), publication: publication_lock(),
+                capacity_changed: Notify::new(), publication,
+                #[cfg(test)]
+                publication_waiters: AtomicU64::new(0),
                 reader_pins: Mutex::new(HashMap::new()),
             }),
             handle,
@@ -566,8 +567,6 @@ impl DownloadManager {
         LocalPageResolver {
             database: self.context.database.clone(), pages: self.context.pages.clone(),
             account: self.context.account.clone(),
-            #[cfg(test)]
-            connection: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -687,15 +686,6 @@ impl DownloadManager {
 
     pub fn cancel(&mut self, task_id: &str) -> Result<()> {
         self.change_state(task_id, DownloadStatus::Cancelled, DownloadEventKind::Cancelled)
-    }
-
-    /// A UI cancel only revokes unfinished retained work, never a chapter that finished in the meantime.
-    #[cfg(test)]
-    pub(crate) fn cancel_unfinished_retained(&mut self, task_id: &str, queued_only: bool) -> Result<()> {
-        self.change_state_if(task_id, DownloadStatus::Cancelled, DownloadEventKind::Cancelled, true, |record| {
-            record.retained && (record.status == DownloadStatus::Queued || !queued_only
-                && matches!(record.status, DownloadStatus::Running | DownloadStatus::Paused | DownloadStatus::Failed))
-        })
     }
 
     pub fn resume(&mut self, task_id: &str) -> Result<DownloadRecord> { self.restart(task_id) }
@@ -1191,18 +1181,12 @@ impl DownloadManager {
     }
 
     fn change_state(&mut self, task_id: &str, status: DownloadStatus, event: DownloadEventKind) -> Result<()> {
-        self.change_state_if(task_id, status, event, false, |_| true)
-    }
-
-    fn change_state_if(&mut self, task_id: &str, status: DownloadStatus, event: DownloadEventKind,
-        allow_missing: bool, eligible: impl FnOnce(&DownloadRecord) -> bool) -> Result<()> {
         let _publication = self.context.publication.lock()
             .map_err(|_| anyhow!("page publication lock failed"))?;
         let store = Store::open(&self.context.database)?;
-        let Some(mut record) = store.load_download(&self.context.account, task_id)? else {
-            return if allow_missing { Ok(()) } else { Err(anyhow!("download task does not exist")) };
-        };
-        if !eligible(&record) || record.status == DownloadStatus::Completed && status == DownloadStatus::Paused && !record.refresh_source { return Ok(()); }
+        let mut record = store.load_download(&self.context.account, task_id)?
+            .context("download task does not exist")?;
+        if record.status == DownloadStatus::Completed && status == DownloadStatus::Paused && !record.refresh_source { return Ok(()); }
         record.generation = record.generation.checked_add(1).context("download generation overflow")?;
         record.status = status;
         record.error_code = None;
@@ -1835,8 +1819,12 @@ async fn acquire_page(
             bytes: prepared.bytes.len() as u64, width: prepared.width, height: prepared.height,
             retained: commit_record.retained, verified_at: now(),
         };
+        #[cfg(test)]
+        commit_context.publication_waiters.fetch_add(1, Ordering::AcqRel);
         let _publication = commit_context.publication.lock()
             .map_err(|_| AcquisitionFailure::new("page_publication_failed", false))?;
+        #[cfg(test)]
+        commit_context.publication_waiters.fetch_sub(1, Ordering::AcqRel);
         current(&commit_context, &commit_control, epoch, commit_record.generation)?;
         let mut store = Store::open(&commit_context.database).map_err(storage_failure)?;
         if let Some(existing) = store.page_receipt(&commit_context.account, &receipt.episode_id,
@@ -2091,16 +2079,6 @@ fn inspect_receipt_file_with_check(
 #[cfg(test)]
 pub(crate) fn verify_receipt_file(root: &Path, receipt: &PageReceipt) -> Result<bool> {
     Ok(matches!(inspect_receipt_file(root, receipt, false)?, ReceiptFileInspection::Verified(_)))
-}
-
-/// Check that a committed receipt still has its matching local file on disk.
-#[cfg(test)]
-pub(crate) fn revalidate_receipt(
-    store: &Store, account: &str, root: &Path, receipt: &PageReceipt,
-) -> Result<Option<PageReceipt>> {
-    let publication = publication_lock();
-    let _publication = publication.lock().map_err(|_| anyhow!("page publication lock failed"))?;
-    revalidate_receipt_locked(store, account, root, receipt)
 }
 
 fn revalidate_receipt_locked(
@@ -2401,9 +2379,17 @@ fn storage_failure(error: anyhow::Error) -> AcquisitionFailure {
 }
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs().min(i64::MAX as u64) as i64 }
 fn digest_hex(bytes: &[u8]) -> String { sha256_hex(bytes) }
-fn publication_lock() -> Arc<Mutex<()>> {
-    static PUBLICATION: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
-    PUBLICATION.get_or_init(|| Arc::new(Mutex::new(()))).clone()
+fn publication_lock(database: &Path) -> Arc<Mutex<()>> {
+    static PUBLICATIONS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    let table = PUBLICATIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = table.lock().unwrap_or_else(|err| err.into_inner());
+    guard.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(existing) = guard.get(database).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let created = Arc::new(Mutex::new(()));
+    guard.insert(database.to_path_buf(), Arc::downgrade(&created));
+    created
 }
 
 #[cfg(test)]
@@ -2542,19 +2528,6 @@ mod tests {
 
     fn record(root: &Path, id: &str) -> DownloadRecord {
         Store::open(root.join("state.sqlite3")).unwrap().load_download("fixture-account", id).unwrap().unwrap()
-    }
-
-    #[tokio::test]
-    async fn ui_cancellation_cannot_revoke_a_completed_retained_chapter() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut manager = DownloadManager::new(directory.path(), "fixture-account".to_owned(), 1,
-            FixtureSource::new(2), Handle::current()).unwrap();
-        let task = manager.enqueue(request(true)).unwrap();
-        wait_until(|| record(directory.path(), &task.id).status == DownloadStatus::Completed).await;
-        let completed = record(directory.path(), &task.id);
-        manager.cancel_unfinished_retained(&task.id, true).unwrap();
-        manager.cancel_unfinished_retained(&task.id, false).unwrap();
-        assert_eq!(record(directory.path(), &task.id), completed);
     }
 
     #[tokio::test]
