@@ -15,7 +15,8 @@ use kindle_comic_kit::{
 };
 use kindle_eink_ui::{
     AdmissionPolicy, Align, AppContext, AppProxy, BoxStyle, Edges, EinkApp, Gesture, Gray,
-    GrayImageRef, IconId, ImageFit, Justify, KeyboardAction, LayoutStyle, NodeId, PopoverItem,
+    GrayImageRef, IconId, ImageFit, Justify, KeyboardAction, KeyboardOutcome, LayoutStyle, NodeId,
+    PopoverItem,
     PressStyle, RefreshIntent, Size, SurfaceClass, SurfaceGeometry, TextAlign, TextInputState,
     TextStyle, Ui, action_button, bottom_nav, cover_card, empty_state, filter_chip, icon_button,
     page_bar, page_header, popover_menu, sleep_screen, tab_strip, text_input,
@@ -2056,7 +2057,7 @@ impl EinkApp for BiliEinkApp {
             BiliAction::ShelfPage(delta) => {
                 self.shelf_page = (self.shelf_page as i32 + delta).max(1) as usize;
                 self.sort_popover_open = false;
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                ctx.request_refresh(RefreshIntent::FastUi);
             }
             BiliAction::SetExploreTab(tab) => {
                 self.explore_tab = tab;
@@ -2070,7 +2071,7 @@ impl EinkApp for BiliEinkApp {
             }
             BiliAction::ExplorePage(delta) => {
                 self.explore_page = (self.explore_page as i32 + delta).max(1) as usize;
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                ctx.request_refresh(RefreshIntent::FastUi);
             }
             BiliAction::FocusSearch => {
                 let title = i18n::text("eink_search_title");
@@ -2087,7 +2088,7 @@ impl EinkApp for BiliEinkApp {
             BiliAction::ImeKey(ka) => {
                 let dict = bundled_dictionary_in(Some(&self.core.config.data_dir));
                 let is_submit = matches!(ka, KeyboardAction::Submit);
-                let _ = self.search_input.apply_ime_action(&mut self.ime, dict, &ka);
+                let outcome = self.search_input.apply_ime_action(&mut self.ime, dict, &ka);
                 if is_submit
                     && self.backend.is_online_capable()
                     && !self.search_input.text().trim().is_empty()
@@ -2096,7 +2097,12 @@ impl EinkApp for BiliEinkApp {
                         query: self.search_input.text().trim().to_owned(),
                     });
                 }
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                let refresh = if matches!(outcome, KeyboardOutcome::Changed) {
+                    RefreshIntent::FastUi
+                } else {
+                    RefreshIntent::UiNormal
+                };
+                ctx.request_refresh(refresh);
             }
             BiliAction::OpenDetail(comic_id) => {
                 self.sort_popover_open = false;
@@ -2115,7 +2121,7 @@ impl EinkApp for BiliEinkApp {
             }
             BiliAction::DetailEpisodePage(delta) => {
                 self.detail_episode_page = (self.detail_episode_page as i32 + delta).max(1) as usize;
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                ctx.request_refresh(RefreshIntent::FastUi);
             }
             BiliAction::ToggleFavorite(comic_id) => {
                 let fav = self.core.toggle_favorite(&comic_id);
@@ -2204,7 +2210,7 @@ impl EinkApp for BiliEinkApp {
             }
             BiliAction::ReaderEpisodePage(delta) => {
                 self.reader_episode_page = (self.reader_episode_page as i32 + delta).max(1) as usize;
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                ctx.request_refresh(RefreshIntent::FastUi);
             }
             BiliAction::SetReadingMode(mode) => {
                 self.core.prefs.reading_mode = mode;
@@ -2275,7 +2281,7 @@ impl EinkApp for BiliEinkApp {
                 self.unified_reader.panel.display.set_brightness(clamped);
                 ctx.set_frontlight(Some(clamped), None);
                 self.core.save_preferences();
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                ctx.request_refresh(RefreshIntent::FastUi);
             }
             BiliAction::SetWarmth(level) => {
                 let clamped = self.core.frontlight.set_warmth(level);
@@ -2283,7 +2289,7 @@ impl EinkApp for BiliEinkApp {
                 self.unified_reader.panel.display.set_warmth(clamped);
                 ctx.set_frontlight(None, Some(clamped));
                 self.core.save_preferences();
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                ctx.request_refresh(RefreshIntent::FastUi);
             }
             BiliAction::SetFrontlightPreset(b, w) => {
                 let cb = self.core.frontlight.set_brightness(b);
@@ -2355,7 +2361,7 @@ impl EinkApp for BiliEinkApp {
             }
             BiliAction::DownloadsPage(delta) => {
                 self.downloads_page = (self.downloads_page as i32 + delta).max(1) as usize;
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                ctx.request_refresh(RefreshIntent::FastUi);
             }
             BiliAction::RefreshQr => {
                 if self.backend.is_online_capable() {
