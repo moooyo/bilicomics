@@ -3,7 +3,7 @@
 //! Run through scripts/verification/native_protocol.py on the designated remote host.
 //! Every request uses synthetic data and a transport that cannot contact a service.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use bilicomics::source::{AuthSession, BiliClient, ErrorKind, Result};
 use bilicomics::source::crypto::{ImageKey, NativeCrypto, ProtocolCrypto, RequestContext, Signature};

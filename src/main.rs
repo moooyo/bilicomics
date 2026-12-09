@@ -448,21 +448,12 @@ fn run_kindle(
     let run_cfg = KindleRunConfig::default();
     let mut hw =
         open_hardware_with_supervisor(&run_cfg).context("open Kindle hardware + supervisor IPC")?;
-    let obs = hw.backend.observation();
     let geom = hw.backend.geometry();
-    let detected_profile = if obs.xres.max(obs.yres) >= 2000 {
-        HwProfile::Scribe
-    } else {
-        HwProfile::Paperwhite6
-    };
+    let detected_profile = hw.profile;
     let landscape = false;
     let config = AppConfig {
         data_dir,
-        device: if detected_profile.is_scribe() {
-            DeviceProfile::Scribe
-        } else {
-            DeviceProfile::Paperwhite6
-        },
+        device: DeviceProfile::from_hw(detected_profile),
         demo: cli.demo,
         offline: cli.offline || cli.demo,
         initial_screen: cli.screen,

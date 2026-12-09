@@ -126,6 +126,7 @@ pub enum BackendEvent {
         comic_id: String,
         episode_id: String,
         total_pages: usize,
+        page_dims: Vec<(u32, u32)>,
     },
     OnlinePageReady {
         episode_id: String,
@@ -443,6 +444,7 @@ fn spawn_actor(
 
                 let mut dl_poll_tick = tokio::time::interval(Duration::from_millis(500));
                 dl_poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut dl_store: Option<(PathBuf, crate::store::Store)> = None;
 
                 loop {
                     let maybe_cmd = tokio::select! {
@@ -539,6 +541,7 @@ fn spawn_actor(
                                 if let Ok(mut guard) = download_mgr.lock() {
                                     *guard = None;
                                 }
+                                dl_store = None;
                                 let _ = client.replace_session(None);
                                 emit(&proxy, BackendEvent::SignedOut);
                             }
@@ -773,10 +776,22 @@ fn spawn_actor(
                     }
 
                     // Drain any DownloadManager progress events non-blockingly.
-                    if let Ok(mut guard) = download_mgr.lock()
+                    let drained = if let Ok(mut guard) = download_mgr.lock()
                         && let Some(mgr) = guard.as_mut()
                     {
-                        for ev in mgr.drain_events(32) {
+                        let events = mgr.drain_events(32);
+                        if events.is_empty() {
+                            None
+                        } else {
+                            Some((mgr.database_path().to_path_buf(), events))
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((db_path, events)) = drained
+                        && let Some((acct, _)) = client.credential_context()
+                    {
+                        for ev in events {
                             if matches!(
                                 ev.kind,
                                 DownloadEventKind::PageReady { .. }
@@ -784,9 +799,8 @@ fn spawn_actor(
                                     | DownloadEventKind::Paused
                                     | DownloadEventKind::Cancelled
                                     | DownloadEventKind::Failed { .. }
-                            ) && let Ok(store) = crate::store::Store::open(mgr.database_path())
-                                && let Some((acct, _)) = client.credential_context()
-                                && let Ok(list) = store.downloads(&acct)
+                            ) && let Some(list) =
+                                load_downloads_cached(&mut dl_store, &db_path, &acct)
                                 && let Some(rec) = list.into_iter().find(|r| r.id == ev.task_id)
                             {
                                 emit(&proxy, BackendEvent::DownloadUpdated { record: rec });
@@ -798,6 +812,32 @@ fn spawn_actor(
         })
         .ok()?;
     Some(tx)
+}
+
+/// Reuse a persistent SQLite [`crate::store::Store`] handle across download
+/// progress events, opening lazily on first use and reopening only if the
+/// database path changes or a query fails.
+fn load_downloads_cached(
+    cache: &mut Option<(PathBuf, crate::store::Store)>,
+    db_path: &Path,
+    account: &str,
+) -> Option<Vec<DownloadRecord>> {
+    let matches_path = cache.as_ref().is_some_and(|(p, _)| p == db_path);
+    if !matches_path {
+        *cache = None;
+    }
+    if let Some((_, store)) = cache.as_ref() {
+        match store.downloads(account) {
+            Ok(list) => return Some(list),
+            Err(_) => {
+                *cache = None;
+            }
+        }
+    }
+    let store = crate::store::Store::open(db_path).ok()?;
+    let list = store.downloads(account).ok()?;
+    *cache = Some((db_path.to_path_buf(), store));
+    Some(list)
 }
 
 async fn refresh_session_task(
@@ -908,12 +948,14 @@ async fn fetch_episode_pages_batched(
         }
     };
     let total = index.images.len();
+    let page_dims: Vec<(u32, u32)> = index.images.iter().map(|img| (img.width, img.height)).collect();
     emit(
         proxy,
         BackendEvent::EpisodeIndexReady {
             comic_id,
             episode_id: episode_id.clone(),
             total_pages: total,
+            page_dims,
         },
     );
     if total == 0 {
@@ -1078,5 +1120,35 @@ async fn fetch_covers_bg(
                 let _ = fs::remove_file(&tmp);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_downloads_cached_reuses_persistent_store_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let db1 = dir.path().join("state1.sqlite3");
+        let db2 = dir.path().join("state2.sqlite3");
+        let mut cache: Option<(PathBuf, crate::store::Store)> = None;
+
+        // First call opens lazily and caches the handle.
+        let first = load_downloads_cached(&mut cache, &db1, "acct_1");
+        assert!(first.is_some());
+        assert!(cache.as_ref().is_some_and(|(p, _)| p == &db1));
+        let ptr_before = cache.as_ref().map(|(_, s)| s as *const crate::store::Store);
+
+        // Second call for the same db path reuses the exact same handle.
+        let second = load_downloads_cached(&mut cache, &db1, "acct_1");
+        assert!(second.is_some());
+        let ptr_after = cache.as_ref().map(|(_, s)| s as *const crate::store::Store);
+        assert_eq!(ptr_before, ptr_after);
+
+        // Switching db path reopens for the new path.
+        let third = load_downloads_cached(&mut cache, &db2, "acct_1");
+        assert!(third.is_some());
+        assert!(cache.as_ref().is_some_and(|(p, _)| p == &db2));
     }
 }

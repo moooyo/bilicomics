@@ -7,12 +7,14 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use image::{ImageReader, Limits};
 use kindle_comic_kit::{
     ComicPageDecoder, ComicPrefetchPipeline, CoverThumbConfig, CoverThumbStore, DecodedGrayPage,
     KPW6_RAM_BUDGET_BYTES, PrefetchPipelineConfig, PreparedComicPage, SCRIBE_RAM_BUDGET_BYTES,
@@ -23,13 +25,14 @@ use kindle_eink_ui::{
 };
 use kindle_hw::epdc::FrameRenderSpec;
 use kindle_imaging::{
-    DoubleSpreadComposer, FitMode as ImagingFitMode, FitOptions, ImageAdmissionLimits, SourceRect,
-    SpreadOrder, VerticalStripCompositor, apply_contrast_lut_inplace, apply_lut_inplace,
+    DoubleSpreadComposer, FitMode as ImagingFitMode, FitOptions, ImageAdmissionLimits,
+    PixelBufferPool, PngDecodeError, SourceRect, SpreadOrder, TurboJpegError,
+    VerticalStripCompositor, WebpDecodeError, apply_contrast_lut_inplace, apply_lut_inplace,
     apply_spatial_dither, apply_unsharp_mask_gray8, build_linear_contrast_lut,
     decode_png_direct_luma_with_cancel, decode_turbo_jpeg_gray_with_cancel,
-    decode_webp_direct_luma, detect_content_crop_box, plan_image_fit, preencode_native_gray,
+    decode_webp_direct_luma_pooled, detect_content_crop_box, plan_image_fit, preencode_native_gray,
     preencode_output_dimensions, resize_gray_triangle_q15,
-    resize_gray_triangle_q15_fused_into_canvas,
+    resize_gray_triangle_q15_fused_into_canvas, validate_dimensions,
 };
 
 use crate::reader::{FitMode, SpatialDither};
@@ -39,6 +42,9 @@ const MAX_IMAGE_WIDTH: u32 = 16_384;
 const MAX_IMAGE_HEIGHT: u32 = 16_384;
 const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RAW_STRIP_CACHE_ENTRIES: usize = 6;
+
+static DECODE_BUFFER_POOL: PixelBufferPool =
+    PixelBufferPool::new(4, 32 * 1024 * 1024, 256 * 1024);
 
 static NEXT_IMAGE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -101,40 +107,73 @@ pub fn decode_bytes_to_gray8_with_cancel(
     }
     let limits = admission_limits();
 
-    // Fast path 1: JPEG via libjpeg-turbo direct luma.
+    // Fast path 1: JPEG via libjpeg-turbo direct luma with shared buffer pool.
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        if let Ok((w, h, pixels)) =
-            decode_turbo_jpeg_gray_with_cancel(bytes, limits, true, None, &is_cancelled)
-        {
-            return Ok((pixels, w, h));
+        match decode_turbo_jpeg_gray_with_cancel(
+            bytes,
+            limits,
+            true,
+            Some(&DECODE_BUFFER_POOL),
+            &is_cancelled,
+        ) {
+            Ok((w, h, pixels)) => return Ok((pixels, w, h)),
+            Err(TurboJpegError::Cancelled) => bail!("image decode cancelled"),
+            Err(TurboJpegError::LimitExceeded(msg)) => bail!("{msg}"),
+            Err(TurboJpegError::Unsupported | TurboJpegError::Invalid(_)) => {}
         }
     }
 
-    // Fast path 2: WebP direct luma.
+    // Fast path 2: WebP direct luma with shared buffer pool.
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        if let Ok(Some((w, h, pixels))) = decode_webp_direct_luma(
+        match decode_webp_direct_luma_pooled(
             bytes,
             limits.max_width as usize,
             limits.max_height as usize,
             limits.max_decoded_bytes,
+            Some(&DECODE_BUFFER_POOL),
         ) {
-            return Ok((pixels, w, h));
+            Ok(Some((w, h, pixels))) => return Ok((pixels, w, h)),
+            Ok(None) => {}
+            Err(err @ (WebpDecodeError::DimensionLimit | WebpDecodeError::AllocationLimit)) => {
+                bail!("{err}")
+            }
+            Err(WebpDecodeError::Decode(_)) => {}
         }
     }
 
-    // Fast path 3: PNG direct luma.
+    // Fast path 3: PNG direct luma with shared buffer pool.
     if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
-        if let Ok((w, h, pixels)) =
-            decode_png_direct_luma_with_cancel(bytes, limits, None, &is_cancelled)
-        {
-            return Ok((pixels, w, h));
+        match decode_png_direct_luma_with_cancel(
+            bytes,
+            limits,
+            Some(&DECODE_BUFFER_POOL),
+            &is_cancelled,
+        ) {
+            Ok((w, h, pixels)) => return Ok((pixels, w, h)),
+            Err(PngDecodeError::Cancelled) => bail!("image decode cancelled"),
+            Err(PngDecodeError::LimitExceeded(msg)) => bail!("{msg}"),
+            Err(PngDecodeError::Unsupported | PngDecodeError::Invalid(_)) => {}
         }
     }
 
-    // General fallback (indexed/interlaced PNG, GIF, etc.) via `image`.
-    let decoded = image::load_from_memory(bytes).context("decode fallback image")?;
+    if is_cancelled() {
+        bail!("image decode cancelled");
+    }
+
+    // General fallback (indexed/interlaced PNG, GIF, etc.) via `image` with strict
+    // allocation and dimension limits so malformed inputs cannot OOM a 512 MiB Kindle.
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .context("recognize fallback image format")?;
+    let mut img_limits = Limits::default();
+    img_limits.max_image_width = Some(limits.max_width);
+    img_limits.max_image_height = Some(limits.max_height);
+    img_limits.max_alloc = Some(limits.max_decoded_bytes as u64);
+    reader.limits(img_limits);
+    let decoded = reader.decode().context("decode fallback image")?;
+    let (w, h) = (decoded.width(), decoded.height());
+    validate_dimensions(w, h, 1, &limits).map_err(|err| anyhow::anyhow!("{err}"))?;
     let gray = decoded.to_luma8();
-    let (w, h) = gray.dimensions();
     Ok((gray.into_raw(), w, h))
 }
 

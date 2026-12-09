@@ -577,7 +577,7 @@ mod prim {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native {
     use super::*;
     use std::{ffi::{c_char, c_int, CStr, CString}, sync::Mutex};
@@ -678,17 +678,17 @@ mod native {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod native {
     use super::*;
     pub(super) fn invoke(_: &super::super::assets::SigningAssetCache, _: &Path, _: &Value,
         _: &dyn Fn() -> bool) -> Result<Value> {
-        Err(SourceError::capability("native_crypto_requires_linux"))
+        Err(SourceError::capability("native_crypto_requires_linux_or_macos"))
     }
     pub(super) use super::prim::{aes192_decrypt, aes256_decrypt, aes256_encrypt, derive, gcm, new_key, pbkdf2};
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;

@@ -533,7 +533,7 @@ impl BiliEinkApp {
         if let Some(session) = self.core.build_reader_session(comic_id, episode_index) {
             self.selected_comic_id = Some(comic_id.to_owned());
             let (cw, ch) = self.core.surface_geom.canvas_size();
-            let dims: Vec<(u32, u32)> = vec![(cw, ch); session.total_pages];
+            let dims = session.resolved_page_dims((cw, ch));
             let spread_opts = SpreadOptions {
                 cover_alone: true,
                 rtl: self.core.prefs.direction == PageDirection::RightToLeft,
@@ -851,7 +851,7 @@ impl BiliEinkApp {
             self.reader_ctrl.set_mode(new_mode);
             if let Some(session) = self.reader.as_ref() {
                 let (cw, ch) = self.core.surface_geom.canvas_size();
-                let dims = vec![(cw, ch); session.total_pages];
+                let dims = session.resolved_page_dims((cw, ch));
                 self.reader_ctrl.set_spread_options(
                     SpreadOptions {
                         cover_alone: true,
@@ -2614,6 +2614,7 @@ impl BiliEinkApp {
             BackendEvent::EpisodeIndexReady {
                 episode_id,
                 total_pages,
+                page_dims,
                 ..
             } => {
                 if let Some(session) = self.reader.as_mut()
@@ -2623,8 +2624,13 @@ impl BiliEinkApp {
                     if session.page_paths.len() < session.total_pages {
                         session.page_paths.resize(session.total_pages, None);
                     }
+                    session.page_dims = page_dims;
+                    if session.page_dims.len() < session.total_pages {
+                        session.page_dims.resize(session.total_pages, (0, 0));
+                    }
                     let (cw, ch) = self.core.surface_geom.canvas_size();
-                    self.reader_ctrl.set_pages(&vec![(cw, ch); session.total_pages]);
+                    let dims = session.resolved_page_dims((cw, ch));
+                    self.reader_ctrl.set_pages(&dims);
                     self.reader_ctrl.set_page_index(session.page_index);
                 }
             }
@@ -2643,6 +2649,20 @@ impl BiliEinkApp {
                         session.page_paths.resize(page_index + 1, None);
                     }
                     session.page_paths[page_index] = Some(path.clone());
+                    if session.page_dims.len() < session.total_pages {
+                        session.page_dims.resize(session.total_pages, (0, 0));
+                    }
+                    if session.page_dims.get(page_index).copied() == Some((0, 0))
+                        && let Ok((w, h)) = image::image_dimensions(&path)
+                        && w > 0
+                        && h > 0
+                    {
+                        session.page_dims[page_index] = (w, h);
+                        let (cw, ch) = self.core.surface_geom.canvas_size();
+                        let dims = session.resolved_page_dims((cw, ch));
+                        self.reader_ctrl.set_pages(&dims);
+                        self.reader_ctrl.set_page_index(session.page_index);
+                    }
                     self.pipeline.register_online_page(
                         &episode_id,
                         page_index,

@@ -10,7 +10,8 @@ pub fn build() {
     println!("cargo:rerun-if-changed=vendor/bili-protocol/cjson");
 
     // The Rust adapter reports a typed capability error on unsupported platforms.
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if !matches!(target_os.as_str(), "linux" | "macos") {
         return;
     }
 

@@ -1137,3 +1137,154 @@ fn kpw6_636x848_ergonomics_chrome_dirty_ratio_warmth_modal_and_account_qr() {
 
     rt.backend().assert_du_updates_strictly_binary();
 }
+
+#[test]
+fn wide_spread_page_uses_real_index_dimensions_and_is_not_paired() {
+    use kindle_comic_kit::{ReadingMode, SpreadPair};
+
+    use crate::domain::{Comic, ComicDetail, Episode, EpisodeAccess, ImageIndex, PageDescriptor};
+    use crate::eink_ui::backend_worker::BackendEvent;
+
+    let tmp = TempDir::new().unwrap();
+    let backend = HeadlessBackend::new_ksc();
+    let geom = backend.geometry();
+    let config = AppConfig {
+        data_dir: tmp.path().to_path_buf(),
+        device: DeviceProfile::Scribe,
+        demo: false,
+        offline: true,
+        initial_screen: Screen::Shelf,
+    };
+    let mut app = BiliEinkApp::new(config, geom);
+    app.core.prefs.reading_mode = ReadingMode::DoubleSpread;
+
+    let comic = Comic {
+        id: "comic-spread".into(),
+        title: "Spread Test Manga".into(),
+        ..Comic::default()
+    };
+    let episode = Episode {
+        id: "ep-spread".into(),
+        comic_id: comic.id.clone(),
+        title: "Chapter 1".into(),
+        short_title: "1".into(),
+        order: 1.0,
+        access: EpisodeAccess::Free,
+        ..Episode::default()
+    };
+    app.core.comics.push(comic.clone());
+    app.core.details.insert(
+        comic.id.clone(),
+        ComicDetail {
+            comic: comic.clone(),
+            episodes: vec![episode.clone()],
+            extra: serde_json::Value::Null,
+        },
+    );
+
+    let index = ImageIndex {
+        episode_id: episode.id.clone(),
+        revision: "rev-spread-1".into(),
+        images: vec![
+            PageDescriptor { id: "p0".into(), index: 0, width: 1200, height: 1800 },
+            PageDescriptor { id: "p1".into(), index: 1, width: 1200, height: 1800 },
+            PageDescriptor { id: "p2".into(), index: 2, width: 1200, height: 1800 },
+            PageDescriptor { id: "p3".into(), index: 3, width: 2400, height: 1600 },
+            PageDescriptor { id: "p4".into(), index: 4, width: 1200, height: 1800 },
+            PageDescriptor { id: "p5".into(), index: 5, width: 1200, height: 1800 },
+        ],
+        paths: Vec::new(),
+        extra: serde_json::Value::Null,
+    };
+    app.core
+        .store
+        .as_ref()
+        .unwrap()
+        .save_index(&app.core.account_id, &index)
+        .unwrap();
+
+    app.open_reader_session(&comic.id, Some(0));
+    assert_eq!(
+        app.reader_ctrl.spreads(),
+        &[
+            SpreadPair::Single(0),
+            SpreadPair::Pair { left: 2, right: 1, primary: 1 },
+            SpreadPair::Single(3),
+            SpreadPair::Pair { left: 5, right: 4, primary: 4 },
+        ],
+        "2400x1600 wide spread at page 3 must stay Single, while portrait pages pair normally"
+    );
+
+    // Online EpisodeIndexReady must also propagate real page dimensions dynamically,
+    // falling back to canvas size only for pages whose dimensions are (0, 0).
+    let theme = ThemeMetrics::for_profile(HwProfile::Scribe, false);
+    let mut rt = EinkRuntime::new(app, backend, theme);
+    let _ = rt
+        .dispatch(BiliAction::Backend(BackendEvent::EpisodeIndexReady {
+            comic_id: comic.id.clone(),
+            episode_id: episode.id.clone(),
+            total_pages: 4,
+            page_dims: vec![(1200, 1800), (2400, 1600), (1200, 1800), (0, 0)],
+        }))
+        .unwrap();
+    assert_eq!(
+        rt.app().reader_ctrl.spreads(),
+        &[
+            SpreadPair::Single(0),
+            SpreadPair::Single(1),
+            SpreadPair::Pair { left: 3, right: 2, primary: 2 },
+        ],
+        "EpisodeIndexReady must keep 2400x1600 Single while falling back unknown (0, 0) to canvas size"
+    );
+}
+
+#[test]
+fn scribe3_nofrontlight_disables_frontlight_capabilities() {
+    let tmp = TempDir::new().unwrap();
+    let backend = HeadlessBackend::new_for_profile(
+        HwProfile::Scribe3NoFrontlight,
+        kindle_eink_ui::Rotation::Deg0,
+        false,
+    );
+    let config = AppConfig {
+        data_dir: tmp.path().to_path_buf(),
+        device: DeviceProfile::from_hw(HwProfile::Scribe3NoFrontlight),
+        demo: false,
+        offline: true,
+        initial_screen: Screen::Shelf,
+    };
+    let app = BiliEinkApp::new(config, backend.geometry());
+    assert_eq!(app.core.config.hw_profile(), HwProfile::Scribe3NoFrontlight);
+    assert!(!app.core.frontlight.capabilities().brightness);
+    assert!(!app.core.frontlight.capabilities().warmth);
+}
+
+#[test]
+fn decode_bytes_enforces_limits_on_fallback_path() {
+    use crate::eink_ui::imaging::decode_bytes_to_gray8;
+
+    // Minimal GIF89a header declaring 20000 x 20000 (exceeds MAX_IMAGE_WIDTH = 16384
+    // and MAX_DECODED_BYTES = 64 MiB). Goes through the `image::ImageReader` fallback.
+    let mut gif_bomb = Vec::new();
+    gif_bomb.extend_from_slice(b"GIF89a");
+    gif_bomb.extend_from_slice(&20_000u16.to_le_bytes()); // logical screen width
+    gif_bomb.extend_from_slice(&20_000u16.to_le_bytes()); // logical screen height
+    gif_bomb.push(0x80); // global color table flag (2 entries)
+    gif_bomb.push(0x00); // background color index
+    gif_bomb.push(0x00); // pixel aspect ratio
+    gif_bomb.extend_from_slice(&[0, 0, 0, 255, 255, 255]); // 2-entry RGB palette
+    gif_bomb.push(0x2C); // image descriptor
+    gif_bomb.extend_from_slice(&0u16.to_le_bytes()); // left
+    gif_bomb.extend_from_slice(&0u16.to_le_bytes()); // top
+    gif_bomb.extend_from_slice(&20_000u16.to_le_bytes()); // width
+    gif_bomb.extend_from_slice(&20_000u16.to_le_bytes()); // height
+    gif_bomb.push(0x00); // flags
+    gif_bomb.push(0x02); // LZW min code size
+    gif_bomb.push(0x00); // block terminator
+    gif_bomb.push(0x3B); // GIF trailer
+
+    assert!(
+        decode_bytes_to_gray8(&gif_bomb).is_err(),
+        "oversized fallback GIF must be rejected by image::Limits instead of allocating"
+    );
+}

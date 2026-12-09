@@ -142,6 +142,26 @@ pub struct ReaderSession {
     pub page_index: usize,
     pub total_pages: usize,
     pub page_paths: Vec<Option<PathBuf>>,
+    /// Per-page native `(width, height)` dimensions from `ImageIndex` or local
+    /// image headers; `(0, 0)` marks unknown dimensions that fall back to canvas size.
+    pub page_dims: Vec<(u32, u32)>,
+}
+
+impl ReaderSession {
+    /// Resolve per-page `(width, height)` metadata for spread planning,
+    /// falling back to `fallback` only for pages whose dimensions are `0`/unknown.
+    pub fn resolved_page_dims(&self, fallback: (u32, u32)) -> Vec<(u32, u32)> {
+        let fb = (fallback.0.max(1), fallback.1.max(1));
+        (0..self.total_pages)
+            .map(|idx| {
+                self.page_dims
+                    .get(idx)
+                    .copied()
+                    .filter(|&(w, h)| w > 0 && h > 0)
+                    .unwrap_or(fb)
+            })
+            .collect()
+    }
 }
 
 /// Persistent preferences stored in SQLite `preferences` table.
@@ -322,6 +342,9 @@ impl CoreState {
                     for detail in details.values() {
                         let _ = st.save_detail(&account_id, detail);
                     }
+                    for index in &loaded.indices {
+                        let _ = st.save_index(&account_id, index);
+                    }
                 }
                 save_cached_demo_index(
                     &demo_dir,
@@ -368,7 +391,11 @@ impl CoreState {
         };
 
         let prefs = load_preferences(store.as_ref(), &account_id);
-        let caps = LightCapabilities::from_profile(config.hw_profile().name());
+        let hw_profile = config.hw_profile();
+        let caps = LightCapabilities {
+            brightness: hw_profile.has_frontlight(),
+            warmth: hw_profile.has_warmth(),
+        };
         let mut frontlight = FrontlightControl::new(caps);
         frontlight.set_brightness(prefs.brightness);
         frontlight.set_warmth(prefs.warmth);
@@ -860,10 +887,44 @@ impl CoreState {
             .get(&episode.id)
             .cloned()
             .unwrap_or_default();
-        let total_pages = local_paths.len().max(12);
+        let stored_index = self
+            .store
+            .as_ref()
+            .and_then(|st| st.load_index(&self.account_id, &episode.id, None).ok().flatten());
+        let index_len = stored_index.as_ref().map_or(0, |idx| idx.images.len());
+        let total_pages = if !self.config.demo && index_len > 0 {
+            index_len.max(local_paths.len())
+        } else {
+            local_paths.len().max(index_len).max(12)
+        };
         let mut page_paths: Vec<Option<PathBuf>> = local_paths.into_iter().map(Some).collect();
         if page_paths.len() < total_pages {
             page_paths.resize(total_pages, None);
+        }
+        let mut page_dims = vec![(0u32, 0u32); total_pages];
+        if let Some(ref idx) = stored_index {
+            for (pos, desc) in idx.images.iter().enumerate() {
+                let slot = if desc.index < page_dims.len() && page_dims[desc.index] == (0, 0) {
+                    desc.index
+                } else if pos < page_dims.len() {
+                    pos
+                } else {
+                    continue;
+                };
+                if desc.width > 0 && desc.height > 0 {
+                    page_dims[slot] = (desc.width, desc.height);
+                }
+            }
+        }
+        for (idx, path_opt) in page_paths.iter().enumerate() {
+            if page_dims[idx] == (0, 0)
+                && let Some(path) = path_opt
+                && let Ok((w, h)) = image::image_dimensions(path)
+                && w > 0
+                && h > 0
+            {
+                page_dims[idx] = (w, h);
+            }
         }
         let page_index = anchor
             .filter(|a| a.episode_id == episode.id && episode_index.is_none())
@@ -882,6 +943,7 @@ impl CoreState {
             page_index,
             total_pages,
             page_paths,
+            page_dims,
         })
     }
 }

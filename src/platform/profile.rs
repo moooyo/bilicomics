@@ -10,26 +10,32 @@ pub enum DeviceProfile {
     Paperwhite6,
     Scribe,
     Scribe2025,
+    Scribe2025NoFrontlight,
 }
 
 impl DeviceProfile {
+    pub const fn from_hw(profile: HwProfile) -> Self {
+        match profile {
+            HwProfile::Paperwhite5 => Self::Paperwhite5,
+            HwProfile::Paperwhite6 => Self::Paperwhite6,
+            HwProfile::Scribe | HwProfile::Scribe2 => Self::Scribe,
+            HwProfile::Scribe3 => Self::Scribe2025,
+            HwProfile::Scribe3NoFrontlight => Self::Scribe2025NoFrontlight,
+        }
+    }
+
     pub const fn to_hw(self) -> HwProfile {
         match self {
             Self::Paperwhite5 => HwProfile::Paperwhite5,
             Self::Paperwhite6 => HwProfile::Paperwhite6,
             Self::Scribe => HwProfile::Scribe,
             Self::Scribe2025 => HwProfile::Scribe3,
+            Self::Scribe2025NoFrontlight => HwProfile::Scribe3NoFrontlight,
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        match HwProfile::parse(value)? {
-            HwProfile::Paperwhite5 => Some(Self::Paperwhite5),
-            HwProfile::Paperwhite6 => Some(Self::Paperwhite6),
-            HwProfile::Scribe | HwProfile::Scribe2 => Some(Self::Scribe),
-            HwProfile::Scribe3 => Some(Self::Scribe2025),
-            HwProfile::Scribe3NoFrontlight => None,
-        }
+        Some(Self::from_hw(HwProfile::parse(value)?))
     }
 
     pub const fn id(self) -> &'static str {
@@ -38,6 +44,7 @@ impl DeviceProfile {
             Self::Paperwhite6 => HwProfile::Paperwhite6.id(),
             Self::Scribe => HwProfile::Scribe.id(),
             Self::Scribe2025 => "scribe2025",
+            Self::Scribe2025NoFrontlight => HwProfile::Scribe3NoFrontlight.id(),
         }
     }
 
@@ -47,6 +54,7 @@ impl DeviceProfile {
             Self::Paperwhite6 => HwProfile::Paperwhite6.name(),
             Self::Scribe => "Kindle Scribe (2022 / 2024)",
             Self::Scribe2025 => HwProfile::Scribe3.name(),
+            Self::Scribe2025NoFrontlight => HwProfile::Scribe3NoFrontlight.name(),
         }
     }
 
@@ -69,7 +77,9 @@ impl FromStr for DeviceProfile {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::parse(value).ok_or("unknown device profile; use pw5, pw6, scribe, or scribe2025")
+        Self::parse(value).ok_or(
+            "unknown device profile; use pw5, pw6, scribe, scribe2025, or scribe3-nofrontlight",
+        )
     }
 }
 
@@ -84,11 +94,32 @@ mod tests {
             (DeviceProfile::Paperwhite6, (636, 848), (1272, 1696), false),
             (DeviceProfile::Scribe, (930, 1240), (1860, 2480), true),
             (DeviceProfile::Scribe2025, (990, 1320), (1980, 2640), true),
+            (
+                DeviceProfile::Scribe2025NoFrontlight,
+                (990, 1320),
+                (1980, 2640),
+                true,
+            ),
         ] {
             assert_eq!(profile.logical_size(), design);
             assert_eq!(profile.native_framebuffer_size(), native);
             assert_eq!(profile.is_scribe(), scribe);
         }
+    }
+
+    #[test]
+    fn scribe3_nofrontlight_preserves_hardware_profile_and_disables_frontlight() {
+        let parsed = DeviceProfile::parse("scribe3-nofrontlight");
+        assert_eq!(parsed, Some(DeviceProfile::Scribe2025NoFrontlight));
+        assert_eq!(
+            DeviceProfile::from_hw(HwProfile::Scribe3NoFrontlight),
+            DeviceProfile::Scribe2025NoFrontlight
+        );
+        let hw = DeviceProfile::Scribe2025NoFrontlight.to_hw();
+        assert_eq!(hw, HwProfile::Scribe3NoFrontlight);
+        assert!(!hw.has_frontlight());
+        assert!(!hw.has_warmth());
+        assert!(hw.is_scribe());
     }
 
     #[test]
