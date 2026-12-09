@@ -80,6 +80,7 @@ dependencies = [
  "kindle-hw",
  "kindle-imaging",
  "kindle-ime",
+ "kindle-reader-kit",
  "libc",
  "qrcode",
  "reqwest",
@@ -753,6 +754,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kindle-book-kit"
+version = "0.1.0"
+dependencies = [
+ "kindle-eink-ui",
+ "kindle-hw",
+ "kindle-text-layout",
+]
+
+[[package]]
 name = "kindle-comic-kit"
 version = "0.1.0"
 dependencies = [
@@ -849,6 +859,18 @@ dependencies = [
  "kindle-storage",
  "libc",
  "log",
+]
+
+[[package]]
+name = "kindle-reader-kit"
+version = "0.1.0"
+dependencies = [
+ "kindle-book-kit",
+ "kindle-comic-kit",
+ "kindle-eink-ui",
+ "kindle-hw",
+ "kindle-imaging",
+ "kindle-text-layout",
 ]
 
 [[package]]

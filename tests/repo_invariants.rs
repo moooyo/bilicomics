@@ -70,15 +70,17 @@ fn fit_mode_enum_exposes_exact_four_named_fits() {
 
 #[test]
 fn spatial_dither_is_mutually_exclusive_defaults_to_bayer8_and_never_layers_with_y4() {
-    // Exhaustive match enforces the exact three mutually exclusive CPU modes.
+    // Exhaustive match enforces all mutually exclusive CPU dither modes.
     for mode in [
         SpatialDither::Off,
         SpatialDither::Bayer8,
+        SpatialDither::BlueNoise,
         SpatialDither::FloydSteinberg,
     ] {
         let (expected_key, expected_serde) = match mode {
             SpatialDither::Off => ("off", "\"off\""),
             SpatialDither::Bayer8 => ("bayer8", "\"bayer8_v1\""),
+            SpatialDither::BlueNoise => ("blue_noise", "\"blue_noise_v1\""),
             SpatialDither::FloydSteinberg => ("floyd_steinberg", "\"floyd_steinberg_q8_v1\""),
         };
         assert_eq!(mode.key(), expected_key);

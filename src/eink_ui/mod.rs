@@ -14,13 +14,16 @@ pub mod state;
 mod tests;
 
 pub use app::{BiliAction, BiliEinkApp};
-pub use backend_worker::{BackendCommand, BackendEvent, BackendWorkerHandle};
+pub use backend_worker::{
+    BackendCommand, BackendEvent, BackendWorkerHandle, IMAGE_TOKEN_BATCH_WINDOW,
+    ONLINE_PAGES_DISK_QUOTA_BYTES, enforce_online_pages_quota, plan_online_fetch_windows,
+};
 pub use bench::{PerfBenchReport, run_perf_benchmark};
 pub use fonts::{SharedFontReport, load_shared_fonts};
 pub use imaging::{
-    MangaImagePipeline, decode_image_to_gray8, encode_preencoded_canvas, prepare_cover_thumb,
-    prepare_manga_page, render_qr_image,
+    ComicImageOptions, MangaImagePipeline, decode_image_to_gray8, encode_preencoded_canvas,
+    prepare_cover_thumb, prepare_manga_page, render_qr_image,
 };
 pub use state::{
-    AppConfig, ExploreTab, ReaderOverlay, Screen, ShelfFilter, ShelfSort,
+    AppConfig, ExploreTab, ReaderOverlay, Screen, ShelfFilter, ShelfSort, UnlockQuoteState,
 };

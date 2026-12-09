@@ -1,10 +1,20 @@
 /* Minimal synchronous Go/js host for pinned Bilibili Comics WASM modules.
  * The host implements the Go 1.25 syscall/js ABI, not a JavaScript engine.
- * Each invocation handles one JSON request in an isolated runtime.
+ * Each invocation handles one JSON request in a hardened pooled runtime with:
+ * - Single-pass 64-bit FNV-1a content fingerprint + length check on warm hits
+ * - Ref-counted slot recycling slab in syscall/js.finalizeRef
+ * - Open-addressed hash table for O(1) JS string interning
+ * - getrandom(2) with persistent /dev/urandom fd fallback
  * No request data is passed in argv.
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
 #include <setjmp.h>
@@ -14,17 +24,26 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include "wasm3.h"
 #include "cJSON.h"
 #include "biliwasm.h"
 
 #define BILI_MAX_INPUT (16u * 1024u * 1024u)
 #define MAX_VALUES 65536u
+#define RESERVED_VALUES 8u
 #define MAX_PROPERTIES 65536u
 #define MAX_DEPTH 64u
 #define MAX_ARENA (64u * 1024u * 1024u)
 #define MAX_TIMERS 64u
 #define MAX_TIMER_WAIT_NS UINT64_C(5000000000)
+
+#define STRING_TABLE_CAP 4096u
+#define STRING_TABLE_MASK (STRING_TABLE_CAP - 1u)
+#define STR_SLOT_EMPTY 0u
+#define STR_SLOT_TOMBSTONE UINT32_MAX
 
 typedef enum { UNDEFINED, NUMBER, NULL_VALUE, BOOLEAN, STRING, OBJECT, ARRAY,
                BYTES, FUNCTION } Kind;
@@ -34,6 +53,11 @@ struct Property { char *key; Value *value; Property *next; };
 struct Value {
     Kind kind;
     uint32_t id;
+    uint32_t ref_count;
+    uint8_t pinned;
+    uint8_t stored;
+    uint8_t interned;
+    uint64_t str_hash;
     double number;
     char *text;
     size_t length;
@@ -46,12 +70,21 @@ typedef struct {
     IM3Runtime runtime;
     IM3Module module;
     Value *values[MAX_VALUES];
+    Value *slab[MAX_VALUES];
+    uint32_t free_slots[MAX_VALUES];
     uint32_t value_count;
+    uint32_t free_count;
     uint32_t property_count;
+    Property *free_properties;
+    uint32_t str_table[STRING_TABLE_CAP];
+    uint32_t str_table_count;
+    uint32_t str_table_tombstones;
     Value *undefined;
     Value *global;
     Value *go;
     int exited;
+    int urandom_fd;
+    int getrandom_enosys;
     Timer timers[MAX_TIMERS];
     uint32_t next_timer;
 } Host;
@@ -71,6 +104,15 @@ typedef struct {
     FILE *open_file;
 } Job;
 static __thread Job *active_job;
+
+static uint64_t fnv1a_64(const uint8_t *data, size_t len) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < len; i++) {
+        hash ^= (uint64_t)data[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
 
 static void fail(const char *message) {
     snprintf(active_job->error, sizeof(active_job->error), "%s", message);
@@ -95,31 +137,157 @@ static uint64_t monotonic_ns(void) {
 }
 static char *copy_string(const char *s, size_t n) {
     char *p = allocate(n + 1);
-    memcpy(p, s, n);
+    if (n > 0) memcpy(p, s, n);
     return p;
 }
+
+static void str_table_rehash(Host *h) {
+    memset(h->str_table, 0, sizeof(h->str_table));
+    h->str_table_count = 0;
+    h->str_table_tombstones = 0;
+    for (uint32_t i = RESERVED_VALUES; i < h->value_count; i++) {
+        Value *v = h->values[i];
+        if (!v || v->kind != STRING || !v->interned) continue;
+        if (h->str_table_count >= (STRING_TABLE_CAP * 3u) / 4u) {
+            v->interned = 0;
+            continue;
+        }
+        uint32_t idx = (uint32_t)(v->str_hash & STRING_TABLE_MASK);
+        for (uint32_t step = 0; step < STRING_TABLE_CAP; step++) {
+            uint32_t pos = (idx + step) & STRING_TABLE_MASK;
+            if (h->str_table[pos] == STR_SLOT_EMPTY) {
+                h->str_table[pos] = v->id;
+                h->str_table_count++;
+                break;
+            }
+        }
+    }
+}
+
+static Value *str_table_lookup(Host *h, const char *s, size_t n, uint64_t hash) {
+    uint32_t idx = (uint32_t)(hash & STRING_TABLE_MASK);
+    for (uint32_t step = 0; step < STRING_TABLE_CAP; step++) {
+        uint32_t pos = (idx + step) & STRING_TABLE_MASK;
+        uint32_t slot = h->str_table[pos];
+        if (slot == STR_SLOT_EMPTY) return NULL;
+        if (slot == STR_SLOT_TOMBSTONE) continue;
+        if (slot < h->value_count) {
+            Value *v = h->values[slot];
+            if (v && v->kind == STRING && v->str_hash == hash && v->length == n &&
+                (n == 0 || memcmp(v->text, s, n) == 0)) {
+                return v;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void str_table_insert(Host *h, Value *v) {
+    if (h->str_table_count + h->str_table_tombstones >= (STRING_TABLE_CAP * 3u) / 4u) {
+        str_table_rehash(h);
+    }
+    if (h->str_table_count >= (STRING_TABLE_CAP * 3u) / 4u) {
+        v->interned = 0;
+        return;
+    }
+    uint32_t idx = (uint32_t)(v->str_hash & STRING_TABLE_MASK);
+    for (uint32_t step = 0; step < STRING_TABLE_CAP; step++) {
+        uint32_t pos = (idx + step) & STRING_TABLE_MASK;
+        uint32_t slot = h->str_table[pos];
+        if (slot == STR_SLOT_EMPTY || slot == STR_SLOT_TOMBSTONE) {
+            if (slot == STR_SLOT_TOMBSTONE && h->str_table_tombstones > 0) {
+                h->str_table_tombstones--;
+            }
+            h->str_table[pos] = v->id;
+            h->str_table_count++;
+            v->interned = 1;
+            return;
+        }
+    }
+    v->interned = 0;
+}
+
+static void str_table_remove(Host *h, Value *v) {
+    if (!v->interned) return;
+    uint32_t idx = (uint32_t)(v->str_hash & STRING_TABLE_MASK);
+    for (uint32_t step = 0; step < STRING_TABLE_CAP; step++) {
+        uint32_t pos = (idx + step) & STRING_TABLE_MASK;
+        uint32_t slot = h->str_table[pos];
+        if (slot == STR_SLOT_EMPTY) break;
+        if (slot == v->id) {
+            h->str_table[pos] = STR_SLOT_TOMBSTONE;
+            if (h->str_table_count > 0) h->str_table_count--;
+            h->str_table_tombstones++;
+            break;
+        }
+    }
+    v->interned = 0;
+}
+
 static Value *value(Host *h, Kind kind) {
-    if (h->value_count >= MAX_VALUES) fail("host value limit exceeded");
-    Value *v = allocate(sizeof(*v));
+    uint32_t id;
+    Value *v;
+    if (h->free_count > 0) {
+        id = h->free_slots[--h->free_count];
+        v = h->slab[id];
+        memset(v, 0, sizeof(*v));
+    } else {
+        if (h->value_count >= MAX_VALUES) fail("host value limit exceeded");
+        id = h->value_count++;
+        v = allocate(sizeof(*v));
+        h->slab[id] = v;
+    }
     v->kind = kind;
-    v->id = h->value_count;
-    h->values[h->value_count++] = v;
+    v->id = id;
+    h->values[id] = v;
     return v;
 }
+
+static const char *finalize_ref(Host *h, uint32_t id) {
+    if (id >= h->value_count) return "invalid finalized reference";
+    if (id < RESERVED_VALUES) return m3Err_none;
+    Value *v = h->values[id];
+    if (!v) return m3Err_none;
+    if (v->ref_count > 0) v->ref_count--;
+    if (v->ref_count == 0 && v->stored && !v->pinned) {
+        if (v->kind == STRING && v->interned) {
+            str_table_remove(h, v);
+        }
+        Property *p = v->properties;
+        while (p) {
+            Property *next = p->next;
+            p->key = NULL;
+            p->value = NULL;
+            p->next = h->free_properties;
+            h->free_properties = p;
+            if (h->property_count > 0) h->property_count--;
+            p = next;
+        }
+        v->properties = NULL;
+        v->items = NULL;
+        v->text = NULL;
+        v->length = 0;
+        h->values[id] = NULL;
+        h->free_slots[h->free_count++] = id;
+    }
+    return m3Err_none;
+}
+
 static Value *number(Host *h, double n) {
-    if (n == 0 && h->value_count > 1) return h->values[1];
+    if (n == 0 && h->value_count > 1 && h->values[1]) return h->values[1];
     Value *v = value(h, NUMBER);
     v->number = n;
     return v;
 }
 static Value *string(Host *h, const char *s, size_t n) {
-    for (uint32_t i = 7; i < h->value_count; i++) {
-        Value *v = h->values[i];
-        if (v->kind == STRING && v->length == n && !memcmp(v->text, s, n)) return v;
-    }
+    uint64_t hash = fnv1a_64((const uint8_t *)s, n);
+    Value *existing = str_table_lookup(h, s, n, hash);
+    if (existing) return existing;
     Value *v = value(h, STRING);
     v->text = copy_string(s, n);
     v->length = n;
+    v->str_hash = hash;
+    str_table_insert(h, v);
     return v;
 }
 static Value *function(Host *h, const char *name, double id) {
@@ -130,11 +298,18 @@ static Value *function(Host *h, const char *name, double id) {
 }
 static void set(Host *h, Value *v, const char *key, Value *item) {
     if (v->kind != OBJECT && v->kind != FUNCTION) fail("property target is not an object");
+    if (v == h->global && item) item->pinned = 1;
     for (Property *p = v->properties; p; p = p->next) {
         if (!strcmp(p->key, key)) { p->value = item; return; }
     }
     if (++h->property_count > MAX_PROPERTIES) fail("host property limit exceeded");
-    Property *p = allocate(sizeof(*p));
+    Property *p;
+    if (h->free_properties) {
+        p = h->free_properties;
+        h->free_properties = p->next;
+    } else {
+        p = allocate(sizeof(*p));
+    }
     p->key = copy_string(key, strlen(key));
     p->value = item;
     p->next = v->properties;
@@ -182,7 +357,7 @@ static Value *load(Host *h, uint64_t p) {
     if (n == 0) return h->undefined;
     if (!isnan(n)) return number(h, n);
     uint32_t id = (uint32_t)bits;
-    if (id >= h->value_count) fail("invalid Go reference id");
+    if (id >= h->value_count || !h->values[id]) fail("invalid Go reference id");
     return h->values[id];
 }
 static void store(Host *h, uint64_t p, Value *v) {
@@ -192,6 +367,10 @@ static void store(Host *h, uint64_t p, Value *v) {
         memcpy(&bits, &v->number, 8);
         put64(h, p, bits);
         return;
+    }
+    if (v->id >= RESERVED_VALUES) {
+        v->ref_count++;
+        v->stored = 1;
     }
     uint32_t type = (v->kind == STRING) ? 2 : (v->kind == FUNCTION) ? 4 :
         (v->kind == OBJECT || v->kind == ARRAY || v->kind == BYTES) ? 1 : 0;
@@ -223,6 +402,44 @@ static Value *as_string(Host *h, Value *v) {
     else if (v->kind == NUMBER) { snprintf(formatted, sizeof(formatted), "%.17g", v->number); text = formatted; }
     else fail("unsupported JavaScript string conversion");
     return string(h, text, strlen(text));
+}
+
+static const char *fill_random(Host *h, uint8_t *target, size_t length) {
+    size_t done = 0;
+    while (done < length) {
+#if defined(__linux__) && defined(SYS_getrandom)
+        if (!h->getrandom_enosys) {
+            long n = syscall(SYS_getrandom, target + done, length - done, 0);
+            if (n > 0) {
+                done += (size_t)n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == ENOSYS) {
+                h->getrandom_enosys = 1;
+            } else {
+                return "system random source read failed";
+            }
+        }
+#endif
+        if (h->urandom_fd < 0) {
+            int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+            flags |= O_CLOEXEC;
+#endif
+            h->urandom_fd = open("/dev/urandom", flags);
+            if (h->urandom_fd < 0) return "system random source unavailable";
+        }
+        ssize_t n = read(h->urandom_fd, target + done, length - done);
+        if (n > 0) {
+            done += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return "system random source read failed";
+        }
+    }
+    return m3Err_none;
 }
 
 enum {
@@ -279,11 +496,8 @@ static const void *host_call(IM3Runtime runtime, IM3ImportContext context,
     case RANDOM: {
         offset = u64(h, sp + 8); length = u64(h, sp + 16);
         uint8_t *target = memory(h, offset, (size_t)length);
-        FILE *random = fopen("/dev/urandom", "rb");
-        if (!random) return "system random source unavailable";
-        size_t count = fread(target, 1, (size_t)length, random);
-        fclose(random);
-        if (count != length) return "system random source read failed";
+        const char *err = fill_random(h, target, (size_t)length);
+        if (err != m3Err_none) return err;
         break;
     }
     case NANOTIME:
@@ -294,10 +508,11 @@ static const void *host_call(IM3Runtime runtime, IM3ImportContext context,
         if (clock_gettime(CLOCK_REALTIME, &ts)) return "wall clock unavailable";
         put64(h, sp + 8, (uint64_t)ts.tv_sec); put32(h, sp + 16, (uint32_t)ts.tv_nsec);
         break;
-    case FINALIZE:
-        /* The one-request arena retains references until this call returns. */
-        if (u32(h, sp + 8) >= h->value_count) return "invalid finalized reference";
+    case FINALIZE: {
+        const char *err = finalize_ref(h, u32(h, sp + 8));
+        if (err != m3Err_none) return err;
         break;
+    }
     case STRING_VALUE:
         length = u64(h, sp + 16); offset = u64(h, sp + 8);
         if (length > BILI_MAX_INPUT) return "Go string limit exceeded";
@@ -384,6 +599,7 @@ static const void *host_call(IM3Runtime runtime, IM3ImportContext context,
 }
 
 static void initialize_values(Host *h) {
+    h->urandom_fd = -1;
     number(h, NAN);
     number(h, 0);
     value(h, NULL_VALUE);
@@ -402,6 +618,9 @@ static void initialize_values(Host *h) {
     const char *names[] = { "O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND", "O_EXCL", "O_DIRECTORY" };
     for (unsigned i = 0; i < sizeof(names)/sizeof(names[0]); i++) set(h, constants, names[i], number(h, -1));
     set(h, h->go, "_pendingEvent", h->values[2]);
+    for (uint32_t i = 0; i < h->value_count; i++) {
+        if (h->values[i]) h->values[i]->pinned = 1;
+    }
 }
 static Value *from_json(Host *h, const cJSON *json, unsigned depth) {
     if (depth > MAX_DEPTH) fail("JSON nesting limit exceeded");
@@ -500,6 +719,7 @@ static Value *complete_callback(Host *h, IM3Function resume, Value *event) {
 typedef struct {
     uint8_t *wasm_copy;
     size_t wasm_length;
+    uint64_t wasm_hash;
     Host *host;
     IM3Function resume;
     Allocation *allocations;
@@ -511,6 +731,10 @@ static PooledHost pooled_host;
 static void destroy_pooled_host(void) {
     Host *h = pooled_host.host;
     if (h) {
+        if (h->urandom_fd >= 0) {
+            close(h->urandom_fd);
+            h->urandom_fd = -1;
+        }
         if (h->module && !pooled_host.module_loaded) m3_FreeModule(h->module);
         if (h->runtime) m3_FreeRuntime(h->runtime);
         if (h->env) m3_FreeEnvironment(h->env);
@@ -552,7 +776,8 @@ static void dispatch_callback(Job *job, Host *h, IM3Function resume, const char 
 }
 
 static void run_request(Job *job, const char *wasm_path, const uint8_t *wasm_bytes,
-    size_t wasm_length, const char *input, int allow_pool, int *used_pool, IM3Function *out_resume) {
+    size_t wasm_length, const char *input, int allow_pool, int pool_hit,
+    int *used_pool, IM3Function *out_resume) {
     size_t used = strnlen(input, BILI_MAX_INPUT + 1u);
     if (used > BILI_MAX_INPUT) fail("request input limit exceeded");
     const char *end = NULL;
@@ -564,14 +789,9 @@ static void run_request(Job *job, const char *wasm_path, const uint8_t *wasm_byt
     if (!cJSON_IsString(fn) || !cJSON_IsArray(args_json)) fail("request requires function string and args array");
     if (strcmp(fn->valuestring, "y1_z2w2a3") && strcmp(fn->valuestring, "c1_r9k2m7")) fail("function is not permitted");
 
-    if (allow_pool && wasm_bytes && pooled_host.host &&
-        pooled_host.wasm_length == wasm_length &&
-        !pooled_host.host->exited &&
-        pooled_host.host->value_count < MAX_VALUES - 4096u &&
-        pooled_host.host->property_count < MAX_PROPERTIES - 4096u &&
-        pooled_host.allocated < (MAX_ARENA / 2u) &&
-        memcmp(pooled_host.wasm_copy, wasm_bytes, wasm_length) == 0) {
-        /* Warm path: reuse already parsed, loaded, and Go-initialized runtime. */
+    if (allow_pool && pool_hit && pooled_host.host) {
+        /* Warm path: reuse already parsed, loaded, and Go-initialized runtime
+         * without re-scanning wasm_bytes (fingerprint + length already verified). */
         *used_pool = 1;
         job->host = pooled_host.host;
         job->allocations = pooled_host.allocations;
@@ -618,6 +838,10 @@ static void cleanup(Job *job) {
     if (job->open_file) fclose(job->open_file);
     Host *h = job->host;
     if (h) {
+        if (h->urandom_fd >= 0) {
+            close(h->urandom_fd);
+            h->urandom_fd = -1;
+        }
         if (h->module && !job->module_loaded) m3_FreeModule(h->module);
         if (h->runtime) m3_FreeRuntime(h->runtime);
         if (h->env) m3_FreeEnvironment(h->env);
@@ -637,17 +861,24 @@ static int run_input(const char *wasm_path, const uint8_t *wasm_bytes, size_t wa
     Job *job = calloc(1, sizeof(*job));
     if (!job) return 1;
     int allow_pool = (wasm_bytes != NULL);
+    int pool_hit = 0;
     int used_pool = 0;
+    uint64_t wasm_hash = 0;
     uint8_t *cold_copy = NULL;
     const uint8_t *effective_bytes = wasm_bytes;
     if (allow_pool) {
+        wasm_hash = fnv1a_64(wasm_bytes, wasm_length);
+        uint32_t live_values = pooled_host.host
+            ? (pooled_host.host->value_count - pooled_host.host->free_count)
+            : 0u;
         if (pooled_host.host &&
             pooled_host.wasm_length == wasm_length &&
+            pooled_host.wasm_hash == wasm_hash &&
             !pooled_host.host->exited &&
-            pooled_host.host->value_count < MAX_VALUES - 4096u &&
+            live_values < MAX_VALUES - 4096u &&
             pooled_host.host->property_count < MAX_PROPERTIES - 4096u &&
-            pooled_host.allocated < (MAX_ARENA / 2u) &&
-            memcmp(pooled_host.wasm_copy, wasm_bytes, wasm_length) == 0) {
+            pooled_host.allocated < (MAX_ARENA / 2u)) {
+            pool_hit = 1;
             effective_bytes = pooled_host.wasm_copy;
         } else {
             cold_copy = malloc(wasm_length);
@@ -665,7 +896,8 @@ static int run_input(const char *wasm_path, const uint8_t *wasm_bytes, size_t wa
     active_job = job;
     int status = setjmp(job->failure);
     if (status == 0) {
-        run_request(job, wasm_path, effective_bytes, wasm_length, request_json, allow_pool, &used_pool, &resume_fn);
+        run_request(job, wasm_path, effective_bytes, wasm_length, request_json,
+                    allow_pool, pool_hit, &used_pool, &resume_fn);
     } else {
         cJSON *failure = cJSON_CreateObject();
         if (failure && cJSON_AddBoolToObject(failure, "ok", 0) &&
@@ -681,6 +913,7 @@ static int run_input(const char *wasm_path, const uint8_t *wasm_bytes, size_t wa
                 destroy_pooled_host();
                 pooled_host.wasm_copy = cold_copy;
                 pooled_host.wasm_length = wasm_length;
+                pooled_host.wasm_hash = wasm_hash;
                 cold_copy = NULL;
             }
             pooled_host.host = job->host;

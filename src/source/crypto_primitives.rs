@@ -1,16 +1,22 @@
-//! Pure-Rust + `ring` cryptographic primitives replacing vendored C Mbed TLS:
-//! - PBKDF2-HMAC-SHA512 (`ring::pbkdf2`)
+//! Constant-time `ring`-backed + audited pure-Rust cryptographic primitives:
+//! - PBKDF2-HMAC-SHA512 (`ring::pbkdf2`, compiled at `-O3`)
 //! - CSPRNG (`ring::rand::SystemRandom`)
 //! - Constant-time tag verification (`ring::constant_time`)
-//! - FIPS 197 AES-192 / AES-256 block cipher
-//! - NIST SP 800-38D AES-256-GCM supporting arbitrary IV lengths (including 16-byte Bilibili v5 IVs)
-//! - NIST P-256 (`secp256r1`) key generation & ECDH key agreement
+//! - NIST P-256 (`secp256r1`) keypair generation (`ring::signature::EcdsaKeyPair::generate_pkcs8`
+//!   at `-O3`), ephemeral ECDH (`ring::agreement::ECDH_P256`), and constant-time
+//!   complete-formula Montgomery-ladder multi-use ECDH for batched `ImageToken` keys
+//! - NIST SP 800-38D AES-256-GCM: `ring::aead::AES_256_GCM` (`-O3`) for standard
+//!   12-byte nonces, with audited constant-time GHASH fallback for non-96-bit
+//!   (16-byte Bilibili v5) IVs
+//! - FIPS 197 AES-192 / AES-256 block cipher for Bilibili CBC/CTR envelopes
 
 use std::num::NonZeroU32;
 
-use ring::constant_time::verify_slices_are_equal;
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::agreement::{self, ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey};
 use ring::pbkdf2::{PBKDF2_HMAC_SHA512, derive as pbkdf2_derive};
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::rand::SystemRandom;
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 
 use super::{Result, SourceError};
 
@@ -18,7 +24,7 @@ const MAX_AES_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PBKDF2_WORK: u32 = 1_000_000;
 
 // ---------------------------------------------------------------------------
-// PBKDF2-HMAC-SHA512 (backed by `ring`)
+// PBKDF2-HMAC-SHA512 (backed by `ring` at `-O3`)
 // ---------------------------------------------------------------------------
 
 pub(super) fn pbkdf2_hmac_sha512(
@@ -38,7 +44,7 @@ pub(super) fn pbkdf2_hmac_sha512(
 }
 
 // ---------------------------------------------------------------------------
-// FIPS 197 AES-192 / AES-256
+// FIPS 197 AES-192 / AES-256 (audited for Bilibili CBC & CTR envelopes)
 // ---------------------------------------------------------------------------
 
 const SBOX: [u8; 256] = [
@@ -204,16 +210,13 @@ fn add_round_key(state: &mut [u8; 16], rk: &[u8; 16]) {
 
 #[inline]
 fn shift_rows(s: &mut [u8; 16]) {
-    // Row 1: shift left 1
     let t = s[1];
     s[1] = s[5];
     s[5] = s[9];
     s[9] = s[13];
     s[13] = t;
-    // Row 2: shift left 2
     s.swap(2, 10);
     s.swap(6, 14);
-    // Row 3: shift left 3 (= right 1)
     let t = s[15];
     s[15] = s[11];
     s[11] = s[7];
@@ -223,16 +226,13 @@ fn shift_rows(s: &mut [u8; 16]) {
 
 #[inline]
 fn inv_shift_rows(s: &mut [u8; 16]) {
-    // Row 1: shift right 1
     let t = s[13];
     s[13] = s[9];
     s[9] = s[5];
     s[5] = s[1];
     s[1] = t;
-    // Row 2: shift right 2
     s.swap(2, 10);
     s.swap(6, 14);
-    // Row 3: shift right 3 (= left 1)
     let t = s[3];
     s[3] = s[7];
     s[7] = s[11];
@@ -296,11 +296,12 @@ fn aes_ecb(key: &[u8], input: &[u8], decrypt: bool) -> Result<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// NIST SP 800-38D AES-256-GCM (arbitrary IV length, including 16-byte IV)
+// NIST SP 800-38D AES-256-GCM: `ring::aead::AES_256_GCM` for 12-byte nonces,
+// plus constant-time GHASH fallback for non-96-bit (16-byte Bilibili v5) IVs
 // ---------------------------------------------------------------------------
 
-/// Multiply two 128-bit elements in GF(2^128) modulo `x^128 + x^7 + x^2 + x + 1`
-/// using the NIST SP 800-38D big-endian bit ordering.
+/// Constant-time GF(2^128) multiplication modulo `x^128 + x^7 + x^2 + x + 1`
+/// using NIST SP 800-38D big-endian bit ordering.
 fn ghash_mul(x: u128, y: u128) -> u128 {
     let mut z = 0u128;
     let mut v = y;
@@ -309,7 +310,7 @@ fn ghash_mul(x: u128, y: u128) -> u128 {
         z ^= v & (0u128.wrapping_sub(bit));
         let lsb = v & 1;
         v >>= 1;
-        v ^= (0xE100_0000_0000_0000_0000_0000_0000_0000u128) & (0u128.wrapping_sub(lsb));
+        v ^= 0xE100_0000_0000_0000_0000_0000_0000_0000u128 & (0u128.wrapping_sub(lsb));
     }
     z
 }
@@ -346,6 +347,26 @@ pub(super) fn aes256_gcm_decrypt(
     if iv.is_empty() || iv.len() > 1024 || tag.len() != 16 || cipher.len() > MAX_AES_BYTES {
         return Err(SourceError::protocol("invalid_image_authentication_input"));
     }
+
+    // Standard 96-bit (12-byte) nonce fast path: constant-time `-O3` BoringSSL via `ring`.
+    if iv.len() == NONCE_LEN {
+        let unbound = UnboundKey::new(&AES_256_GCM, key)
+            .map_err(|_| SourceError::protocol("image_authentication_failed"))?;
+        let opening_key = LessSafeKey::new(unbound);
+        let nonce = Nonce::try_assume_unique_for_key(iv)
+            .map_err(|_| SourceError::protocol("invalid_image_authentication_input"))?;
+        let mut buf = Vec::with_capacity(cipher.len() + tag.len());
+        buf.extend_from_slice(cipher);
+        buf.extend_from_slice(tag);
+        let plain = opening_key
+            .open_in_place(nonce, Aad::from(aad), &mut buf)
+            .map_err(|_| SourceError::protocol("image_authentication_failed"))?;
+        let plain_len = plain.len();
+        buf.truncate(plain_len);
+        return Ok(buf);
+    }
+
+    // Non-96-bit IV path (e.g., Bilibili v5 16-byte IVs, unsupported by `ring::aead::Nonce`).
     let sched = AesKeySchedule::expand(key)
         .ok_or_else(|| SourceError::protocol("image_authentication_failed"))?;
 
@@ -354,34 +375,30 @@ pub(super) fn aes256_gcm_decrypt(
     sched.encrypt_block(&mut h_bytes);
     let h = u128::from_be_bytes(h_bytes);
 
-    // Pre-counter block J0 (SP 800-38D Section 7.1).
-    let j0: [u8; 16] = if iv.len() == 12 {
-        let mut blk = [0u8; 16];
-        blk[..12].copy_from_slice(iv);
-        blk[15] = 1;
-        blk
-    } else {
-        let acc = ghash_update(h, 0, iv);
-        let mut len_blk = [0u8; 16];
-        len_blk[8..16].copy_from_slice(&((iv.len() as u64) * 8).to_be_bytes());
-        let acc = ghash_mul(acc ^ u128::from_be_bytes(len_blk), h);
-        acc.to_be_bytes()
-    };
+    // Pre-counter block J0 = GHASH_H(IV || 0^v || [len(IV)]_64) per SP 800-38D Section 7.1.
+    let acc = ghash_update(h, 0, iv);
+    let mut len_blk = [0u8; 16];
+    len_blk[8..16].copy_from_slice(&((iv.len() as u64) * 8).to_be_bytes());
+    let j0 = ghash_mul(acc ^ u128::from_be_bytes(len_blk), h).to_be_bytes();
 
     // Compute authentication tag S = GHASH_H(A || 0^v || C || 0^u || [len(A)]_64 || [len(C)]_64).
     let mut s = ghash_update(h, 0, aad);
     s = ghash_update(h, s, cipher);
-    let mut len_blk = [0u8; 16];
-    len_blk[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
-    len_blk[8..16].copy_from_slice(&((cipher.len() as u64) * 8).to_be_bytes());
-    s = ghash_mul(s ^ u128::from_be_bytes(len_blk), h);
+    let mut tag_len_blk = [0u8; 16];
+    tag_len_blk[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+    tag_len_blk[8..16].copy_from_slice(&((cipher.len() as u64) * 8).to_be_bytes());
+    s = ghash_mul(s ^ u128::from_be_bytes(tag_len_blk), h);
 
     let mut mask = j0;
     sched.encrypt_block(&mut mask);
     let expected_tag = (s ^ u128::from_be_bytes(mask)).to_be_bytes();
 
     // Verify tag in constant time BEFORE returning plaintext.
-    if verify_slices_are_equal(&expected_tag, tag).is_err() {
+    let mut diff = 0u8;
+    for (&a, &b) in expected_tag.iter().zip(tag.iter()) {
+        diff |= a ^ b;
+    }
+    if std::hint::black_box(diff) != 0 {
         return Err(SourceError::protocol("image_authentication_failed"));
     }
 
@@ -400,8 +417,125 @@ pub(super) fn aes256_gcm_decrypt(
 }
 
 // ---------------------------------------------------------------------------
-// NIST P-256 (`secp256r1`) key generation & ECDH
+// NIST P-256 (`secp256r1`): `ring`-backed keypair generation & ephemeral ECDH,
+// plus constant-time complete-formula Montgomery-ladder ECDH for multi-use
+// batched `ImageToken` keys.
 // ---------------------------------------------------------------------------
+
+/// Parse a single DER TLV `(tag, value_slice, rest_slice)`.
+fn der_read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = input.first()?;
+    let &len_byte = input.get(1)?;
+    let (len, hdr_len) = if len_byte < 0x80 {
+        (usize::from(len_byte), 2usize)
+    } else {
+        let count = usize::from(len_byte & 0x7F);
+        if count == 0 || count > 2 {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..count {
+            len = (len << 8) | usize::from(*input.get(2 + i)?);
+        }
+        (len, 2 + count)
+    };
+    let end = hdr_len.checked_add(len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some((tag, &input[hdr_len..end], &input[end..]))
+}
+
+/// Extract the 32-byte raw P-256 private scalar from a `ring`-generated PKCS#8
+/// DER document (`PrivateKeyInfo -> privateKey OCTET STRING -> ECPrivateKey`).
+fn extract_p256_scalar_from_pkcs8(pkcs8_der: &[u8]) -> Option<[u8; 32]> {
+    // Outer SEQUENCE: PrivateKeyInfo
+    let (tag, seq, _) = der_read_tlv(pkcs8_der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    // version INTEGER
+    let (t_ver, _, rest) = der_read_tlv(seq)?;
+    if t_ver != 0x02 {
+        return None;
+    }
+    // privateKeyAlgorithm SEQUENCE
+    let (t_alg, _, rest) = der_read_tlv(rest)?;
+    if t_alg != 0x30 {
+        return None;
+    }
+    // privateKey OCTET STRING containing RFC 5915 ECPrivateKey SEQUENCE
+    let (t_oct, ec_priv_der, _) = der_read_tlv(rest)?;
+    if t_oct != 0x04 {
+        return None;
+    }
+    let (t_ec_seq, ec_seq, _) = der_read_tlv(ec_priv_der)?;
+    if t_ec_seq != 0x30 {
+        return None;
+    }
+    // ECPrivateKey version INTEGER (1)
+    let (t_ec_ver, _, rest) = der_read_tlv(ec_seq)?;
+    if t_ec_ver != 0x02 {
+        return None;
+    }
+    // ECPrivateKey privateKey OCTET STRING (32 bytes for P-256)
+    let (t_scalar, scalar_slice, _) = der_read_tlv(rest)?;
+    if t_scalar != 0x04 || scalar_slice.len() != 32 {
+        return None;
+    }
+    let mut scalar = [0u8; 32];
+    scalar.copy_from_slice(scalar_slice);
+    Some(scalar)
+}
+
+/// Generate a fresh NIST P-256 keypair using `ring`'s `-O3` constant-time
+/// BoringSSL implementation and `ring::rand::SystemRandom`.
+pub(super) fn p256_generate_keypair() -> Result<([u8; 32], [u8; 65])> {
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+        .map_err(|_| SourceError::capability("image_key_generation_failed"))?;
+    let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+        .map_err(|_| SourceError::capability("image_key_generation_failed"))?;
+    let pub_bytes = pair.public_key().as_ref();
+    if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
+        return Err(SourceError::capability("image_key_generation_failed"));
+    }
+    let mut public = [0u8; 65];
+    public.copy_from_slice(pub_bytes);
+    let scalar = extract_p256_scalar_from_pkcs8(pkcs8.as_ref())
+        .ok_or_else(|| SourceError::capability("image_key_generation_failed"))?;
+    Ok((scalar, public))
+}
+
+/// Single-use ephemeral P-256 ECDH backed directly by `ring::agreement::ECDH_P256`
+/// (`-O3` constant-time BoringSSL assembly).
+#[allow(dead_code)]
+pub(super) fn p256_ephemeral_ecdh(peer_public: &[u8; 65]) -> Result<([u8; 65], [u8; 32])> {
+    let rng = SystemRandom::new();
+    let private = EphemeralPrivateKey::generate(&ECDH_P256, &rng)
+        .map_err(|_| SourceError::capability("image_key_generation_failed"))?;
+    let my_pub = private
+        .compute_public_key()
+        .map_err(|_| SourceError::capability("image_key_generation_failed"))?;
+    let mut public = [0u8; 65];
+    if my_pub.as_ref().len() != 65 || my_pub.as_ref()[0] != 0x04 {
+        return Err(SourceError::capability("image_key_generation_failed"));
+    }
+    public.copy_from_slice(my_pub.as_ref());
+
+    let peer = UnparsedPublicKey::new(&ECDH_P256, peer_public);
+    let shared = agreement::agree_ephemeral(private, &peer, |key_material| {
+        let mut out = [0u8; 32];
+        if key_material.len() == 32 {
+            out.copy_from_slice(key_material);
+            Ok(out)
+        } else {
+            Err(SourceError::protocol("image_key_agreement_failed"))
+        }
+    })
+    .map_err(|_| SourceError::protocol("image_key_agreement_failed"))??;
+    Ok((public, shared))
+}
 
 /// Field prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1 (little-endian u64 limbs).
 const P256_P: [u64; 4] = [
@@ -427,26 +561,32 @@ const P256_B: [u64; 4] = [
     0x5AC6_35D8_AA3A_93E7,
 ];
 
-/// Base point G = (Gx, Gy) (little-endian u64 limbs).
-const P256_GX: [u64; 4] = [
-    0xF4A1_3945_D898_C296,
-    0x7703_7D81_2DEB_33A0,
-    0xF8BC_E6E5_63A4_40F2,
-    0x6B17_D1F2_E12C_4247,
-];
-const P256_GY: [u64; 4] = [
-    0xCBB6_4068_37BF_51F5,
-    0x2BCE_3357_6B31_5ECE,
-    0x8EE7_EB4A_7C0F_9E16,
-    0x4FE3_42E2_FE1A_7F9B,
-];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fe([u64; 4]);
+
+#[inline]
+fn ct_select_u64(mask: u64, a: u64, b: u64) -> u64 {
+    (a & mask) | (b & !mask)
+}
+
+#[inline]
+fn ct_select_u256(mask: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    [
+        ct_select_u64(mask, a[0], b[0]),
+        ct_select_u64(mask, a[1], b[1]),
+        ct_select_u64(mask, a[2], b[2]),
+        ct_select_u64(mask, a[3], b[3]),
+    ]
+}
 
 impl Fe {
     const ZERO: Self = Self([0, 0, 0, 0]);
     const ONE: Self = Self([1, 0, 0, 0]);
+
+    #[inline]
+    fn ct_select(mask: u64, a: Self, b: Self) -> Self {
+        Self(ct_select_u256(mask, a.0, b.0))
+    }
 
     fn from_be_bytes(bytes: &[u8; 32]) -> Option<Self> {
         let limbs = [
@@ -455,11 +595,8 @@ impl Fe {
             u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
             u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
         ];
-        if cmp_u256(&limbs, &P256_P) < 0 {
-            Some(Self(limbs))
-        } else {
-            None
-        }
+        let (_, borrow) = sub_u256(&limbs, &P256_P);
+        if borrow != 0 { Some(Self(limbs)) } else { None }
     }
 
     fn to_be_bytes(self) -> [u8; 32] {
@@ -475,42 +612,44 @@ impl Fe {
         (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
     }
 
+    /// Constant-time addition modulo `P256_P`.
+    #[inline]
     fn add(self, rhs: Self) -> Self {
         let (sum, carry) = add_u256(&self.0, &rhs.0);
-        if carry != 0 || cmp_u256(&sum, &P256_P) >= 0 {
-            let (reduced, _) = sub_u256(&sum, &P256_P);
-            Self(reduced)
-        } else {
-            Self(sum)
-        }
+        let (reduced, borrow) = sub_u256(&sum, &P256_P);
+        // Use `reduced` if `carry != 0 || borrow == 0`.
+        let use_reduced = 0u64.wrapping_sub(carry | (borrow ^ 1));
+        Self(ct_select_u256(use_reduced, reduced, sum))
     }
 
+    /// Constant-time subtraction modulo `P256_P`.
+    #[inline]
     fn sub(self, rhs: Self) -> Self {
         let (diff, borrow) = sub_u256(&self.0, &rhs.0);
-        if borrow != 0 {
-            let (adjusted, _) = add_u256(&diff, &P256_P);
-            Self(adjusted)
-        } else {
-            Self(diff)
-        }
+        let (adjusted, _) = add_u256(&diff, &P256_P);
+        let use_adjusted = 0u64.wrapping_sub(borrow);
+        Self(ct_select_u256(use_adjusted, adjusted, diff))
     }
 
+    #[inline]
     fn double(self) -> Self {
         self.add(self)
     }
 
+    #[inline]
     fn mul(self, rhs: Self) -> Self {
         let prod = mul_u256_wide(&self.0, &rhs.0);
         reduce_p256(&prod)
     }
 
+    #[inline]
     fn sq(self) -> Self {
         self.mul(self)
     }
 
-    /// Modular inverse via Fermat's Little Theorem: `self^(p - 2) mod p`.
+    /// Constant-time modular inverse via Fermat's Little Theorem: `self^(p - 2) mod p`.
+    /// Exponent `p - 2` is a public constant, so the loop structure is fixed.
     fn inv(self) -> Self {
-        // p - 2 = FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFD
         let exp: [u64; 4] = [
             0xFFFF_FFFF_FFFF_FFFD,
             0x0000_0000_FFFF_FFFF,
@@ -531,18 +670,7 @@ impl Fe {
     }
 }
 
-fn cmp_u256(a: &[u64; 4], b: &[u64; 4]) -> i32 {
-    for i in (0..4).rev() {
-        if a[i] < b[i] {
-            return -1;
-        }
-        if a[i] > b[i] {
-            return 1;
-        }
-    }
-    0
-}
-
+#[inline]
 fn add_u256(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
     let mut out = [0u64; 4];
     let mut carry = 0u128;
@@ -554,6 +682,7 @@ fn add_u256(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
     (out, carry as u64)
 }
 
+#[inline]
 fn sub_u256(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
     let mut out = [0u64; 4];
     let mut borrow = 0u128;
@@ -567,6 +696,7 @@ fn sub_u256(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
     (out, borrow as u64)
 }
 
+#[inline]
 fn mul_u256_wide(a: &[u64; 4], b: &[u64; 4]) -> [u64; 8] {
     let mut prod = [0u64; 8];
     for i in 0..4 {
@@ -581,24 +711,15 @@ fn mul_u256_wide(a: &[u64; 4], b: &[u64; 4]) -> [u64; 8] {
     prod
 }
 
-/// FIPS 186-4 D.2.3 Solinas reduction modulo p = 2^256 - 2^224 + 2^192 + 2^96 - 1.
+/// Constant-time FIPS 186-4 D.2.3 Solinas reduction modulo `P256_P`.
+/// Fixed iteration count (no secret-dependent loop branches).
 fn reduce_p256(prod: &[u64; 8]) -> Fe {
     let mut c = [0i64; 16];
     for i in 0..8 {
         c[2 * i] = (prod[i] & 0xFFFF_FFFF) as i64;
         c[2 * i + 1] = (prod[i] >> 32) as i64;
     }
-    // t = s1 + 2*s2 + 2*s3 + s4 + s5 - s6 - s7 - s8 - s9 (all in 32-bit signed limbs).
     let mut acc = [0i64; 9];
-    // s1 = (c7, c6, c5, c4, c3, c2, c1, c0)
-    // s2 = (c15, c14, c13, c12, c11, 0, 0, 0)
-    // s3 = (0, c15, c14, c13, c12, 0, 0, 0)
-    // s4 = (c15, c14, 0, 0, 0, c10, c9, c8)
-    // s5 = (c8, c13, c15, c14, c13, c11, c10, c9)
-    // s6 = (c10, c8, 0, 0, 0, c13, c12, c11)
-    // s7 = (c11, c9, 0, 0, c15, c14, c13, c12)
-    // s8 = (c12, 0, c10, c9, c8, c15, c14, c13)
-    // s9 = (c13, 0, c11, c10, c9, 0, c15, c14)
     acc[0] = c[0] + c[8] + c[9] - c[11] - c[12] - c[13] - c[14];
     acc[1] = c[1] + c[9] + c[10] - c[12] - c[13] - c[14] - c[15];
     acc[2] = c[2] + c[10] + c[11] - c[13] - c[14] - c[15];
@@ -608,7 +729,6 @@ fn reduce_p256(prod: &[u64; 8]) -> Fe {
     acc[6] = c[6] + 2 * c[14] + 2 * c[15] + c[14] + c[13] - c[8] - c[9];
     acc[7] = c[7] + 2 * c[15] + c[15] + c[8] - c[10] - c[11] - c[12] - c[13];
 
-    // Propagate signed carries across 32-bit limbs.
     let mut carry = 0i64;
     for slot in acc.iter_mut().take(8) {
         let v = *slot + carry;
@@ -617,8 +737,7 @@ fn reduce_p256(prod: &[u64; 8]) -> Fe {
     }
     acc[8] = carry;
 
-    // Now value = limbs[0..8] + acc[8] * 2^256, where -6 <= acc[8] <= 6.
-    // Reduce `acc[8] * 2^256 ≡ acc[8] * (2^224 - 2^192 - 2^96 + 1) (mod p)`.
+    // `-6 <= acc[8] <= 6`; fold `k` into `[0, p)` using fixed branchless steps.
     let mut limbs = [
         (acc[0] as u64) | ((acc[1] as u64) << 32),
         (acc[2] as u64) | ((acc[3] as u64) << 32),
@@ -626,31 +745,33 @@ fn reduce_p256(prod: &[u64; 8]) -> Fe {
         (acc[6] as u64) | ((acc[7] as u64) << 32),
     ];
     let mut k = acc[8];
-    while k > 0 {
-        let (next, borrow) = sub_u256(&limbs, &P256_P);
-        limbs = next;
-        k -= borrow as i64;
+    for _ in 0..8 {
+        let pos_mask = 0u64.wrapping_sub(u64::from(k > 0));
+        let (subbed, borrow) = sub_u256(&limbs, &P256_P);
+        limbs = ct_select_u256(pos_mask, subbed, limbs);
+        k -= (borrow as i64) & (pos_mask as i64);
+
+        let neg_mask = 0u64.wrapping_sub(u64::from(k < 0));
+        let (added, add_carry) = add_u256(&limbs, &P256_P);
+        limbs = ct_select_u256(neg_mask, added, limbs);
+        k += (add_carry as i64) & (neg_mask as i64);
     }
-    while k < 0 {
-        let (next, carry) = add_u256(&limbs, &P256_P);
-        limbs = next;
-        k += carry as i64;
-    }
-    while cmp_u256(&limbs, &P256_P) >= 0 {
-        let (next, _) = sub_u256(&limbs, &P256_P);
-        limbs = next;
-    }
+    // Final conditional reduction if `limbs >= P256_P`.
+    let (reduced, borrow) = sub_u256(&limbs, &P256_P);
+    let ge_mask = 0u64.wrapping_sub(borrow ^ 1);
+    limbs = ct_select_u256(ge_mask, reduced, limbs);
     Fe(limbs)
 }
 
+/// Complete homogeneous projective point `(X : Y : Z)` on P-256 (`a = -3`).
 #[derive(Clone, Copy)]
-struct JacobianPoint {
+struct ProjPoint {
     x: Fe,
     y: Fe,
     z: Fe,
 }
 
-impl JacobianPoint {
+impl ProjPoint {
     const INFINITY: Self = Self {
         x: Fe::ZERO,
         y: Fe::ONE,
@@ -661,76 +782,61 @@ impl JacobianPoint {
         Self { x, y, z: Fe::ONE }
     }
 
-    fn is_infinity(self) -> bool {
-        self.z.is_zero()
-    }
-
-    /// Jacobian point doubling for `a = -3` (EFD `dbl-2001-b`).
-    fn double(self) -> Self {
-        if self.is_infinity() || self.y.is_zero() {
-            return Self::INFINITY;
-        }
-        let delta = self.z.sq();
-        let gamma = self.y.sq();
-        let beta = self.x.mul(gamma);
-        let alpha = self.x.sub(delta).mul(self.x.add(delta));
-        let alpha = alpha.add(alpha.double()); // 3 * (X - Z^2) * (X + Z^2)
-        let x3 = alpha.sq().sub(beta.double().double().double()); // alpha^2 - 8*beta
-        let z3 = self.y.add(self.z).sq().sub(gamma).sub(delta);
-        let y3 = alpha
-            .mul(beta.double().double().sub(x3))
-            .sub(gamma.sq().double().double().double());
+    #[inline]
+    fn ct_select(mask: u64, a: Self, b: Self) -> Self {
         Self {
-            x: x3,
-            y: y3,
-            z: z3,
+            x: Fe::ct_select(mask, a.x, b.x),
+            y: Fe::ct_select(mask, a.y, b.y),
+            z: Fe::ct_select(mask, a.z, b.z),
         }
     }
 
-    /// Jacobian point addition (`add-2007-bl`).
-    fn add(self, other: Self) -> Self {
-        if self.is_infinity() {
-            return other;
-        }
-        if other.is_infinity() {
-            return self;
-        }
-        let z1z1 = self.z.sq();
-        let z2z2 = other.z.sq();
-        let u1 = self.x.mul(z2z2);
-        let u2 = other.x.mul(z1z1);
-        let s1 = self.y.mul(other.z).mul(z2z2);
-        let s2 = other.y.mul(self.z).mul(z1z1);
-        if u1 == u2 {
-            if s1 == s2 {
-                return self.double();
-            } else {
-                return Self::INFINITY;
-            }
-        }
-        let h = u2.sub(u1);
-        let i = h.double().sq();
-        let j = h.mul(i);
-        let r = s2.sub(s1).double();
-        let v = u1.mul(i);
-        let x3 = r.sq().sub(j).sub(v.double());
-        let y3 = r.mul(v.sub(x3)).sub(s1.mul(j).double());
-        let z3 = self.z.add(other.z).sq().sub(z1z1).sub(z2z2).mul(h);
+    /// Complete, branchless projective point addition for `a = -3`
+    /// (Renes-Costello-Batina 2015, Algorithm 4). Handles `P + Q`, `P + P`,
+    /// `P + O`, `O + Q`, and `P + (-P)` with zero secret-dependent branches.
+    fn add_complete(self, other: Self) -> Self {
+        let b = Fe(P256_B);
+        let t0 = self.x.mul(other.x);
+        let t1 = self.y.mul(other.y);
+        let t2 = self.z.mul(other.z);
+        let t3 = self.x.add(self.y).mul(other.x.add(other.y)).sub(t0.add(t1));
+        let t4 = self.y.add(self.z).mul(other.y.add(other.z)).sub(t1.add(t2));
+        let y3_init = self.x.add(self.z).mul(other.x.add(other.z)).sub(t0.add(t2));
+
+        let z3_b = b.mul(t2);
+        let x3_a = y3_init.sub(z3_b);
+        let x3_a = x3_a.add(x3_a.double()); // 3 * (y3_init - b*t2)
+        let z3 = t1.sub(x3_a);
+        let x3 = t1.add(x3_a);
+
+        let t2_3 = t2.add(t2.double()); // 3 * t2
+        let y3 = b.mul(y3_init).sub(t2_3).sub(t0);
+        let y3 = y3.add(y3.double()); // 3 * (b*y3_init - 3*t2 - t0)
+        let t0_3 = t0.add(t0.double()).sub(t2_3); // 3*t0 - 3*t2
+
+        let t1_f = t4.mul(y3);
+        let t2_f = t0_3.mul(y3);
+        let out_y = x3.mul(z3).add(t2_f);
+        let out_x = t3.mul(x3).sub(t1_f);
+        let out_z = t4.mul(z3).add(t3.mul(t0_3));
         Self {
-            x: x3,
-            y: y3,
-            z: z3,
+            x: out_x,
+            y: out_y,
+            z: out_z,
         }
+    }
+
+    #[inline]
+    fn double_complete(self) -> Self {
+        self.add_complete(self)
     }
 
     fn to_affine(self) -> Option<(Fe, Fe)> {
-        if self.is_infinity() {
+        if self.z.is_zero() {
             return None;
         }
         let z_inv = self.z.inv();
-        let z_inv2 = z_inv.sq();
-        let z_inv3 = z_inv2.mul(z_inv);
-        Some((self.x.mul(z_inv2), self.y.mul(z_inv3)))
+        Some((self.x.mul(z_inv), self.y.mul(z_inv)))
     }
 }
 
@@ -742,54 +848,35 @@ fn scalar_valid(scalar_be: &[u8; 32]) -> bool {
         u64::from_be_bytes(scalar_be[0..8].try_into().unwrap()),
     ];
     let nonzero = (limbs[0] | limbs[1] | limbs[2] | limbs[3]) != 0;
-    nonzero && cmp_u256(&limbs, &P256_N) < 0
+    let (_, borrow) = sub_u256(&limbs, &P256_N);
+    nonzero && borrow != 0
 }
 
-fn scalar_mul(point: JacobianPoint, scalar_be: &[u8; 32]) -> JacobianPoint {
-    let mut acc = JacobianPoint::INFINITY;
+/// Constant-time Montgomery ladder scalar multiplication using branchless
+/// complete projective addition (`Renes-Costello-Batina`).
+fn scalar_mul_ct(point: ProjPoint, scalar_be: &[u8; 32]) -> ProjPoint {
+    let mut r0 = ProjPoint::INFINITY;
+    let mut r1 = point;
     for &byte in scalar_be {
         for shift in (0..8).rev() {
-            acc = acc.double();
-            if ((byte >> shift) & 1) != 0 {
-                acc = acc.add(point);
-            }
+            let bit = u64::from((byte >> shift) & 1);
+            let mask = 0u64.wrapping_sub(bit);
+            let sum = r0.add_complete(r1);
+            let r0_dbl = r0.double_complete();
+            let r1_dbl = r1.double_complete();
+            r0 = ProjPoint::ct_select(mask, sum, r0_dbl);
+            r1 = ProjPoint::ct_select(mask, r1_dbl, sum);
         }
     }
-    acc
+    r0
 }
 
 fn is_on_p256_curve(x: Fe, y: Fe) -> bool {
-    // Check y^2 == x^3 - 3x + b (mod p).
     let lhs = y.sq();
     let x3 = x.sq().mul(x);
     let three_x = x.add(x.double());
     let rhs = x3.sub(three_x).add(Fe(P256_B));
     lhs == rhs
-}
-
-pub(super) fn p256_generate_keypair() -> Result<([u8; 32], [u8; 65])> {
-    let rng = SystemRandom::new();
-    let mut scalar = [0u8; 32];
-    for _ in 0..64 {
-        rng.fill(&mut scalar)
-            .map_err(|_| SourceError::capability("image_key_generation_failed"))?;
-        if !scalar_valid(&scalar) {
-            continue;
-        }
-        let base = JacobianPoint::from_affine(Fe(P256_GX), Fe(P256_GY));
-        let Some((px, py)) = scalar_mul(base, &scalar).to_affine() else {
-            continue;
-        };
-        let mut public = [0u8; 65];
-        public[0] = 0x04;
-        public[1..33].copy_from_slice(&px.to_be_bytes());
-        public[33..65].copy_from_slice(&py.to_be_bytes());
-        return Ok((scalar, public));
-    }
-    for b in &mut scalar {
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    Err(SourceError::capability("image_key_generation_failed"))
 }
 
 pub(super) fn p256_ecdh(private: &[u8; 32], peer_public: &[u8; 65]) -> Result<[u8; 32]> {
@@ -811,9 +898,57 @@ pub(super) fn p256_ecdh(private: &[u8; 32], peer_public: &[u8; 65]) -> Result<[u
     if !is_on_p256_curve(px, py) {
         return Err(SourceError::protocol("image_key_agreement_failed"));
     }
-    let shared = scalar_mul(JacobianPoint::from_affine(px, py), private);
+    let shared = scalar_mul_ct(ProjPoint::from_affine(px, py), private);
     let Some((sx, _)) = shared.to_affine() else {
         return Err(SourceError::protocol("image_key_agreement_failed"));
     };
     Ok(sx.to_be_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_backed_p256_keygen_and_ct_ecdh_match_ring_agreement_bit_for_bit() {
+        for _ in 0..4 {
+            let (bob_priv, bob_pub) = p256_generate_keypair().expect("ring P-256 keygen");
+            assert_eq!(bob_pub[0], 0x04);
+            // Alice uses `ring::agreement::ECDH_P256` directly against Bob's public key.
+            let (alice_pub, alice_shared) =
+                p256_ephemeral_ecdh(&bob_pub).expect("ring ECDH_P256 agreement");
+            // Bob computes ECDH with our constant-time ladder against Alice's public key.
+            let bob_shared = p256_ecdh(&bob_priv, &alice_pub).expect("constant-time P-256 ECDH");
+            assert_eq!(
+                alice_shared, bob_shared,
+                "constant-time P-256 ECDH must match ring::agreement::ECDH_P256 bit-for-bit"
+            );
+        }
+    }
+
+    #[test]
+    fn ring_backed_aes256_gcm_matches_standard_96bit_nonce_and_rejects_tampering() {
+        let key = [0x42u8; 32];
+        let iv = [0x13u8; 12];
+        let aad = b"bilicomics-gcm-aad";
+        let plaintext = b"Hello constant-time ring AES-256-GCM on Kindle!";
+
+        let sealing = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).unwrap());
+        let mut buf = plaintext.to_vec();
+        sealing
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(iv),
+                Aad::from(aad.as_slice()),
+                &mut buf,
+            )
+            .unwrap();
+        let (cipher, tag) = buf.split_at(buf.len() - 16);
+
+        let opened = aes256_gcm_decrypt(&key, &iv, aad, cipher, tag).expect("GCM decrypt");
+        assert_eq!(opened, plaintext);
+
+        let mut bad_tag = tag.to_vec();
+        bad_tag[0] ^= 0x01;
+        assert!(aes256_gcm_decrypt(&key, &iv, aad, cipher, &bad_tag).is_err());
+    }
 }

@@ -658,3 +658,353 @@ fn comic_kit_modes_zoom_dark_mode_and_live_policy_updates() {
     let _ = rt.dispatch(BiliAction::SetRefreshPreset(RefreshPreset::Fast)).unwrap();
     assert_eq!(rt.app().core.prefs.refresh_preset, RefreshPreset::Fast);
 }
+
+#[test]
+fn batched_image_token_windowing_prioritizes_neighbors_and_batches_8_to_16_pages() {
+    use crate::eink_ui::backend_worker::{IMAGE_TOKEN_BATCH_WINDOW, plan_online_fetch_windows};
+
+    assert!((8..=16).contains(&IMAGE_TOKEN_BATCH_WINDOW));
+
+    // 28-page episode starting at page 3 with pages 4 and 10 already cached.
+    let mut cached = vec![false; 28];
+    cached[4] = true;
+    cached[10] = true;
+
+    let windows = plan_online_fetch_windows(3, 28, &cached, IMAGE_TOKEN_BATCH_WINDOW);
+    assert_eq!(windows.len(), 2, "24 uncached forward+prev pages fit in 2 windows of 12");
+    assert_eq!(windows[0].len(), 12);
+    // Strict priority order: current(3) > +2(5, since +1(4) cached) > -1(2) > forward(6,7,8,9,11,...)
+    assert_eq!(&windows[0][..5], &[3, 5, 2, 6, 7]);
+    assert!(!windows[0].contains(&4), "already-cached page 4 must be skipped");
+    assert!(!windows[0].contains(&10), "already-cached page 10 must be skipped");
+    assert!(!windows[1].contains(&4));
+    assert!(!windows[1].contains(&10));
+    assert_eq!(windows[0].len() + windows[1].len(), 24);
+}
+
+#[test]
+fn incremental_register_online_page_preserves_cached_neighbors() {
+    use crate::eink_ui::imaging::MangaImagePipeline;
+
+    let tmp = TempDir::new().unwrap();
+    let geom = HeadlessBackend::new_kpw6().geometry();
+    let mut pipe = MangaImagePipeline::new(
+        tmp.path().join("thumbs"),
+        geom,
+        FitMode::Page,
+        SpatialDither::Bayer8,
+        false,
+        false,
+    );
+
+    // Prepare 3 real PNG page files on disk.
+    let make_png = |name: &str, luma: u8| -> std::path::PathBuf {
+        let p = tmp.path().join(name);
+        let img = image::GrayImage::from_pixel(120, 180, image::Luma([luma]));
+        img.save(&p).unwrap();
+        p
+    };
+    let p0 = make_png("p0.png", 40);
+    let p1 = make_png("p1.png", 120);
+    let p2 = make_png("p2.png", 200);
+    let p0_updated = make_png("p0_real.png", 20);
+
+    // Online episode: page 1 and 2 already downloaded, page 0 initially pending (`None`).
+    pipe.set_episode_with_mode("ep-100", vec![None, Some(p1), Some(p2)], 3, 1, false);
+    let (_, prep1, _) = pipe.acquire_page(1, 3);
+    let (_, prep2, _) = pipe.acquire_page(2, 3);
+    assert!(prep1.is_some());
+    assert!(prep2.is_some());
+    assert!(pipe.is_page_warm(1));
+    assert!(pipe.is_page_warm(2));
+    assert!(!pipe.is_page_warm(0), "pending online page must not poison prefetch cache");
+
+    // Register newly downloaded page 0: neighbors 1 and 2 MUST remain warm!
+    pipe.register_online_page("ep-100", 0, p0, 0, 3);
+    assert!(pipe.is_page_warm(1), "neighbor page 1 must stay cached after register_online_page");
+    assert!(pipe.is_page_warm(2), "neighbor page 2 must stay cached after register_online_page");
+
+    let (_, prep0, _) = pipe.acquire_page(0, 3);
+    assert!(prep0.is_some());
+    assert!(pipe.is_page_warm(0));
+
+    // Re-registering an already-cached slot (page 0) replaces only page 0 without evicting 1 & 2.
+    pipe.register_online_page("ep-100", 0, p0_updated, 0, 3);
+    assert!(pipe.is_page_warm(1), "neighbor page 1 must survive single-page replacement");
+    assert!(pipe.is_page_warm(2), "neighbor page 2 must survive single-page replacement");
+    let (_, replaced0, was_warm) = pipe.acquire_page(0, 3);
+    assert!(was_warm);
+    assert!(replaced0.is_some());
+}
+
+#[test]
+fn online_pages_disk_quota_evicts_oldest_unprotected_files_lru() {
+    use std::time::SystemTime;
+    use crate::eink_ui::backend_worker::enforce_online_pages_quota;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("online-pages");
+    let ep_old = root.join("ep-old");
+    let ep_new = root.join("ep-new");
+    std::fs::create_dir_all(&ep_old).unwrap();
+    std::fs::create_dir_all(&ep_new).unwrap();
+
+    let now = SystemTime::now();
+    let write_aged = |path: &std::path::Path, size: usize, secs_ago: u64| {
+        std::fs::write(path, vec![0xABu8; size]).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        let _ = f.set_modified(now - Duration::from_secs(secs_ago));
+    };
+
+    let f1 = ep_old.join("p-0000.img");
+    let f2 = ep_old.join("p-0001.img");
+    let f3 = ep_new.join("p-0000.img");
+    let f4 = ep_new.join("p-0001.img");
+    write_aged(&f1, 1024, 300); // oldest -> evict
+    write_aged(&f2, 1024, 200); // 2nd oldest -> evict
+    write_aged(&f3, 1024, 100); // keep
+    write_aged(&f4, 1024, 10);  // newest + protected -> keep
+
+    // Total 4096 bytes; cap at 2048 bytes -> must evict f1 and f2, remove empty ep-old dir.
+    let evicted = enforce_online_pages_quota(&root, 2048, &[f4.as_path()]);
+    assert_eq!(evicted, 2);
+    assert!(!f1.exists());
+    assert!(!f2.exists());
+    assert!(!ep_old.exists(), "empty episode dir should be cleaned up after LRU eviction");
+    assert!(f3.exists());
+    assert!(f4.exists());
+}
+
+#[test]
+fn vertical_strip_compositor_preserves_tall_webtoon_aspect_and_double_spread_composes() {
+    use std::sync::Arc;
+    use kindle_imaging::SpreadOrder;
+    use crate::eink_ui::imaging::MangaImagePipeline;
+
+    let tmp = TempDir::new().unwrap();
+    let geom = kindle_eink_ui::SurfaceGeometry {
+        fb_width: 200,
+        fb_height: 300,
+        stride: 200,
+        rotation: Rotation::Deg0,
+        inverted_gray8: false,
+        scale_factor: 1,
+    };
+    let pipe = MangaImagePipeline::new(
+        tmp.path().join("thumbs"),
+        geom,
+        FitMode::Page,
+        SpatialDither::Off,
+        false,
+        false,
+    );
+
+    // Two tall webtoon strips: 100x400 (E-ink luma 51) and 200x500 (E-ink luma 204).
+    // Scaled proportionally to viewport width 200 -> heights 800 + 500 = 1300 (never crushed to 300!).
+    let tile0: Arc<[u8]> = Arc::from(vec![51u8; 100 * 400]);
+    let tile1: Arc<[u8]> = Arc::from(vec![204u8; 200 * 500]);
+
+    // Viewport [650..950) spans exact seam at y = 800:
+    // top 150 rows come from tile 0 (51), bottom 150 rows come from tile 1 (204).
+    let (frame, total_h) = pipe
+        .compose_vertical_strip_tiles(&[(tile0, 100, 400), (tile1, 200, 500)], 650)
+        .expect("compose vertical strip");
+    assert_eq!(total_h, 1300, "tall webtoon must preserve width-proportional aspect height");
+    assert_eq!(frame.class, SurfaceClass::PhotoRaw);
+    assert_eq!(frame.pixels.len(), 200 * 300);
+    assert!(
+        frame.pixels[..150 * 200].iter().all(|&p| p == 51),
+        "top half above seam must come from tile 0"
+    );
+    assert!(
+        frame.pixels[150 * 200..].iter().all(|&p| p == 204),
+        "bottom half below seam must come from tile 1"
+    );
+
+    // Also verify DoubleSpreadComposer wide-spread splitting in RTL order.
+    let mut wide = vec![0u8; 400 * 300];
+    for y in 0..300 {
+        for x in 0..200 {
+            wide[y * 400 + x] = 68;
+        }
+        for x in 200..400 {
+            wide[y * 400 + x] = 187;
+        }
+    }
+    let [first_rtl, second_rtl] = pipe
+        .split_wide_spread_halves(&wide, 400, 300, SpreadOrder::Rtl)
+        .expect("split wide spread");
+    assert!(first_rtl.pixels.iter().all(|&p| p == 187));
+    assert!(second_rtl.pixels.iter().all(|&p| p == 68));
+}
+
+#[test]
+fn unified_kindle_reader_kit_view_comic_controls_and_extension_slots_on_ksc_and_kpw6() {
+    use kindle_eink_ui::FrameArena;
+    use kindle_reader_kit::{
+        ComicDirection, ComicLayoutMode, ControlProfile, PageScene, ReaderAction, ReaderPanelTab,
+    };
+    use crate::eink_ui::backend_worker::BackendEvent;
+
+    for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
+        let tmp = TempDir::new().unwrap();
+        let mut rt = make_runtime(profile, tmp.path());
+        let first_comic = rt.app().core.comics[0].id.clone();
+
+        let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+        let _ = rt
+            .dispatch(BiliAction::OpenReader {
+                comic_id: first_comic.clone(),
+                episode_index: Some(0),
+            })
+            .unwrap();
+
+        // Active scene must be PageScene::FullBleedRaster with PhotoRaw preencoded image.
+        assert!(matches!(
+            rt.app().current_page_scene(),
+            PageScene::FullBleedRaster(ref img) if img.class == SurfaceClass::PhotoRaw && img.preencoded_spec.is_some()
+        ));
+
+        // Direct invocation of shared `kindle_reader_kit::render_reader_view` succeeds on KSC & KPW6.
+        {
+            let mut sub_arena = FrameArena::<ReaderAction>::new();
+            let mut sub_ui = sub_arena.begin(rt.theme());
+            let _root = rt.app().render_unified_reader_view(&mut sub_ui);
+            assert!(sub_arena.node_count() > 0);
+        }
+
+        // Exercise every unified ReaderPanelTab + ComicControlState mutation + BlueNoise dither.
+        for tab in [
+            ReaderPanelTab::Toc,
+            ReaderPanelTab::Bookmarks,
+            ReaderPanelTab::Display,
+            ReaderPanelTab::ModeSettings,
+            ReaderPanelTab::Extensions,
+        ] {
+            let _ = rt
+                .dispatch(BiliAction::Reader(ReaderAction::SelectTab(tab)))
+                .unwrap();
+            rt.backend().assert_min_touch_targets(rt.arena());
+        }
+
+        // Verify extension slots "unlock" and "download" exist with localized labels & dispatch.
+        let expected_unlock = crate::i18n::text("eink_ext_unlock");
+        let expected_download = crate::i18n::text("eink_ext_download");
+        assert!(
+            rt.app()
+                .unified_reader
+                .panel
+                .extensions
+                .iter()
+                .any(|s| s.id == "unlock" && s.label == expected_unlock)
+        );
+        assert!(
+            rt.app()
+                .unified_reader
+                .panel
+                .extensions
+                .iter()
+                .any(|s| s.id == "download" && s.label == expected_download)
+        );
+
+        let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::Extension("unlock".into())))
+            .unwrap();
+        assert!(rt.app().toast_message.is_some());
+
+        let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::Extension(
+                "download".into(),
+            )))
+            .unwrap();
+        assert!(rt.app().toast_message.is_some());
+
+        // Exercise Comic ControlProfile mutations: layout, direction, smart crop, contrast, sharpen, BlueNoise, zoom reset.
+        let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::SetComicLayout(
+                ComicLayoutMode::VerticalStrip,
+            )))
+            .unwrap();
+        assert_eq!(rt.app().reader_ctrl.mode(), ReadingMode::VerticalStrip);
+
+        let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::SetComicLayout(
+                ComicLayoutMode::Single,
+            )))
+            .unwrap();
+        let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::SetComicDirection(
+                ComicDirection::Ltr,
+            )))
+            .unwrap();
+        let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::ToggleSmartCrop))
+            .unwrap();
+        let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::SetComicContrast(20)))
+            .unwrap();
+        let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::SetComicSharpenPercent(80)))
+            .unwrap();
+        let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::SetComicDither(
+                kindle_imaging::SpatialDither::BlueNoise,
+            )))
+            .unwrap();
+        assert_eq!(rt.app().core.prefs.dither, SpatialDither::BlueNoise);
+        assert!(rt.app().core.prefs.smart_crop);
+        assert_eq!(rt.app().core.prefs.contrast, 20);
+        assert!((rt.app().core.prefs.sharpen - 0.8).abs() < 0.01);
+        assert!(matches!(
+            rt.app().unified_reader.panel.profile,
+            ControlProfile::Comic(ref c)
+                if c.dither == kindle_imaging::SpatialDither::BlueNoise
+                    && c.smart_crop
+                    && c.contrast == 20
+        ));
+
+        // Exercise unified ImageLightbox + zoom reset.
+        let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::OpenLightbox))
+            .unwrap();
+        assert!(rt.app().unified_reader.lightbox().is_some());
+        let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::LightboxZoomStep(2)))
+            .unwrap();
+        assert!(rt.app().unified_reader.lightbox().unwrap().is_zoomed());
+        let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::ResetComicZoom))
+            .unwrap();
+        assert!(!rt.app().unified_reader.lightbox().unwrap().is_zoomed());
+        let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::CloseLightbox))
+            .unwrap();
+        assert!(rt.app().unified_reader.lightbox().is_none());
+
+        // Exercise backend wallet / unlock quote / session refresh events.
+        let sample_wallet = "Gold 500 | Coupon 2";
+        let _ = rt
+            .dispatch(BiliAction::Backend(BackendEvent::WalletLoaded {
+                summary: sample_wallet.into(),
+            }))
+            .unwrap();
+        assert_eq!(rt.app().core.wallet_summary.as_deref(), Some(sample_wallet));
+        let _ = rt
+            .dispatch(BiliAction::Backend(BackendEvent::UnlockQuoteReady {
+                comic_id: first_comic,
+                episode_id: "ep-1".into(),
+                pay_gold: Some(49.0),
+                wallet_summary: Some(sample_wallet.into()),
+            }))
+            .unwrap();
+        assert!(rt.app().core.pending_unlock_quote.is_some());
+        let _ = rt
+            .dispatch(BiliAction::Backend(BackendEvent::SessionRefreshed {
+                account_name: "KindleReader".into(),
+            }))
+            .unwrap();
+        assert_eq!(rt.app().core.account_name, "KindleReader");
+
+        rt.backend().assert_du_updates_strictly_binary();
+    }
+}

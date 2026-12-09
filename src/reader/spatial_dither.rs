@@ -9,6 +9,8 @@ pub enum SpatialDither {
     #[default]
     #[serde(rename = "bayer8_v1")]
     Bayer8,
+    #[serde(rename = "blue_noise_v1")]
+    BlueNoise,
     #[serde(rename = "floyd_steinberg_q8_v1")]
     FloydSteinberg,
 }
@@ -18,7 +20,17 @@ impl SpatialDither {
         match self {
             Self::Off => kindle_imaging::SpatialDither::Off,
             Self::Bayer8 => kindle_imaging::SpatialDither::Bayer8,
+            Self::BlueNoise => kindle_imaging::SpatialDither::BlueNoise,
             Self::FloydSteinberg => kindle_imaging::SpatialDither::FloydSteinberg,
+        }
+    }
+
+    pub const fn from_imaging(value: kindle_imaging::SpatialDither) -> Self {
+        match value {
+            kindle_imaging::SpatialDither::Off => Self::Off,
+            kindle_imaging::SpatialDither::Bayer8 => Self::Bayer8,
+            kindle_imaging::SpatialDither::BlueNoise => Self::BlueNoise,
+            kindle_imaging::SpatialDither::FloydSteinberg => Self::FloydSteinberg,
         }
     }
 

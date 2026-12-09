@@ -102,13 +102,22 @@ pub enum ShelfSort {
 }
 
 /// Explore tab selections (categories & rankings).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum ExploreTab {
     #[default]
     All,
     Hot,
     Completed,
     New,
+}
+
+/// Pending episode unlock quote fetched from `payments.rs::purchase_info`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnlockQuoteState {
+    pub comic_id: String,
+    pub episode_id: String,
+    pub pay_gold: Option<f64>,
+    pub wallet_summary: Option<String>,
 }
 
 /// Active overlay sub-panel inside the Manga Reader.
@@ -142,6 +151,10 @@ pub struct EinkPreferences {
     pub direction: PageDirection,
     pub fit: FitMode,
     pub dither: SpatialDither,
+    pub smart_crop: bool,
+    pub contrast: i32,
+    pub gamma: f32,
+    pub sharpen: f32,
     pub refresh_preset: RefreshPreset,
     pub full_refresh_every: u32,
     pub dark_mode: bool,
@@ -157,6 +170,10 @@ impl Default for EinkPreferences {
             direction: PageDirection::RightToLeft,
             fit: FitMode::Page,
             dither: SpatialDither::Bayer8,
+            smart_crop: false,
+            contrast: 0,
+            gamma: 1.0,
+            sharpen: 0.0,
             refresh_preset: RefreshPreset::Fast,
             full_refresh_every: 6,
             dark_mode: false,
@@ -187,7 +204,10 @@ pub struct CoreState {
     pub store: Option<Store>,
     pub comics: Vec<Comic>,
     pub online_explore: Vec<Comic>,
+    pub online_explore_by_tab: BTreeMap<ExploreTab, Vec<Comic>>,
     pub online_search: Option<(String, Vec<Comic>)>,
+    pub wallet_summary: Option<String>,
+    pub pending_unlock_quote: Option<UnlockQuoteState>,
     pub details: BTreeMap<String, ComicDetail>,
     pub cover_paths: BTreeMap<String, PathBuf>,
     pub episode_pages: BTreeMap<String, Vec<PathBuf>>,
@@ -354,7 +374,10 @@ impl CoreState {
             store,
             comics,
             online_explore: Vec::new(),
+            online_explore_by_tab: BTreeMap::new(),
             online_search: None,
+            wallet_summary: None,
+            pending_unlock_quote: None,
             details,
             cover_paths,
             episode_pages,
@@ -422,6 +445,10 @@ impl CoreState {
         let _ = st.set_preference(&self.account_id, "eink_direction", &self.prefs.direction);
         let _ = st.set_preference(&self.account_id, "eink_fit", &self.prefs.fit);
         let _ = st.set_preference(&self.account_id, "eink_dither", &self.prefs.dither);
+        let _ = st.set_preference(&self.account_id, "eink_smart_crop", &self.prefs.smart_crop);
+        let _ = st.set_preference(&self.account_id, "eink_contrast", &self.prefs.contrast);
+        let _ = st.set_preference(&self.account_id, "eink_gamma", &self.prefs.gamma);
+        let _ = st.set_preference(&self.account_id, "eink_sharpen", &self.prefs.sharpen);
         let _ = st.set_preference(
             &self.account_id,
             "eink_full_every",
@@ -676,6 +703,11 @@ impl CoreState {
     }
 
     pub fn explore_comics(&self, tab: ExploreTab) -> Vec<Comic> {
+        if let Some(tab_items) = self.online_explore_by_tab.get(&tab)
+            && !tab_items.is_empty()
+        {
+            return tab_items.clone();
+        }
         let source = if !self.online_explore.is_empty() {
             &self.online_explore
         } else {
@@ -829,6 +861,22 @@ fn load_preferences(store: Option<&Store>, account: &str) -> EinkPreferences {
     }
     if let Ok(Some(dither)) = st.preference::<SpatialDither>(account, "eink_dither") {
         prefs.dither = dither;
+    }
+    if let Ok(Some(smart_crop)) = st.preference::<bool>(account, "eink_smart_crop") {
+        prefs.smart_crop = smart_crop;
+    }
+    if let Ok(Some(contrast)) = st.preference::<i32>(account, "eink_contrast") {
+        prefs.contrast = contrast.clamp(-100, 100);
+    }
+    if let Ok(Some(gamma)) = st.preference::<f32>(account, "eink_gamma")
+        && gamma.is_finite()
+    {
+        prefs.gamma = gamma.clamp(0.5, 2.0);
+    }
+    if let Ok(Some(sharpen)) = st.preference::<f32>(account, "eink_sharpen")
+        && sharpen.is_finite()
+    {
+        prefs.sharpen = sharpen.clamp(0.0, 2.0);
     }
     if let Ok(Some(every)) = st.preference::<u32>(account, "eink_full_every") {
         prefs.full_refresh_every = every.min(20);
