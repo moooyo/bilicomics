@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use image::{ImageReader, Limits};
 use kindle_comic_kit::{
-    ComicPageDecoder, ComicPrefetchPipeline, ComicRenderOptions, CoverThumbConfig, CoverThumbStore,
-    DecodedGrayPage, KPW6_RAM_BUDGET_BYTES, PrefetchPipelineConfig, PreparedComicPage,
-    SCRIBE_RAM_BUDGET_BYTES, SpreadPair, VerticalStripState, ZoomPanState,
-    pack_upright_buffer_to_fb, render_double_spread_to_fb, render_panel_box_to_fb,
-    render_vertical_strip_to_fb, render_zoomed_page_to_fb, shared_decode_buffer_pool,
-    split_wide_spread_to_fb, upright_canvas_size,
+    ComicPageDecoder, ComicPrefetchPipeline, ComicReaderController, ComicRenderOptions,
+    ComicViewportOptions, ComicViewportOutcome, CoverThumbConfig, CoverThumbStore, DecodedGrayPage,
+    KPW6_RAM_BUDGET_BYTES, PrefetchPipelineConfig, PreparedComicPage, SCRIBE_RAM_BUDGET_BYTES,
+    compose_comic_viewport, compute_vertical_strip_height, pack_upright_buffer_to_fb,
+    render_vertical_strip_to_fb, shared_decode_buffer_pool, split_wide_spread_pair_to_fb,
+    upright_canvas_size,
 };
 use kindle_eink_ui::{
     GrayImageRef, Rotation, SurfaceClass, SurfaceGeometry, render_qr_image_gray8,
@@ -1212,43 +1212,116 @@ impl MangaImagePipeline {
         }
     }
 
-    /// Render a zoomed/panned view of `prepared` directly into native physical
-    /// framebuffer scanout order via `kindle_comic_kit::render_zoomed_page_to_fb`.
-    pub fn render_zoomed_page(
-        &self,
-        prepared: &PreparedComicPage,
-        zoom_pan: &ZoomPanState,
-    ) -> Option<GrayImageRef> {
-        let gray = prepared.canonical_gray.as_deref()?;
-        render_zoomed_page_to_fb(
-            gray,
-            prepared.display_width,
-            prepared.display_height,
-            zoom_pan,
-            self.fb_spec(),
-            self.render_options(),
-            next_image_generation(),
-        )
-    }
+    /// Compose the active comic viewport across all 5 reading modes
+    /// (`DoubleSpread`, `VerticalStrip`, `ZoomPan`, `PanelSplit`, `Single`)
+    /// through the unified [`kindle_comic_kit::compose_comic_viewport`] engine.
+    ///
+    /// Returns `(outcome, was_warm)` where `was_warm` reflects whether the
+    /// primary page hit the RAM prefetch cache without blocking.
+    pub fn compose_viewport(
+        &mut self,
+        ctrl: &mut ComicReaderController,
+        page_index: usize,
+        total_pages: usize,
+        rtl: bool,
+        wait_budget: Duration,
+    ) -> (ComicViewportOutcome, bool) {
+        let fb_spec = self.fb_spec();
+        let viewport_opts = ComicViewportOptions {
+            render: self.render_options(),
+            prepared_includes_adjustments: true,
+            split_wide_single: false,
+        };
+        let generation = next_image_generation();
+        let deadline = Instant::now() + wait_budget;
+        let initially_warm = self.is_page_warm(page_index);
+        let mut primary_warm: Option<bool> = None;
 
-    /// Render a single manga panel box (`x, y, w, h`) from `prepared` zoomed to
-    /// fill the viewport cleanly for `ReadingMode::PanelSplit` via
-    /// `kindle_comic_kit::render_panel_box_to_fb`.
-    pub fn render_panel_box(
-        &self,
-        prepared: &PreparedComicPage,
-        panel_box: (u32, u32, u32, u32),
-    ) -> Option<GrayImageRef> {
-        let gray = prepared.canonical_gray.as_deref()?;
-        render_panel_box_to_fb(
-            gray,
-            prepared.display_width,
-            prepared.display_height,
-            panel_box,
-            self.fb_spec(),
-            self.render_options(),
-            next_image_generation(),
-        )
+        // Split mutable borrows cleanly by driving prepared-page vs strip-tile
+        // acquisition through `self` via RefCell-free sequential closures:
+        // `compose_comic_viewport` calls either `load_strip_tile` OR `load_prepared`
+        // for any single mode, never interleaving them.
+        if ctrl.mode() == kindle_comic_kit::ReadingMode::VerticalStrip && !ctrl.zoom_pan.is_zoomed()
+        {
+            let end = (page_index + kindle_comic_kit::MAX_VERTICAL_STRIP_WINDOW_TILES)
+                .min(total_pages);
+            let mut preloaded_tiles = Vec::with_capacity(end.saturating_sub(page_index));
+            for idx in page_index..end {
+                if let Some(tile) = self.load_raw_strip_tile(idx) {
+                    preloaded_tiles.push((idx, tile));
+                } else {
+                    break;
+                }
+            }
+            let outcome = compose_comic_viewport(
+                ctrl,
+                page_index,
+                total_pages,
+                rtl,
+                fb_spec,
+                viewport_opts,
+                generation,
+                |idx| {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    match self.try_acquire_page(idx, total_pages, rem) {
+                        PageAcquireOutcome::WarmHit(p) => {
+                            if idx == page_index {
+                                primary_warm = Some(true);
+                            }
+                            Some(p)
+                        }
+                        PageAcquireOutcome::Ready(p) => {
+                            if idx == page_index {
+                                primary_warm = Some(false);
+                            }
+                            Some(p)
+                        }
+                        PageAcquireOutcome::Pending => None,
+                    }
+                },
+                |idx| {
+                    preloaded_tiles
+                        .iter()
+                        .find(|(k, _)| *k == idx)
+                        .map(|(_, tile)| tile.clone())
+                },
+            );
+            let warm = matches!(outcome, ComicViewportOutcome::Ready(_))
+                && primary_warm.unwrap_or(initially_warm);
+            return (outcome, warm);
+        }
+
+        let outcome = compose_comic_viewport(
+            ctrl,
+            page_index,
+            total_pages,
+            rtl,
+            fb_spec,
+            viewport_opts,
+            generation,
+            |idx| {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match self.try_acquire_page(idx, total_pages, rem) {
+                    PageAcquireOutcome::WarmHit(p) => {
+                        if idx == page_index {
+                            primary_warm = Some(true);
+                        }
+                        Some(p)
+                    }
+                    PageAcquireOutcome::Ready(p) => {
+                        if idx == page_index {
+                            primary_warm = Some(false);
+                        }
+                        Some(p)
+                    }
+                    PageAcquireOutcome::Pending => None,
+                }
+            },
+            |_| None,
+        );
+        let warm = matches!(outcome, ComicViewportOutcome::Ready(_))
+            && primary_warm.unwrap_or(initially_warm);
+        (outcome, warm)
     }
 
     fn load_raw_strip_tile(&mut self, page_index: usize) -> Option<(Arc<[u8]>, u32, u32)> {
@@ -1295,120 +1368,12 @@ impl MangaImagePipeline {
             next_image_generation(),
         )
         .context("render vertical strip viewport failed")?;
-        let total_height = tiles
-            .iter()
-            .filter(|(px, w, h)| {
-                *w > 0 && *h > 0 && px.len() >= (*w as usize).saturating_mul(*h as usize)
-            })
-            .fold(0u32, |acc, (_, w, h)| {
-                let scaled = ((u64::from(*h) * u64::from(cw) + u64::from(*w) / 2) / u64::from(*w))
-                    .max(1) as u32;
-                acc.saturating_add(scaled)
-            })
-            .max(ch);
+        let total_height = compute_vertical_strip_height(tiles, cw, ch);
         Ok((img, total_height))
     }
 
-    /// Render a true aspect-preserving vertical webtoon strip window starting at
-    /// `page_index` (and seamlessly stitching adjacent strip pages across tile
-    /// seams) using `kindle_comic_kit::render_vertical_strip_to_fb`.
-    ///
-    /// Returns `(preencoded_viewport_frame, total_virtual_strip_height)`.
-    pub fn render_vertical_strip_window(
-        &mut self,
-        page_index: usize,
-        scroll_y: u32,
-        total_pages: usize,
-    ) -> Option<(GrayImageRef, u32)> {
-        if total_pages == 0 || page_index >= total_pages {
-            return None;
-        }
-        let end = (page_index + 3).min(total_pages);
-        let mut tiles = Vec::with_capacity(end - page_index);
-        for idx in page_index..end {
-            if let Some(tile) = self.load_raw_strip_tile(idx) {
-                tiles.push(tile);
-            } else {
-                break;
-            }
-        }
-        if tiles.is_empty() {
-            return None;
-        }
-        self.compose_vertical_strip_tiles(&tiles, scroll_y).ok()
-    }
-
-    /// Render a vertical slice of a webtoon strip for `ReadingMode::VerticalStrip`
-    /// backed by `kindle_comic_kit::render_vertical_strip_to_fb`.
-    pub fn render_vertical_slice(
-        &mut self,
-        page_index: usize,
-        strip: &VerticalStripState,
-        total_pages: usize,
-    ) -> Option<(GrayImageRef, u32)> {
-        let (off_y, _) = strip.visible_window();
-        self.render_vertical_strip_window(page_index, off_y, total_pages)
-    }
-
-    /// Bounded non-blocking double-spread composition. Returns `None` when one or
-    /// both spread halves are still decoding/downloading within `wait_budget`.
-    pub fn try_render_double_spread(
-        &mut self,
-        spread: SpreadPair,
-        total_pages: usize,
-        wait_budget: Duration,
-    ) -> Option<GrayImageRef> {
-        match spread {
-            SpreadPair::Single(page_idx) => {
-                match self.try_acquire_page(page_idx, total_pages, wait_budget) {
-                    PageAcquireOutcome::WarmHit(p) | PageAcquireOutcome::Ready(p) => {
-                        Some(p.image.clone())
-                    }
-                    PageAcquireOutcome::Pending => None,
-                }
-            }
-            SpreadPair::Pair {
-                left,
-                right,
-                primary,
-            } => {
-                let started = Instant::now();
-                let partner = if primary == right { left } else { right };
-                let primary_p = match self.try_acquire_page(primary, total_pages, wait_budget) {
-                    PageAcquireOutcome::WarmHit(p) | PageAcquireOutcome::Ready(p) => Some(p),
-                    PageAcquireOutcome::Pending => None,
-                };
-                let remaining = wait_budget.saturating_sub(started.elapsed());
-                let partner_p = match self.try_acquire_page(partner, total_pages, remaining) {
-                    PageAcquireOutcome::WarmHit(p) | PageAcquireOutcome::Ready(p) => Some(p),
-                    PageAcquireOutcome::Pending => None,
-                };
-                let is_rtl = primary == right && left != right;
-                let (first_opt, second_opt) = (primary_p, partner_p);
-                if let (Some(p1), Some(p2)) = (first_opt.as_ref(), second_opt.as_ref()) {
-                    if let (Some(g1), Some(g2)) =
-                        (p1.canonical_gray.as_deref(), p2.canonical_gray.as_deref())
-                        && let Some(img) = render_double_spread_to_fb(
-                            spread,
-                            (g1, p1.display_width, p1.display_height),
-                            Some((g2, p2.display_width, p2.display_height)),
-                            is_rtl,
-                            self.fb_spec(),
-                            self.render_options(),
-                            next_image_generation(),
-                        )
-                    {
-                        return Some(img);
-                    }
-                    return Some(p1.image.clone());
-                }
-                None
-            }
-        }
-    }
-
     /// Split a wide landscape spread into two portrait viewport halves in RTL or
-    /// LTR reading order via `kindle_comic_kit::split_wide_spread_to_fb`.
+    /// LTR reading order via `kindle_comic_kit::split_wide_spread_pair_to_fb`.
     pub fn split_wide_spread_halves(
         &self,
         spread_gray: &[u8],
@@ -1416,30 +1381,16 @@ impl MangaImagePipeline {
         sh: u32,
         order: SpreadOrder,
     ) -> Result<[GrayImageRef; 2]> {
-        let rtl = matches!(order, SpreadOrder::Rtl);
-        let fb_spec = self.fb_spec();
-        let opts = self.render_options();
-        let img0 = split_wide_spread_to_fb(
+        split_wide_spread_pair_to_fb(
             spread_gray,
             sw,
             sh,
-            rtl,
-            fb_spec,
-            opts,
+            matches!(order, SpreadOrder::Rtl),
+            self.fb_spec(),
+            self.render_options(),
             next_image_generation(),
         )
-        .context("split wide spread first half failed")?;
-        let img1 = split_wide_spread_to_fb(
-            spread_gray,
-            sw,
-            sh,
-            !rtl,
-            fb_spec,
-            opts,
-            next_image_generation(),
-        )
-        .context("split wide spread second half failed")?;
-        Ok([img0, img1])
+        .context("split wide spread halves failed")
     }
 
     pub fn clear_pages(&mut self) {

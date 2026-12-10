@@ -16,8 +16,8 @@ use kindle_app_shell::{
     render_sleep_cover, render_toast_overlay_at, render_transfer_queue,
 };
 use kindle_comic_kit::{
-    ComicAction, ComicReaderController, PreparedComicPage, ReaderTurnIntent, ReadingMode,
-    SpreadOptions, VerticalStripState,
+    ComicAction, ComicReaderController, ComicViewportOutcome, PreparedComicPage, ReaderTurnIntent,
+    ReadingMode, SpreadOptions, VerticalStripState,
 };
 use kindle_eink_ui::{
     AdmissionPolicy, Align, AppContext, AppProxy, BoxStyle, Edges, EinkApp, Gesture,
@@ -38,8 +38,8 @@ use kindle_reader_kit::{
 use crate::domain::{Comic, EpisodeAccess};
 use crate::eink_ui::backend_worker::{BackendCommand, BackendEvent, BackendWorkerHandle};
 use crate::eink_ui::imaging::{
-    ComicImageOptions, INTERACTIVE_PAGE_WAIT, MangaImagePipeline, PageAcquireOutcome,
-    SYNC_PAGE_WAIT, next_image_generation, render_qr_image, synthetic_manga_page,
+    ComicImageOptions, INTERACTIVE_PAGE_WAIT, MangaImagePipeline, SYNC_PAGE_WAIT,
+    next_image_generation, render_qr_image, synthetic_manga_page,
 };
 use crate::eink_ui::state::{
     AppConfig, CoreState, ExploreTab, ReaderOverlay, ReaderSession, Screen, ShelfFilter, ShelfSort,
@@ -690,92 +690,26 @@ impl BiliEinkApp {
             return;
         };
 
-        // Mode-aware rendering backed by `ComicPrefetchPipeline`,
-        // `VerticalStripCompositor`, `DoubleSpreadComposer`, and `ComicReaderController`.
-        if self.reader_ctrl.mode() == ReadingMode::DoubleSpread
-            && let Some(spread) = self.reader_ctrl.current_spread()
-        {
-            self.last_turn_was_warm = self.pipeline.is_page_warm(page_idx);
-            if let Some(img) = self
-                .pipeline
-                .try_render_double_spread(spread, total, wait_budget)
-            {
+        let rtl = self.core.prefs.direction == PageDirection::RightToLeft;
+        let (outcome, was_warm) = self.pipeline.compose_viewport(
+            &mut self.reader_ctrl,
+            page_idx,
+            total,
+            rtl,
+            wait_budget,
+        );
+        match outcome {
+            ComicViewportOutcome::Ready(frame) => {
+                self.last_turn_was_warm = was_warm;
                 self.clear_pending_reader_page();
-                self.set_current_raster_page(img, None);
+                self.set_current_raster_page(frame.image, frame.prepared);
                 self.sync_unified_reader_from_session();
-            } else {
+            }
+            ComicViewportOutcome::Pending => {
                 self.last_turn_was_warm = false;
                 self.mark_current_page_pending(episode_id, page_idx);
             }
-            return;
         }
-
-        if self.reader_ctrl.mode() == ReadingMode::VerticalStrip {
-            self.last_turn_was_warm = self.pipeline.is_page_warm(page_idx);
-            if let Some((sliced, total_strip_h)) =
-                self.pipeline
-                    .render_vertical_slice(page_idx, &self.reader_ctrl.vertical, total)
-            {
-                if self.reader_ctrl.vertical.total_scaled_height != total_strip_h {
-                    self.reader_ctrl
-                        .vertical
-                        .reset_for_strip(total_strip_h, false);
-                }
-                self.clear_pending_reader_page();
-                self.set_current_raster_page(sliced, None);
-                self.sync_unified_reader_from_session();
-                return;
-            }
-        }
-
-        let (prepared_arc, was_warm) =
-            match self.pipeline.try_acquire_page(page_idx, total, wait_budget) {
-                PageAcquireOutcome::WarmHit(prep) => (prep, true),
-                PageAcquireOutcome::Ready(prep) => (prep, false),
-                PageAcquireOutcome::Pending => {
-                    self.last_turn_was_warm = false;
-                    self.mark_current_page_pending(episode_id, page_idx);
-                    return;
-                }
-            };
-        self.last_turn_was_warm = was_warm;
-        self.clear_pending_reader_page();
-
-        let base_img = prepared_arc.image.clone();
-        let prepared = Some(prepared_arc);
-
-        if let Some(prep) = prepared.as_ref() {
-            if self.reader_ctrl.mode() == ReadingMode::PanelSplit
-                && let Some(gray) = prep.canonical_gray.as_deref()
-            {
-                let rtl = self.core.prefs.direction == PageDirection::RightToLeft;
-                self.reader_ctrl.panels.load_from_gray(
-                    gray,
-                    prep.display_width,
-                    prep.display_height,
-                    rtl,
-                    false,
-                );
-                if let Some(panel_box) = self.reader_ctrl.current_panel()
-                    && let Some(panel_img) = self.pipeline.render_panel_box(prep, panel_box)
-                {
-                    self.set_current_raster_page(panel_img, prepared);
-                    self.sync_unified_reader_from_session();
-                    return;
-                }
-            } else if self.reader_ctrl.zoom_pan.is_zoomed()
-                && let Some(zoomed) = self
-                    .pipeline
-                    .render_zoomed_page(prep, &self.reader_ctrl.zoom_pan)
-            {
-                self.set_current_raster_page(zoomed, prepared);
-                self.sync_unified_reader_from_session();
-                return;
-            }
-        }
-
-        self.set_current_raster_page(base_img, prepared);
-        self.sync_unified_reader_from_session();
     }
 
     fn apply_comic_action(&mut self, action: ComicAction, ctx: &mut AppContext<BiliAction>) {
@@ -833,21 +767,10 @@ impl BiliEinkApp {
             ComicAction::VerticalScrolled {
                 page_index, intent, ..
             } => {
-                let total = self.reader.as_ref().map_or(1, |r| r.total_pages);
                 if let Some(session) = self.reader.as_mut() {
                     session.page_index = page_index;
                 }
-                if let Some((sliced, total_strip_h)) =
-                    self.pipeline
-                        .render_vertical_slice(page_index, &self.reader_ctrl.vertical, total)
-                {
-                    self.reader_ctrl.vertical.total_scaled_height = total_strip_h;
-                    self.clear_pending_reader_page();
-                    self.set_current_raster_page(sliced, None);
-                    self.sync_unified_reader_from_session();
-                } else {
-                    self.refresh_current_reader_page();
-                }
+                self.refresh_current_reader_page();
                 self.sync_page_load_timer(ctx);
                 self.anchor_dirty = true;
                 let effective_intent = if self.pending_reader_page.is_some() {
@@ -857,30 +780,13 @@ impl BiliEinkApp {
                 };
                 ctx.request_refresh(effective_intent);
             }
-            ComicAction::PanelChanged {
-                panel_box, intent, ..
-            } => {
-                if let Some(prep) = self.current_prepared.as_ref().cloned()
-                    && let Some(panel_img) = self.pipeline.render_panel_box(&prep, panel_box)
-                {
-                    self.set_current_raster_page(panel_img, Some(prep));
-                }
+            ComicAction::PanelChanged { intent, .. } => {
+                self.refresh_current_reader_page();
                 ctx.request_refresh(intent);
             }
             ComicAction::Panned { intent } => {
-                if let Some(prep) = self.current_prepared.as_ref().cloned() {
-                    if self.reader_ctrl.zoom_pan.is_zoomed() {
-                        if let Some(zoomed) = self
-                            .pipeline
-                            .render_zoomed_page(&prep, &self.reader_ctrl.zoom_pan)
-                        {
-                            self.set_current_raster_page(zoomed, Some(prep));
-                        }
-                    } else {
-                        self.refresh_current_reader_page();
-                        self.sync_page_load_timer(ctx);
-                    }
-                }
+                self.refresh_current_reader_page();
+                self.sync_page_load_timer(ctx);
                 ctx.request_refresh(intent);
             }
             ComicAction::NeedNextChapter => {
@@ -927,17 +833,10 @@ impl BiliEinkApp {
     }
 
     fn apply_reader_action(&mut self, action: ReaderAction, ctx: &mut AppContext<BiliAction>) {
-        let prev_dark = self.unified_reader.panel.display.dark_mode;
-        let prev_bright = self.unified_reader.panel.display.frontlight_brightness;
-        let prev_warmth = self.unified_reader.panel.display.frontlight_warmth;
-        let prev_preset = self.unified_reader.panel.display.refresh_preset;
-        let prev_every = self.unified_reader.panel.display.full_refresh_every;
-        let prev_page = self.unified_reader.page_index();
-
         let scene_snapshot = self.current_scene.clone();
         let res = self
             .unified_reader
-            .apply_action(action.clone(), scene_snapshot.as_ref(), Instant::now());
+            .apply_action(action, scene_snapshot.as_ref(), Instant::now());
 
         self.reader_chrome_visible = self.unified_reader.chrome_visible();
         self.reader_overlay = match self.unified_reader.panel.active_tab {
@@ -948,37 +847,42 @@ impl BiliEinkApp {
             ReaderPanelTab::Bookmarks | ReaderPanelTab::Extensions => ReaderOverlay::Settings,
         };
 
-        // Sync display settings changes back to CoreState + AppContext.
-        let disp = self.unified_reader.panel.display;
-        if disp.dark_mode != prev_dark {
-            self.core.prefs.dark_mode = disp.dark_mode;
-            ctx.set_dark_mode(disp.dark_mode);
+        // Sync display settings delta back to CoreState + AppContext.
+        let delta = res.display_delta;
+        if let Some(dark) = delta.dark_mode {
+            self.core.prefs.dark_mode = dark;
             let current = self.reader.as_ref().map(|r| (r.page_index, r.total_pages));
             let opts = self.current_comic_image_options();
             self.pipeline.reconfigure_with_options(
                 self.core.surface_geom,
                 self.core.prefs.fit,
                 self.core.prefs.dither,
-                self.core.prefs.dark_mode,
+                dark,
                 opts,
                 current,
             );
-            self.core.save_preferences();
-            self.refresh_current_reader_page();
         }
-        if disp.frontlight_brightness != prev_bright || disp.frontlight_warmth != prev_warmth {
-            let cb = self.core.frontlight.set_brightness(disp.frontlight_brightness);
-            let cw = self.core.frontlight.set_warmth(disp.frontlight_warmth);
-            self.core.prefs.brightness = cb;
-            self.core.prefs.warmth = cw;
-            ctx.set_frontlight(Some(cb), Some(cw));
-            self.core.save_preferences();
+        if delta.any_frontlight() {
+            if let Some(b) = delta.frontlight_brightness {
+                self.core.prefs.brightness = self.core.frontlight.set_brightness(b);
+            }
+            if let Some(w) = delta.frontlight_warmth {
+                self.core.prefs.warmth = self.core.frontlight.set_warmth(w);
+            }
         }
-        if disp.refresh_preset != prev_preset || disp.full_refresh_every != prev_every {
-            self.core.prefs.refresh_preset = disp.refresh_preset;
-            self.core.prefs.full_refresh_every = disp.full_refresh_every;
-            ctx.set_refresh_policy(self.core.prefs.to_refresh_policy());
+        if let Some(preset) = delta.refresh_preset {
+            self.core.prefs.refresh_preset = preset;
+        }
+        if let Some(every) = delta.full_refresh_every {
+            self.core.prefs.full_refresh_every = every;
+        }
+        if !delta.is_empty() {
+            let prefs = &self.core.prefs;
+            delta.apply_to_context(ctx, || prefs.to_refresh_policy());
             self.core.save_preferences();
+            if delta.dark_mode.is_some() {
+                self.refresh_current_reader_page();
+            }
         }
 
         // Sync ControlProfile::Comic mutations back to CoreState, ComicReaderController, and Pipeline.
@@ -1024,13 +928,13 @@ impl BiliEinkApp {
             self.refresh_current_reader_page();
         }
 
-        if matches!(action, ReaderAction::ResetComicZoom | ReaderAction::LightboxResetZoom) {
+        if res.comic_zoom_reset {
             self.reader_ctrl.zoom_pan.reset();
             self.refresh_current_reader_page();
         }
 
         // Handle page changes initiated by ReaderController (PrevPage, NextPage, ScrubToPercent).
-        if self.unified_reader.page_index() != prev_page
+        if res.page_changed
             && let Some(session) = self.reader.as_mut()
         {
             let new_idx = self.unified_reader.page_index();
