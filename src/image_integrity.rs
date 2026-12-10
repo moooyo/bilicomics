@@ -183,7 +183,7 @@ pub(crate) fn decode_image(encoded: &[u8], max_pixels: Option<u64>)
 #[cfg(test)]
 pub(crate) enum ReusableImage<T> {
     Reused(T),
-    Decoded(DynamicImage),
+    Decoded(()),
 }
 
 /// Decode a raw-path image with optional cache reuse keyed by content digest.
@@ -215,7 +215,7 @@ pub(crate) fn decode_image_with_reuse_profiled<T>(
         decode_local_image_cancellable_profiled(encoded, max_pixels, &|| false, timing)?
             .expect("an uncancelled decode must not return cancellation");
     let proof = ValidatedImage::from_verified(decoded.width(), decoded.height(), format, extension, digest, byte_len);
-    Ok((proof, ReusableImage::Decoded(decoded)))
+    Ok((proof, ReusableImage::Decoded(())))
 }
 
 /// Decode an image with bounded format, dimension, and memory checks without hashing.

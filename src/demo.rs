@@ -121,7 +121,8 @@ pub fn load(data_dir: &Path) -> Result<DemoData> {
         ensure!(comic_ids.insert(id.clone()), "Duplicate design comic identity");
         let cover_file = text(raw, "cover_file");
         let cover = assets.get(&cover_file).context("A design cover was not bundled")?;
-        image::image_dimensions(cover).context("Read a materialized design cover")?;
+        kindle_imaging::probe_image_dimensions_file(cover)
+            .context("Read a materialized design cover")?;
         covers.insert(id.clone(), cover.clone());
         let episodes_provided = episodes_by_comic.contains_key(&id);
         let episodes = if let Some(episodes) = episodes_by_comic.get(&id) {
@@ -296,7 +297,8 @@ fn load_templates(manifest: &Value, assets: &BTreeMap<String, PathBuf>) -> Resul
     for raw in array(manifest, "pages")? {
         let filename = text(raw, "filename");
         let path = assets.get(&filename).context("A design page image was not bundled")?.clone();
-        let (width, height) = image::image_dimensions(&path).context("Read a materialized design page")?;
+        let (width, height) = kindle_imaging::probe_image_dimensions_file(&path)
+            .context("Read a materialized design page")?;
         ensure!(width > 0 && height > 0, "A design page has empty geometry");
         let panels: Vec<DemoPanel> = serde_json::from_value(raw["panels"].clone())
             .context("Read the explicit design panel regions")?;
@@ -340,13 +342,6 @@ fn mark_fixture(mut value: Value) -> Result<Value> {
     value.as_object_mut().context("Design metadata must be an object")?
         .insert("demo_only".into(), true.into());
     Ok(value)
-}
-
-#[cfg(test)]
-pub(crate) fn sleep_artwork_path(comic: &Comic) -> Option<PathBuf> {
-    let name = comic.extra["sleep_cover_file"].as_str()?;
-    let path = resolve_demo_root().ok()?.join(name);
-    path.is_file().then_some(path)
 }
 
 fn resolve_demo_root() -> Result<PathBuf> {

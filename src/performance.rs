@@ -116,9 +116,6 @@ impl Operation {
 
     pub fn id(self) -> u64 { self.id }
 
-    #[cfg(test)]
-    pub(crate) fn fixture(id: u64, kind: &'static str) -> Self { Self { id, kind } }
-
     pub fn mark(self, stage: &'static str) {
         self.record(stage, &());
     }

@@ -915,7 +915,7 @@ impl CoreState {
         for (idx, path_opt) in page_paths.iter().enumerate() {
             if page_dims[idx] == (0, 0)
                 && let Some(path) = path_opt
-                && let Ok((w, h)) = image::image_dimensions(path)
+                && let Ok((w, h)) = kindle_imaging::probe_image_dimensions_file(path)
                 && w > 0
                 && h > 0
             {

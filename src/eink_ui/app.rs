@@ -2815,7 +2815,7 @@ impl BiliEinkApp {
                         session.page_dims.resize(session.total_pages, (0, 0));
                     }
                     if session.page_dims.get(page_index).copied() == Some((0, 0))
-                        && let Ok((w, h)) = image::image_dimensions(&path)
+                        && let Ok((w, h)) = kindle_imaging::probe_image_dimensions_file(&path)
                         && w > 0
                         && h > 0
                     {
