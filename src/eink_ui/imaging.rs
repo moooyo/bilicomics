@@ -26,6 +26,10 @@ use kindle_eink_ui::{
     GrayImageRef, Rotation, SurfaceClass, SurfaceGeometry, render_qr_image_gray8,
 };
 use kindle_hw::epdc::FrameRenderSpec;
+use kindle_hw::{MemoryDomain, MemoryGovernor};
+use kindle_imaging::decode_scheduler::{
+    check_decode_cancelled, decode_permit, with_background_decode,
+};
 use kindle_imaging::{
     FitMode as ImagingFitMode, FitOptions, ImageAdmissionLimits, PngDecodeError, SourceRect,
     SpreadOrder, TurboJpegError, WebpDecodeError, apply_contrast_lut_inplace, apply_lut_inplace,
@@ -141,9 +145,11 @@ pub fn decode_bytes_to_gray8_with_cancel(
     if bytes.is_empty() || bytes.len() > MAX_ENCODED_IMAGE_BYTES {
         bail!("image byte length {} out of bounds", bytes.len());
     }
-    if is_cancelled() {
+    if is_cancelled() || check_decode_cancelled().is_err() {
         bail!("image decode cancelled");
     }
+    let _permit = decode_permit().map_err(anyhow::Error::from)?;
+    let is_cancelled = || is_cancelled() || check_decode_cancelled().is_err();
     let limits = admission_limits();
 
     // Fast path 1: JPEG via libjpeg-turbo direct luma with shared buffer pool.
@@ -842,11 +848,15 @@ impl MangaImagePipeline {
         comic_opts: ComicImageOptions,
         is_scribe: bool,
     ) -> Self {
-        let thumb_cfg = if is_scribe {
+        let gov = MemoryGovernor::for_device(is_scribe);
+        let mut thumb_cfg = if is_scribe {
             CoverThumbConfig::for_scribe()
         } else {
             CoverThumbConfig::for_kpw6()
         };
+        thumb_cfg.ram_budget_bytes = thumb_cfg
+            .ram_budget_bytes
+            .min(gov.domain_cap_bytes(MemoryDomain::CoverCache));
         let thumb_size = if is_scribe { (360, 480) } else { (280, 360) };
         let (cw, ch) = upright_canvas_size(geom_fb_spec(geom));
         let decoder = Arc::new(BiliPageDecoder::new(cw, ch, fit, comic_opts));
@@ -889,6 +899,13 @@ impl MangaImagePipeline {
         comic_opts: ComicImageOptions,
         is_scribe: bool,
     ) -> PrefetchPipelineConfig {
+        let gov = MemoryGovernor::for_device(is_scribe);
+        let default_budget = if is_scribe {
+            SCRIBE_RAM_BUDGET_BYTES
+        } else {
+            KPW6_RAM_BUDGET_BYTES
+        };
+        let ram_budget_bytes = default_budget.min(gov.domain_cap_bytes(MemoryDomain::PrefetchCache));
         let (cw, ch) = upright_canvas_size(geom_fb_spec(geom));
         PrefetchPipelineConfig {
             viewport_w: cw,
@@ -901,11 +918,7 @@ impl MangaImagePipeline {
             crop_borders: comic_opts.smart_crop,
             gamma: comic_opts.gamma,
             dither: dither.to_imaging(),
-            ram_budget_bytes: if is_scribe {
-                SCRIBE_RAM_BUDGET_BYTES
-            } else {
-                KPW6_RAM_BUDGET_BYTES
-            },
+            ram_budget_bytes,
             max_cached_pages: Some(12),
             retain_canonical_gray: true,
             ..if is_scribe {
@@ -949,7 +962,8 @@ impl MangaImagePipeline {
         if let Some(existing) = self.load_cached_cover_only(comic_id) {
             return Some(existing);
         }
-        let (src, sw, sh) = decode_image_to_gray8(path).ok()?;
+        let (src, sw, sh) =
+            with_background_decode(None, || decode_image_to_gray8(path)).ok()?;
         let (w, h) = self.thumb_size;
         self.thumbs
             .lock()
