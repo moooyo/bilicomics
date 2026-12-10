@@ -9,18 +9,21 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kindle_app_shell::{
+    AccountSummaryCard, QrActionButton, ShellNavTab, SleepCoverModel, render_account_summary_card,
+    render_shell_bottom_nav, render_sleep_cover,
+};
 use kindle_comic_kit::{
     ComicAction, ComicReaderController, PreparedComicPage, ReaderTurnIntent, ReadingMode,
     SpreadOptions, VerticalStripState,
 };
 use kindle_eink_ui::{
-    AdmissionPolicy, Align, AppContext, AppProxy, BoxStyle, Edges, EinkApp, Gesture, Gray,
+    AdmissionPolicy, Align, AppContext, AppProxy, BoxStyle, Edges, EinkApp, Gesture,
     GrayImageRef, IconId, ImageFit, Justify, KeyboardAction, KeyboardOutcome, LayoutStyle, NodeId,
-    PopoverItem,
-    PressStyle, RefreshIntent, Size, SurfaceClass, SurfaceGeometry, TextAlign, TextInputState,
-    TextStyle, Ui, action_button, bottom_nav, cover_card, empty_state, filter_chip, icon_button,
-    page_bar, page_header, popover_menu, sleep_screen, tab_strip, text_input,
-    toast, toggle_row, touch_keyboard,
+    PopoverItem, PressStyle, RefreshIntent, Size, SurfaceClass, SurfaceGeometry, TextAlign,
+    TextInputState,
+    TextStyle, Ui, action_button, cover_card, empty_state, filter_chip, icon_button, page_bar,
+    page_header, popover_menu, tab_strip, text_input, toast, toggle_row, touch_keyboard,
 };
 use kindle_hw::refresh_policy::RefreshPreset;
 use kindle_ime::ImeController;
@@ -2028,7 +2031,6 @@ impl BiliEinkApp {
 
     fn render_account(&self, ui: &mut Ui<'_, BiliAction>) {
         let t = *ui.theme();
-        let qr_side: u16 = if t.scribe { 240 } else { 184 };
         let cache_mb = (self.core.storage_usage_bytes as f64) / (1024.0 * 1024.0);
         let device_meta = match self.core.wallet_summary.as_deref() {
             Some(wallet) => format!(
@@ -2054,6 +2056,22 @@ impl BiliEinkApp {
         let hint_sleep = i18n::text("eink_acct_sleep_cover_hint");
         let btn_clear = i18n::text("eink_acct_clear_cache");
         let btn_exit = i18n::text("eink_acct_exit");
+        let acct_buttons = [
+            QrActionButton {
+                label: &btn_qr,
+                icon: Some(IconId::Refresh),
+                primary: true,
+                enabled: true,
+                action: Some(BiliAction::RefreshQr),
+            },
+            QrActionButton {
+                label: &btn_sleep,
+                icon: Some(IconId::Power),
+                primary: false,
+                enabled: true,
+                action: Some(BiliAction::EnterSleepCover),
+            },
+        ];
 
         ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
             page_header(
@@ -2068,101 +2086,14 @@ impl BiliEinkApp {
                     .with_padding(Edges::vh(t.gap_md, t.margin))
                     .with_gap(t.gap_sm),
                 |ui| {
-                    ui.panel(
-                        LayoutStyle::fill_width()
-                            .with_padding(Edges::all(t.gap_md))
-                            .with_gap(t.gap_md),
-                        BoxStyle::bordered(
-                            Some(t.palette.paper),
-                            t.palette.line,
-                            t.control_border,
-                        ),
-                        |ui| {
-                            ui.hstack(
-                                LayoutStyle::fill_width()
-                                    .with_align(Align::Center)
-                                    .with_gap(t.gap_md),
-                                |ui| {
-                                    if let Some(qr) = self.qr_image.clone() {
-                                        ui.panel(
-                                            LayoutStyle::fixed(qr_side, qr_side),
-                                            BoxStyle::bordered(
-                                                Some(Gray::WHITE),
-                                                Gray::BLACK,
-                                                2,
-                                            )
-                                            .with_surface_class(SurfaceClass::Binary),
-                                            |ui| {
-                                                ui.image(qr, ImageFit::Contain, LayoutStyle::fill());
-                                            },
-                                        );
-                                    }
-                                    ui.vstack(LayoutStyle::fill_width().with_gap(t.gap_sm), |ui| {
-                                        ui.text(
-                                            &self.core.account_name,
-                                            TextStyle::new(t.heading_size, t.palette.ink)
-                                                .with_bold(true),
-                                        );
-                                        ui.text_with_layout(
-                                            &self.core.qr_status,
-                                            TextStyle::new(t.caption_size, t.palette.secondary)
-                                                .with_max_lines(2),
-                                            LayoutStyle::fill_width(),
-                                        );
-                                        ui.text_with_layout(
-                                            &device_meta,
-                                            TextStyle::new(t.meta_size, t.palette.muted)
-                                                .with_max_lines(2),
-                                            LayoutStyle::fill_width(),
-                                        );
-                                        if t.scribe {
-                                            ui.hstack(
-                                                LayoutStyle::fill_width().with_gap(t.gap_sm),
-                                                |ui| {
-                                                    action_button(
-                                                        ui,
-                                                        &btn_qr,
-                                                        Some(IconId::Refresh),
-                                                        true,
-                                                        true,
-                                                        Some(BiliAction::RefreshQr),
-                                                    );
-                                                    action_button(
-                                                        ui,
-                                                        &btn_sleep,
-                                                        Some(IconId::Power),
-                                                        false,
-                                                        true,
-                                                        Some(BiliAction::EnterSleepCover),
-                                                    );
-                                                },
-                                            );
-                                        } else {
-                                            ui.vstack(
-                                                LayoutStyle::fill_width().with_gap(t.gap_sm),
-                                                |ui| {
-                                                    action_button(
-                                                        ui,
-                                                        &btn_qr,
-                                                        Some(IconId::Refresh),
-                                                        true,
-                                                        true,
-                                                        Some(BiliAction::RefreshQr),
-                                                    );
-                                                    action_button(
-                                                        ui,
-                                                        &btn_sleep,
-                                                        Some(IconId::Power),
-                                                        false,
-                                                        true,
-                                                        Some(BiliAction::EnterSleepCover),
-                                                    );
-                                                },
-                                            );
-                                        }
-                                    });
-                                },
-                            );
+                    render_account_summary_card(
+                        ui,
+                        AccountSummaryCard {
+                            name: &self.core.account_name,
+                            status: &self.core.qr_status,
+                            meta: Some(&device_meta),
+                            qr_image: self.qr_image.clone(),
+                            buttons: &acct_buttons,
                         },
                     );
 
@@ -2214,7 +2145,14 @@ impl BiliEinkApp {
 
     fn render_sleep(&self, ui: &mut Ui<'_, BiliAction>) {
         let (title, subtitle, cover) = self.current_sleep_cover();
-        sleep_screen(ui, &title, Some(&subtitle), cover);
+        render_sleep_cover(
+            ui,
+            SleepCoverModel {
+                title: &title,
+                subtitle: Some(&subtitle),
+                cover,
+            },
+        );
     }
 
     fn render_bottom_nav(&self, ui: &mut Ui<'_, BiliAction>, active_idx: usize) {
@@ -2222,24 +2160,29 @@ impl BiliEinkApp {
         let n_store = i18n::text("nav_store");
         let n_dl = i18n::text("nav_downloads");
         let n_acct = i18n::text("nav_account");
-        bottom_nav(
-            ui,
-            &[
-                (IconId::Book, &n_shelf, BiliAction::Navigate(Screen::Shelf)),
-                (IconId::Search, &n_store, BiliAction::Navigate(Screen::Explore)),
-                (
-                    IconId::Download,
-                    &n_dl,
-                    BiliAction::Navigate(Screen::Downloads),
-                ),
-                (
-                    IconId::Settings,
-                    &n_acct,
-                    BiliAction::Navigate(Screen::Account),
-                ),
-            ],
-            active_idx,
-        );
+        let tabs = [
+            ShellNavTab {
+                icon: IconId::Book,
+                label: &n_shelf,
+                action: BiliAction::Navigate(Screen::Shelf),
+            },
+            ShellNavTab {
+                icon: IconId::Search,
+                label: &n_store,
+                action: BiliAction::Navigate(Screen::Explore),
+            },
+            ShellNavTab {
+                icon: IconId::Download,
+                label: &n_dl,
+                action: BiliAction::Navigate(Screen::Downloads),
+            },
+            ShellNavTab {
+                icon: IconId::Settings,
+                label: &n_acct,
+                action: BiliAction::Navigate(Screen::Account),
+            },
+        ];
+        render_shell_bottom_nav(ui, &tabs, active_idx);
     }
 }
 
