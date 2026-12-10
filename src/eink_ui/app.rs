@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kindle_app_shell::{
-    AccountSummaryCard, QrActionButton, ShellNavTab, SleepCoverModel, render_account_summary_card,
-    render_shell_bottom_nav, render_sleep_cover,
+    AccountSummaryCard, PopoverOverlayModel, QrActionButton, SettingsRow, SettingsSection,
+    ShelfCardItem, ShellNavTab, SleepCoverModel, TransferQueueItem, render_account_summary_card,
+    render_cover_grid, render_popover_overlay, render_settings_sections, render_shell_bottom_nav,
+    render_sleep_cover, render_transfer_queue,
 };
 use kindle_comic_kit::{
     ComicAction, ComicReaderController, PreparedComicPage, ReaderTurnIntent, ReadingMode,
@@ -22,8 +24,8 @@ use kindle_eink_ui::{
     GrayImageRef, IconId, ImageFit, Justify, KeyboardAction, KeyboardOutcome, LayoutStyle, NodeId,
     PopoverItem, PressStyle, RefreshIntent, Size, SurfaceClass, SurfaceGeometry, TextAlign,
     TextInputState,
-    TextStyle, Ui, action_button, cover_card, empty_state, filter_chip, icon_button, page_bar,
-    page_header, popover_menu, tab_strip, text_input, toast, toggle_row, touch_keyboard,
+    TextStyle, Ui, action_button, cover_card, empty_state, filter_chip, page_bar, page_header,
+    tab_strip, text_input, toast, touch_keyboard,
 };
 use kindle_hw::refresh_policy::RefreshPreset;
 use kindle_ime::ImeController;
@@ -1280,33 +1282,26 @@ impl BiliEinkApp {
                         Some((&show_all, BiliAction::SetShelfFilter(ShelfFilter::All))),
                     );
                 } else {
-                    ui.grid(
-                        cols as u16,
-                        LayoutStyle::fill()
-                            .with_padding(Edges::vh(t.gap_sm, t.margin))
-                            .with_gap(t.gap_md),
-                        |ui| {
-                            for comic in visible {
-                                let cover = self.cover_for(&comic.id);
-                                let badge = progress_badge(
-                                    comic,
-                                    self.core.is_comic_downloaded(&comic.id),
-                                );
-                                let author = if comic.author.is_empty() {
-                                    None
-                                } else {
-                                    Some(comic.author.as_str())
-                                };
-                                cover_card(
-                                    ui,
-                                    &comic.title,
-                                    author,
-                                    cover,
-                                    Some(&badge),
-                                    BiliAction::OpenDetail(comic.id.clone()),
-                                );
-                            }
-                        },
+                    let badges: Vec<String> = visible
+                        .iter()
+                        .map(|comic| {
+                            progress_badge(comic, self.core.is_comic_downloaded(&comic.id))
+                        })
+                        .collect();
+                    let cards: Vec<ShelfCardItem<'_, BiliAction>> = visible
+                        .iter()
+                        .zip(badges.iter())
+                        .map(|(comic, badge)| ShelfCardItem {
+                            title: &comic.title,
+                            subtitle: (!comic.author.is_empty()).then_some(comic.author.as_str()),
+                            meta: Some(badge.as_str()),
+                            cover: self.cover_for(&comic.id),
+                            action: BiliAction::OpenDetail(comic.id.clone()),
+                        })
+                        .collect();
+                    ui.vstack(
+                        LayoutStyle::fill().with_padding(Edges::vh(t.gap_sm, t.margin)),
+                        |ui| render_cover_grid(ui, cols as u16, &cards),
                     );
                 }
 
@@ -1325,44 +1320,22 @@ impl BiliEinkApp {
                 let s_recent = i18n::text("eink_sort_recent");
                 let s_name = i18n::text("eink_sort_name");
                 let s_prog = i18n::text("eink_sort_progress");
-                ui.modal_barrier(
-                    LayoutStyle::fill(),
-                    BoxStyle::default(),
-                    Some(BiliAction::ToggleSortPopover),
-                    |ui| {
-                        ui.vstack(
-                            LayoutStyle::fill()
-                                .with_padding(Edges::new(
-                                    t.header_height + 6,
-                                    t.margin,
-                                    0,
-                                    t.margin,
-                                ))
-                                .with_align(Align::Start),
-                            |ui| {
-                                popover_menu(
-                                    ui,
-                                    Some(&sort_title),
-                                    &[
-                                        PopoverItem::new(
-                                            &s_recent,
-                                            BiliAction::SetShelfSort(ShelfSort::Recent),
-                                        )
-                                        .with_checked(self.shelf_sort == ShelfSort::Recent),
-                                        PopoverItem::new(
-                                            &s_name,
-                                            BiliAction::SetShelfSort(ShelfSort::Title),
-                                        )
-                                        .with_checked(self.shelf_sort == ShelfSort::Title),
-                                        PopoverItem::new(
-                                            &s_prog,
-                                            BiliAction::SetShelfSort(ShelfSort::Progress),
-                                        )
-                                        .with_checked(self.shelf_sort == ShelfSort::Progress),
-                                    ],
-                                );
-                            },
-                        );
+                let items = [
+                    PopoverItem::new(&s_recent, BiliAction::SetShelfSort(ShelfSort::Recent))
+                        .with_checked(self.shelf_sort == ShelfSort::Recent),
+                    PopoverItem::new(&s_name, BiliAction::SetShelfSort(ShelfSort::Title))
+                        .with_checked(self.shelf_sort == ShelfSort::Title),
+                    PopoverItem::new(&s_prog, BiliAction::SetShelfSort(ShelfSort::Progress))
+                        .with_checked(self.shelf_sort == ShelfSort::Progress),
+                ];
+                render_popover_overlay(
+                    ui,
+                    PopoverOverlayModel {
+                        title: Some(&sort_title),
+                        items: &items,
+                        on_dismiss: BiliAction::ToggleSortPopover,
+                        anchor_top: Some(t.header_height + 6),
+                        anchor_right: Some(t.margin),
                     },
                 );
             }
@@ -1935,87 +1908,63 @@ impl BiliEinkApp {
                         Some((&btn, BiliAction::Navigate(Screen::Shelf))),
                     );
                 } else {
-                    let row_h = (t.row_height + 16).max(t.touch + 12);
                     let l_resume = i18n::text("dl_resume");
                     let l_pause = i18n::text("dl_pause");
-                    for rec in visible {
-                        let status_key = match rec.status {
-                            DownloadStatus::Completed => "eink_dl_status_done",
-                            DownloadStatus::Running => "eink_dl_status_active",
-                            DownloadStatus::Queued => "eink_dl_status_queued",
-                            DownloadStatus::Paused => "eink_dl_status_paused",
-                            DownloadStatus::Failed => "eink_dl_status_failed",
-                            DownloadStatus::Cancelled => "eink_dl_status_canceled",
-                        };
-                        let status_label = i18n::text(status_key);
-                        let detail_line = format!(
-                            "{} · {}/{} · {}",
-                            rec.title, rec.completed_pages, rec.total_pages, status_label
-                        );
-                        ui.panel(
-                            LayoutStyle::fill_width()
-                                .with_height(Size::Fixed(row_h))
-                                .with_padding(Edges::vh(t.gap_sm, t.margin)),
-                            BoxStyle::bordered(
-                                Some(t.palette.paper),
-                                t.palette.weak_line,
-                                t.rule_width,
-                            ),
-                            |ui| {
-                                ui.hstack(
-                                    LayoutStyle::fill()
-                                        .with_align(Align::Center)
-                                        .with_justify(Justify::SpaceBetween)
-                                        .with_gap(t.gap_sm),
-                                    |ui| {
-                                        ui.vstack(LayoutStyle::fill_width().with_gap(2), |ui| {
-                                            ui.text(
-                                                &rec.comic_title,
-                                                TextStyle::new(t.body_size, t.palette.ink)
-                                                    .with_bold(true)
-                                                    .with_max_lines(1),
-                                            );
-                                            ui.text(
-                                                &detail_line,
-                                                TextStyle::new(t.meta_size, t.palette.muted)
-                                                    .with_max_lines(1),
-                                            );
-                                        });
-                                        if matches!(
-                                            rec.status,
-                                            DownloadStatus::Queued
-                                                | DownloadStatus::Running
-                                                | DownloadStatus::Paused
-                                                | DownloadStatus::Failed
-                                        ) {
-                                            let toggle_label =
-                                                if rec.status == DownloadStatus::Paused {
-                                                    l_resume.as_str()
-                                                } else {
-                                                    l_pause.as_str()
-                                                };
-                                            action_button(
-                                                ui,
-                                                toggle_label,
-                                                None,
-                                                false,
-                                                true,
-                                                Some(BiliAction::ToggleDownloadPause(
-                                                    rec.id.clone(),
-                                                )),
-                                            );
-                                            icon_button(
-                                                ui,
-                                                IconId::Close,
-                                                false,
-                                                BiliAction::CancelDownload(rec.id.clone()),
-                                            );
-                                        }
+                    let detail_lines: Vec<String> = visible
+                        .iter()
+                        .map(|rec| {
+                            let status_key = match rec.status {
+                                DownloadStatus::Completed => "eink_dl_status_done",
+                                DownloadStatus::Running => "eink_dl_status_active",
+                                DownloadStatus::Queued => "eink_dl_status_queued",
+                                DownloadStatus::Paused => "eink_dl_status_paused",
+                                DownloadStatus::Failed => "eink_dl_status_failed",
+                                DownloadStatus::Cancelled => "eink_dl_status_canceled",
+                            };
+                            let status_label = i18n::text(status_key);
+                            format!(
+                                "{} · {}/{} · {}",
+                                rec.title, rec.completed_pages, rec.total_pages, status_label
+                            )
+                        })
+                        .collect();
+                    let queue_items: Vec<TransferQueueItem<'_, BiliAction>> = visible
+                        .iter()
+                        .zip(detail_lines.iter())
+                        .map(|(rec, detail_line)| {
+                            let controllable = matches!(
+                                rec.status,
+                                DownloadStatus::Queued
+                                    | DownloadStatus::Running
+                                    | DownloadStatus::Paused
+                                    | DownloadStatus::Failed
+                            );
+                            let pct = (rec.total_pages > 0).then(|| {
+                                ((rec.completed_pages.saturating_mul(100))
+                                    / rec.total_pages.max(1))
+                                .min(100) as u8
+                            });
+                            TransferQueueItem {
+                                title: &rec.comic_title,
+                                detail: detail_line.as_str(),
+                                progress_pct: pct,
+                                primary_btn: controllable.then(|| QrActionButton {
+                                    label: if rec.status == DownloadStatus::Paused {
+                                        l_resume.as_str()
+                                    } else {
+                                        l_pause.as_str()
                                     },
-                                );
-                            },
-                        );
-                    }
+                                    icon: None,
+                                    primary: false,
+                                    enabled: true,
+                                    action: Some(BiliAction::ToggleDownloadPause(rec.id.clone())),
+                                }),
+                                trailing_icon: controllable
+                                    .then(|| (IconId::Close, BiliAction::CancelDownload(rec.id.clone()))),
+                            }
+                        })
+                        .collect();
+                    render_transfer_queue(ui, &queue_items);
                 }
             });
             page_bar(
@@ -2097,19 +2046,26 @@ impl BiliEinkApp {
                         },
                     );
 
-                    toggle_row(
+                    let acct_settings = [
+                        SettingsRow::Toggle {
+                            label: &lbl_dark,
+                            description: Some(&hint_dark),
+                            checked: self.core.prefs.dark_mode,
+                            on_toggle: BiliAction::ToggleDarkMode,
+                        },
+                        SettingsRow::Toggle {
+                            label: &lbl_sleep,
+                            description: Some(&hint_sleep),
+                            checked: self.core.prefs.sleep_cover_enabled,
+                            on_toggle: BiliAction::ToggleSleepCover,
+                        },
+                    ];
+                    render_settings_sections(
                         ui,
-                        &lbl_dark,
-                        Some(&hint_dark),
-                        self.core.prefs.dark_mode,
-                        BiliAction::ToggleDarkMode,
-                    );
-                    toggle_row(
-                        ui,
-                        &lbl_sleep,
-                        Some(&hint_sleep),
-                        self.core.prefs.sleep_cover_enabled,
-                        BiliAction::ToggleSleepCover,
+                        &[SettingsSection {
+                            title: None,
+                            rows: &acct_settings,
+                        }],
                     );
                     // Keep clean 64px tile separation so bottom action buttons get binary DU tiles.
                     ui.spacer(Size::Fixed(1), Size::Fixed(if t.scribe { 36 } else { 32 }));
