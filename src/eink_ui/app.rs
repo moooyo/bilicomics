@@ -13,7 +13,7 @@ use kindle_app_shell::{
     AccountSummaryCard, PopoverOverlayModel, QrActionButton, SettingsRow, SettingsSection,
     ShelfCardItem, ShellNavTab, SleepCoverModel, TransferQueueItem, render_account_summary_card,
     render_cover_grid, render_popover_overlay, render_settings_sections, render_shell_bottom_nav,
-    render_sleep_cover, render_transfer_queue,
+    render_sleep_cover, render_toast_overlay_at, render_transfer_queue,
 };
 use kindle_comic_kit::{
     ComicAction, ComicReaderController, PreparedComicPage, ReaderTurnIntent, ReadingMode,
@@ -25,7 +25,7 @@ use kindle_eink_ui::{
     PopoverItem, PressStyle, RefreshIntent, Size, SurfaceClass, SurfaceGeometry, TextAlign,
     TextInputState,
     TextStyle, Ui, action_button, cover_card, empty_state, filter_chip, page_bar, page_header,
-    tab_strip, text_input, toast, touch_keyboard,
+    tab_strip, text_input, touch_keyboard,
 };
 use kindle_hw::refresh_policy::RefreshPreset;
 use kindle_ime::ImeController;
@@ -1866,15 +1866,11 @@ impl BiliEinkApp {
 
     fn render_reader_toast(&self, ui: &mut Ui<'_, BiliAction>, msg: &str) {
         let t = *ui.theme();
-        ui.vstack(
-            LayoutStyle::fill()
-                .with_padding(Edges::all(t.margin))
-                .with_align(Align::Center)
-                .with_justify(Justify::End),
-            |ui| {
-                let tnode = toast(ui, msg);
-                ui.on_touch(tnode, BiliAction::DismissToast, PressStyle::None);
-            },
+        render_toast_overlay_at(
+            ui,
+            Some(msg),
+            t.margin,
+            Some((BiliAction::DismissToast, PressStyle::None)),
         );
     }
 
