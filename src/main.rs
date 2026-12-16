@@ -165,7 +165,7 @@ fn print_usage() {
            --offline                Read local metadata/cache without network access\n  \
            --debug-source           Probe live public recommendations + search APIs and print JSON\n  \
            --keyword <QUERY>        Search keyword for --debug-source (default: {DEFAULT_DEBUG_KEYWORD})\n  \
-           --screen <NAME>          Initial screen (shelf|explore|search|detail|reader|downloads|account)\n  \
+           --screen <NAME>          Initial screen (shelf|explore|rank|search|detail|reader|downloads|login|settings|sleep)\n  \
            --device <PROFILE>       Target profile (scribe|pw6|pw5|scribe2025)\n  \
            --data-dir <DIR>         Data & SQLite directory\n  \
            --capture <PNG>          Export rendered screen to grayscale PNG (headless)\n  \
@@ -321,6 +321,11 @@ fn run(process_start: Instant) -> Result<ExitCode> {
         option_env!("GIT_SHA").unwrap_or("dev"),
     );
     let (fonts, font_report) = load_shared_fonts(&data_dir, None);
+    let font_source_label = if font_report.using_fallback {
+        bilicomics::i18n::text("eink_shared_fonts_embedded")
+    } else {
+        bilicomics::i18n::text("eink_shared_fonts_system")
+    };
 
     if let Some(bind_addr) = cli.preview_addr.clone() {
         let hw_profile = cli.device.to_hw();
@@ -333,7 +338,8 @@ fn run(process_start: Instant) -> Result<ExitCode> {
             offline: cli.offline || cli.demo,
             initial_screen: cli.screen,
         };
-        let app = BiliEinkApp::new(config, geom);
+        let mut app = BiliEinkApp::new(config, geom);
+        app.set_font_source_label(font_source_label);
         let preview_cfg = PreviewConfig {
             bind_addr,
             initial_profile: hw_profile,
@@ -366,6 +372,7 @@ fn run(process_start: Instant) -> Result<ExitCode> {
             data_dir.clone(),
             fonts,
             font_report.font_fingerprint,
+            font_source_label,
             process_start,
         );
         record_hot_pages(&data_dir);
@@ -388,7 +395,8 @@ fn run(process_start: Instant) -> Result<ExitCode> {
         offline: cli.offline || cli.demo,
         initial_screen: cli.screen,
     };
-    let app = BiliEinkApp::new(config, geom);
+    let mut app = BiliEinkApp::new(config, geom);
+    app.set_font_source_label(font_source_label);
     let theme = ThemeMetrics::for_profile(hw_profile, app.core.prefs.dark_mode);
     let policy = app.core.prefs.to_refresh_policy();
     let mut rt = EinkRuntime::new(app, backend, theme)
@@ -435,6 +443,7 @@ fn run_kindle(
     data_dir: PathBuf,
     fonts: kindle_eink_ui::FontRegistry,
     font_fingerprint: u64,
+    font_source_label: String,
     process_start: Instant,
 ) -> Result<()> {
     use kindle_eink_ui::app_runner::discover_hardware_frontlight;
@@ -456,7 +465,8 @@ fn run_kindle(
         offline: cli.offline || cli.demo,
         initial_screen: cli.screen,
     };
-    let app = BiliEinkApp::new(config, geom);
+    let mut app = BiliEinkApp::new(config, geom);
+    app.set_font_source_label(font_source_label);
     let dark_mode = app.core.prefs.dark_mode;
     let policy = app.core.prefs.to_refresh_policy();
     let theme = ThemeMetrics::for_profile_oriented(detected_profile, landscape, dark_mode);
@@ -470,7 +480,7 @@ fn run_kindle(
             let _ = rt.fonts().save_warm_cache(
                 &rt.app().core.config.data_dir.join("eink-glyph-cache.bin"),
                 font_fingerprint,
-                256,
+                512,
             );
         }
         write_perf_report(bench_path, &report)?;
@@ -548,7 +558,7 @@ fn run_kindle(
                 .data_dir
                 .join("eink-glyph-cache.bin"),
             font_fingerprint,
-            256,
+            512,
         );
     }
     Ok(())
@@ -560,6 +570,7 @@ fn run_kindle(
     _data_dir: PathBuf,
     _fonts: kindle_eink_ui::FontRegistry,
     _font_fingerprint: u64,
+    _font_source_label: String,
     _process_start: Instant,
 ) -> Result<()> {
     bail!("--kindle requires a Linux Kindle framebuffer target")

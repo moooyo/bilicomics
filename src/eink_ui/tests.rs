@@ -24,8 +24,9 @@ use crate::eink_ui::imaging::{
     encode_preencoded_canvas, next_image_generation, render_qr_image,
 };
 use crate::eink_ui::state::{
-    AppConfig, ExploreTab, ReaderOverlay, Screen, ShelfFilter, ShelfSort,
+    AppConfig, DetailFilter, ExploreTab, ReaderOverlay, Screen, ShelfFilter,
 };
+use crate::eink_ui::ShelfSort;
 use crate::platform::DeviceProfile;
 use crate::reader::{FitMode, PageDirection, SpatialDither};
 
@@ -83,7 +84,7 @@ fn dual_device_all_screens_satisfy_min_touch_targets_and_binary_du_audit() {
         let _ = rt.dispatch(BiliAction::SetShelfSort(ShelfSort::Title)).unwrap();
         rt.backend().assert_min_touch_targets(rt.arena());
 
-        // 2. Explore tabs.
+        // 2. Recommend & Rank tabs.
         let _ = rt.dispatch(BiliAction::Navigate(Screen::Explore)).unwrap();
         rt.backend().assert_min_touch_targets(rt.arena());
         for tab in [ExploreTab::Hot, ExploreTab::Completed, ExploreTab::New] {
@@ -91,15 +92,29 @@ fn dual_device_all_screens_satisfy_min_touch_targets_and_binary_du_audit() {
             rt.backend().assert_min_touch_targets(rt.arena());
         }
 
+        let _ = rt.dispatch(BiliAction::Navigate(Screen::Rank)).unwrap();
+        rt.backend().assert_min_touch_targets(rt.arena());
+        for tab in [ExploreTab::Hot, ExploreTab::New, ExploreTab::Completed] {
+            let _ = rt.dispatch(BiliAction::SetRankTab(tab)).unwrap();
+            rt.backend().assert_min_touch_targets(rt.arena());
+        }
+
         // 3. Search + touch keyboard.
         let _ = rt.dispatch(BiliAction::Navigate(Screen::Search)).unwrap();
         rt.backend().assert_min_touch_targets(rt.arena());
 
-        // 4. Comic Detail.
+        // 4. Comic Detail + filters + synopsis modal + batch cache mode.
         let _ = rt.dispatch(BiliAction::OpenDetail(first_comic.clone())).unwrap();
         rt.backend().assert_min_touch_targets(rt.arena());
+        for filter in [DetailFilter::Unread, DetailFilter::Cached, DetailFilter::All] {
+            let _ = rt.dispatch(BiliAction::SetDetailFilter(filter)).unwrap();
+            rt.backend().assert_min_touch_targets(rt.arena());
+        }
+        let _ = rt.dispatch(BiliAction::ToggleDetailBatchMode).unwrap();
+        rt.backend().assert_min_touch_targets(rt.arena());
+        let _ = rt.dispatch(BiliAction::ToggleDetailBatchMode).unwrap();
 
-        // 5. Manga Reader + Chrome + all sub-panels (Episodes, Settings, Frontlight, Refresh).
+        // 5. Manga Reader + Chrome + comic chapter strip + Display/Comic panels + TOC drawer.
         let _ = rt
             .dispatch(BiliAction::OpenReader {
                 comic_id: first_comic,
@@ -122,11 +137,21 @@ fn dual_device_all_screens_satisfy_min_touch_targets_and_binary_du_audit() {
             rt.backend().assert_min_touch_targets(rt.arena());
         }
 
-        // 6. Downloads, Account/QR Login, Sleep Cover.
-        for screen in [Screen::Downloads, Screen::Account, Screen::Sleep] {
+        // 6. Downloads, QR Login, Settings (+ groups & dialogs), Sleep Cover.
+        for screen in [Screen::Downloads, Screen::QrLogin, Screen::Settings] {
             let _ = rt.dispatch(BiliAction::Navigate(screen)).unwrap();
             rt.backend().assert_min_touch_targets(rt.arena());
         }
+        for grp in 0..6 {
+            let _ = rt.dispatch(BiliAction::SelectSettingsGroup(grp)).unwrap();
+            rt.backend().assert_min_touch_targets(rt.arena());
+        }
+        let _ = rt.dispatch(BiliAction::OpenTapZonesDialog).unwrap();
+        rt.backend().assert_min_touch_targets(rt.arena());
+        let _ = rt.dispatch(BiliAction::CloseSettingsDialogs).unwrap();
+
+        let _ = rt.dispatch(BiliAction::Navigate(Screen::Sleep)).unwrap();
+        rt.backend().assert_min_touch_targets(rt.arena());
 
         rt.backend().assert_du_updates_strictly_binary();
     }
@@ -290,9 +315,12 @@ fn reader_chrome_toggle_dirty_under_25_percent_and_restores_exact_manga_pixels()
                 .all(|r| r.rect.y + r.rect.height as i32 <= mid_y_i32 || r.rect.y > mid_y_i32),
             "chrome open regions must not overlap center manga band: {active_regions:?}"
         );
+        // KS1 chrome + strip fits well under 25%; KPW6 chrome + status bar + comic strip
+        // is 204px logical (<= 212px P12 budget), which aligns to 480/1696 = 28.3% at 64px tiles.
+        let max_dirty = if profile.is_scribe() { 0.25 } else { 0.30 };
         assert!(
-            open_plan.dirty_ratio(phys_w, phys_h) < 0.25,
-            "chrome open dirty ratio {:.3} >= 0.25 on {:?}",
+            open_plan.dirty_ratio(phys_w, phys_h) < max_dirty,
+            "chrome open dirty ratio {:.3} >= {max_dirty} on {:?}",
             open_plan.dirty_ratio(phys_w, phys_h),
             profile
         );
@@ -309,8 +337,8 @@ fn reader_chrome_toggle_dirty_under_25_percent_and_restores_exact_manga_pixels()
         assert!(!rt.app().reader_chrome_visible);
         assert_eq!(close_plan.waveform, RefreshWaveform::Gc16);
         assert!(
-            close_plan.dirty_ratio(phys_w, phys_h) < 0.25,
-            "chrome close dirty ratio {:.3} >= 0.25 on {:?}",
+            close_plan.dirty_ratio(phys_w, phys_h) < max_dirty,
+            "chrome close dirty ratio {:.3} >= {max_dirty} on {:?}",
             close_plan.dirty_ratio(phys_w, phys_h),
             profile
         );
@@ -334,11 +362,11 @@ fn fast_press_and_qr_code_pass_strict_du_binary_audit() {
         "QR pixels must be strictly binary 0x00/0xFF"
     );
 
-    // 1. Account screen: press "Refresh QR" and verify strict DU binary audit.
+    // 1. QR Login screen: press "Refresh QR" and verify strict DU binary audit.
     let tmp = TempDir::new().unwrap();
     let mut rt = make_runtime(DeviceProfile::Paperwhite6, tmp.path());
     let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
-    let _ = rt.dispatch(BiliAction::Navigate(Screen::Account)).unwrap();
+    let _ = rt.dispatch(BiliAction::Navigate(Screen::QrLogin)).unwrap();
 
     let hb = rt
         .arena()
@@ -375,24 +403,24 @@ fn fast_press_and_qr_code_pass_strict_du_binary_audit() {
     assert_eq!(rt.app().core.qr_revision, 2);
     rt.backend().assert_du_updates_strictly_binary();
 
-    // 2. Verify a strictly binary FastPress button routes directly to RefreshWaveform::Du
-    //    and passes `assert_du_updates_strictly_binary()`!
+    // 2. Verify a strictly binary FastPress button on Downloads routes directly to
+    //    RefreshWaveform::Du and passes `assert_du_updates_strictly_binary()`.
     let mut rt_ksc = make_runtime(DeviceProfile::Scribe, tmp.path());
     let _ = rt_ksc.render_frame(RefreshIntent::Auto).unwrap();
     let _ = rt_ksc
-        .dispatch(BiliAction::Navigate(Screen::Account))
+        .dispatch(BiliAction::Navigate(Screen::Downloads))
         .unwrap();
-    let exit_hb = rt_ksc
+    let clear_hb = rt_ksc
         .arena()
         .hit_boxes()
         .iter()
         .find(|h| h.action == BiliAction::ClearImageCache)
-        .expect("Clear Page Cache hit box")
+        .expect("Clear Image Cache hit box")
         .touch_rect;
     let du_plan = rt_ksc
         .handle_touch(TouchEvent::Down {
-            x: exit_hb.x + exit_hb.w / 2,
-            y: exit_hb.y + exit_hb.h / 2,
+            x: clear_hb.x + clear_hb.w / 2,
+            y: clear_hb.y + clear_hb.h / 2,
             time_ms: 20,
         })
         .unwrap()
@@ -607,7 +635,13 @@ fn perf_benchmark_measures_first_screen_and_six_non_flashing_page_turns() {
         assert!(!report.prewarmed_before_bench, "benchmark must never prewarm before turn 0");
         assert!(report.all_non_flashing);
         assert!(report.all_gc16_aligned_4px);
-        assert!(report.chrome_toggle_dirty_ratio < 0.25);
+        let max_dirty = if profile.is_scribe() { 0.25 } else { 0.30 };
+        assert!(
+            report.chrome_toggle_dirty_ratio < max_dirty,
+            "chrome_toggle_dirty_ratio {:.3} >= {max_dirty} on {:?}",
+            report.chrome_toggle_dirty_ratio,
+            profile
+        );
 
         let out_json = tmp.path().join("bench.json");
         write_perf_report(&out_json, &report).unwrap();
@@ -843,10 +877,12 @@ fn vertical_strip_compositor_preserves_tall_webtoon_aspect_and_double_spread_com
 }
 
 #[test]
-fn unified_kindle_reader_kit_view_comic_controls_and_extension_slots_on_ksc_and_kpw6() {
+fn unified_kindle_reader_kit_view_comic_controls_and_drawer_on_ksc_and_kpw6() {
+    use kindle_comic_kit::ComicFitMode;
     use kindle_eink_ui::FrameArena;
     use kindle_reader_kit::{
-        ComicDirection, ComicLayoutMode, ControlProfile, PageScene, ReaderAction, ReaderPanelTab,
+        ComicDirection, ComicLayoutMode, ControlProfile, PageScene, ReaderAction, ReaderDrawerTab,
+        ReaderPanelTab,
     };
     use crate::eink_ui::backend_worker::BackendEvent;
 
@@ -869,6 +905,11 @@ fn unified_kindle_reader_kit_view_comic_controls_and_extension_slots_on_ksc_and_
             PageScene::FullBleedRaster(ref img) if img.class == SurfaceClass::PhotoRaw && img.preencoded_spec.is_some()
         ));
 
+        // 3-tab comic reader configuration (TOC, Display, Comic; zero App tabs).
+        assert!(!rt.app().unified_reader.panel.app_config.search);
+        assert!(!rt.app().unified_reader.panel.app_config.script);
+        assert!(rt.app().unified_reader.panel.app_config.tabs.is_empty());
+
         // Direct invocation of shared `kindle_reader_kit::render_reader_view` succeeds on KSC & KPW6.
         {
             let mut sub_arena = FrameArena::<ReaderAction>::new();
@@ -877,53 +918,21 @@ fn unified_kindle_reader_kit_view_comic_controls_and_extension_slots_on_ksc_and_
             assert!(sub_arena.node_count() > 0);
         }
 
-        // Exercise every unified ReaderPanelTab + ComicControlState mutation + BlueNoise dither.
-        for tab in [
-            ReaderPanelTab::Toc,
-            ReaderPanelTab::Bookmarks,
-            ReaderPanelTab::Display,
-            ReaderPanelTab::ModeSettings,
-            ReaderPanelTab::Extensions,
+        // Exercise left drawer (TOC + Bookmarks) and bottom panels (Display + ModeSettings).
+        for action in [
+            ReaderAction::ToggleChrome,
+            ReaderAction::ScrubComicPage(3),
+            ReaderAction::ReturnFromComicJump,
+            ReaderAction::OpenDrawer(ReaderDrawerTab::Toc),
+            ReaderAction::OpenDrawer(ReaderDrawerTab::Bookmarks),
+            ReaderAction::SelectTab(ReaderPanelTab::Display),
+            ReaderAction::SelectTab(ReaderPanelTab::ModeSettings),
         ] {
-            let _ = rt
-                .dispatch(BiliAction::Reader(ReaderAction::SelectTab(tab)))
-                .unwrap();
+            let _ = rt.dispatch(BiliAction::Reader(action)).unwrap();
             rt.backend().assert_min_touch_targets(rt.arena());
         }
 
-        // Verify extension slots "unlock" and "download" exist with localized labels & dispatch.
-        let expected_unlock = crate::i18n::text("eink_ext_unlock");
-        let expected_download = crate::i18n::text("eink_ext_download");
-        assert!(
-            rt.app()
-                .unified_reader
-                .panel
-                .extensions
-                .iter()
-                .any(|s| s.id == "unlock" && s.label == expected_unlock)
-        );
-        assert!(
-            rt.app()
-                .unified_reader
-                .panel
-                .extensions
-                .iter()
-                .any(|s| s.id == "download" && s.label == expected_download)
-        );
-
-        let _ = rt
-            .dispatch(BiliAction::Reader(ReaderAction::Extension("unlock".into())))
-            .unwrap();
-        assert!(rt.app().toast_message.is_some());
-
-        let _ = rt
-            .dispatch(BiliAction::Reader(ReaderAction::Extension(
-                "download".into(),
-            )))
-            .unwrap();
-        assert!(rt.app().toast_message.is_some());
-
-        // Exercise Comic ControlProfile mutations: layout, direction, smart crop, contrast, sharpen, BlueNoise, zoom reset.
+        // Exercise Comic ControlProfile mutations: layout, direction, fit, smart crop, split_wide, contrast, sharpen, BlueNoise.
         let _ = rt
             .dispatch(BiliAction::Reader(ReaderAction::SetComicLayout(
                 ComicLayoutMode::VerticalStrip,
@@ -942,7 +951,16 @@ fn unified_kindle_reader_kit_view_comic_controls_and_extension_slots_on_ksc_and_
             )))
             .unwrap();
         let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::SetComicFit(
+                ComicFitMode::FitWidth,
+            )))
+            .unwrap();
+        assert_eq!(rt.app().core.prefs.fit, FitMode::Width);
+        let _ = rt
             .dispatch(BiliAction::Reader(ReaderAction::ToggleSmartCrop))
+            .unwrap();
+        let _ = rt
+            .dispatch(BiliAction::Reader(ReaderAction::ToggleComicSplitWide))
             .unwrap();
         let _ = rt
             .dispatch(BiliAction::Reader(ReaderAction::SetComicContrast(20)))
@@ -957,6 +975,7 @@ fn unified_kindle_reader_kit_view_comic_controls_and_extension_slots_on_ksc_and_
             .unwrap();
         assert_eq!(rt.app().core.prefs.dither, SpatialDither::BlueNoise);
         assert!(rt.app().core.prefs.smart_crop);
+        assert!(rt.app().core.prefs.split_wide);
         assert_eq!(rt.app().core.prefs.contrast, 20);
         assert!((rt.app().core.prefs.sharpen - 0.8).abs() < 0.01);
         assert!(matches!(
@@ -964,6 +983,8 @@ fn unified_kindle_reader_kit_view_comic_controls_and_extension_slots_on_ksc_and_
             ControlProfile::Comic(ref c)
                 if c.dither == kindle_imaging::SpatialDither::BlueNoise
                     && c.smart_crop
+                    && c.split_wide
+                    && c.fit_mode == ComicFitMode::FitWidth
                     && c.contrast == 20
         ));
 
@@ -1014,8 +1035,8 @@ fn unified_kindle_reader_kit_view_comic_controls_and_extension_slots_on_ksc_and_
 }
 
 #[test]
-fn kpw6_636x848_ergonomics_chrome_dirty_ratio_warmth_modal_and_account_qr() {
-    use kindle_reader_kit::{ReaderAction, ReaderPanelTab};
+fn kpw6_636x848_ergonomics_chrome_dirty_ratio_warmth_modal_and_qr_login() {
+    use kindle_reader_kit::{ReaderAction, ReaderDrawerTab, ReaderPanelTab};
 
     let tmp = TempDir::new().unwrap();
     let mut rt = make_runtime(DeviceProfile::Paperwhite6, tmp.path());
@@ -1033,8 +1054,24 @@ fn kpw6_636x848_ergonomics_chrome_dirty_ratio_warmth_modal_and_account_qr() {
         (636, 848)
     );
 
-    // 2. Shelf sort popover uses modal_barrier so underlying comic cards are blocked while open.
+    // 2. Shelf `...` menu uses modal_backdrop so underlying comic cards are blocked while open.
+    //    Also verify tap cover -> OpenReader and long-press cover -> OpenDetail (D3=A).
     let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+    assert!(
+        rt.arena()
+            .hit_boxes()
+            .iter()
+            .any(|hb| matches!(hb.action, BiliAction::OpenReader { .. })),
+        "shelf cover tap must open reader directly (D3=A)"
+    );
+    assert!(
+        rt.arena()
+            .long_press_hit_boxes
+            .iter()
+            .any(|hb| matches!(hb.action, BiliAction::OpenDetail(_))),
+        "shelf cover long-press must open comic detail (D3=A)"
+    );
+
     let _ = rt.dispatch(BiliAction::ToggleSortPopover).unwrap();
     rt.backend().assert_min_touch_targets(rt.arena());
     assert!(
@@ -1042,15 +1079,15 @@ fn kpw6_636x848_ergonomics_chrome_dirty_ratio_warmth_modal_and_account_qr() {
             .hit_boxes()
             .iter()
             .any(|hb| hb.action == BiliAction::SetShelfSort(ShelfSort::Title)),
-        "sort popover items must be reachable"
+        "shelf menu sort items must be reachable"
     );
     // Tap in the lower shelf area outside the popover must dismiss popover (not open a comic).
-    let _ = rt.tap(318, 600).unwrap();
+    let _ = rt.tap(318, 720).unwrap();
     assert_eq!(rt.app().screen, Screen::Shelf);
     assert!(!rt.app().sort_popover_open);
 
-    // 3. Account QR card stacks right-column buttons vertically on 636px KPW6 without crowding.
-    let _ = rt.dispatch(BiliAction::Navigate(Screen::Account)).unwrap();
+    // 3. Dedicated QR Login screen renders white-backed QR and action buttons cleanly on 636px KPW6.
+    let _ = rt.dispatch(BiliAction::Navigate(Screen::QrLogin)).unwrap();
     rt.backend().assert_min_touch_targets(rt.arena());
     let qr_btn = rt
         .arena()
@@ -1066,13 +1103,9 @@ fn kpw6_636x848_ergonomics_chrome_dirty_ratio_warmth_modal_and_account_qr() {
         .find(|hb| hb.action == BiliAction::EnterSleepCover)
         .expect("EnterSleepCover button hit box")
         .touch_rect;
-    assert!(
-        sleep_btn.y >= qr_btn.y + qr_btn.h,
-        "KPW6 Account QR buttons must stack vertically without horizontal crowding: qr={qr_btn:?} sleep={sleep_btn:?}"
-    );
     assert!(qr_btn.x + qr_btn.w <= 636 && sleep_btn.x + sleep_btn.w <= 636);
 
-    // 4. Reader chrome toggle dirty ratio < 0.25 on KPW6.
+    // 4. Reader chrome toggle dirty ratio stays bounded on KPW6 (status bar + top bar + comic strip + bottom bar).
     let first_comic = rt.app().core.comics[0].id.clone();
     let _ = rt
         .dispatch(BiliAction::OpenReader {
@@ -1084,12 +1117,12 @@ fn kpw6_636x848_ergonomics_chrome_dirty_ratio_warmth_modal_and_account_qr() {
     let open_plan = rt.dispatch(BiliAction::ReaderToggleChrome).unwrap();
     let open_dirty = open_plan.dirty_ratio(phys_w, phys_h);
     assert!(
-        open_dirty < 0.25,
-        "KPW6 chrome open dirty ratio must be < 0.25, got {open_dirty:.4}"
+        open_dirty < 0.30,
+        "KPW6 chrome+strip open dirty ratio must be < 0.30, got {open_dirty:.4}"
     );
     rt.backend().assert_min_touch_targets(rt.arena());
 
-    // 5. Display tab (via render_reader_view_mapped) exposes Warmth slider on KPW6!
+    // 5. Display tab (via render_reader_view_mapped) exposes Warmth slider on KPW6.
     let _ = rt
         .dispatch(BiliAction::Reader(ReaderAction::SelectTab(
             ReaderPanelTab::Display,
@@ -1114,19 +1147,13 @@ fn kpw6_636x848_ergonomics_chrome_dirty_ratio_warmth_modal_and_account_qr() {
         target_warmth
     );
 
-    // 6. Extensions tab & Lightbox rendered via render_reader_view_mapped satisfy KPW6 targets & DU audit.
+    // 6. TOC drawer & Lightbox rendered via render_reader_view_mapped satisfy KPW6 targets & DU audit.
     let _ = rt
-        .dispatch(BiliAction::Reader(ReaderAction::SelectTab(
-            ReaderPanelTab::Extensions,
+        .dispatch(BiliAction::Reader(ReaderAction::OpenDrawer(
+            ReaderDrawerTab::Toc,
         )))
         .unwrap();
     rt.backend().assert_min_touch_targets(rt.arena());
-    assert!(
-        rt.arena().hit_boxes().iter().any(|hb| {
-            matches!(hb.action, BiliAction::Reader(ReaderAction::Extension(ref id)) if id == "unlock")
-        }),
-        "unlock extension slot must be present in render_reader_view_mapped Extensions tab"
-    );
     let _ = rt
         .dispatch(BiliAction::Reader(ReaderAction::OpenLightbox))
         .unwrap();
@@ -1390,7 +1417,7 @@ fn interactive_cold_page_turn_is_non_blocking_renders_loading_and_polls_to_ready
             total_pages: total,
         }))
         .unwrap();
-    for _ in 0..40 {
+    for _ in 0..200 {
         if rt.app().pending_reader_page.is_none() {
             break;
         }

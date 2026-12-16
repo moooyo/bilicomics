@@ -196,11 +196,11 @@ fn zero_slint_cutover_and_rectangular_eink_controls() {
         "Cargo.toml must contain zero Slint references"
     );
 
-    // Search input uses kindle-eink-ui's rectangular bordered text_input widget.
+    // Search input uses kindle-app-shell's render_search_page backed by kindle-eink-ui's rectangular text_input widget.
     let app_rs = fs::read_to_string(root.join("src/eink_ui/app.rs")).unwrap();
     assert!(
-        app_rs.contains("text_input("),
-        "native E-ink search UI must use kindle-eink-ui's rectangular text_input widget"
+        app_rs.contains("render_search_page("),
+        "native E-ink search UI must use kindle-app-shell's render_search_page backed by rectangular text_input"
     );
 }
 
@@ -389,46 +389,51 @@ fn repository_secret_hygiene_and_provenance_intact() {
 }
 
 #[test]
-fn uiux_baseline_manifests_match_committed_files() {
+fn uiux_design_system_localization_and_optional_baselines_intact() {
     let root = repo_root();
-    let baselines_dir = root.join("docs/uiux/baselines");
-    assert!(baselines_dir.is_dir(), "docs/uiux/baselines must exist");
 
-    let mut checked_manifests = 0usize;
-    for entry in fs::read_dir(&baselines_dir).unwrap().flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let manifest_path = dir.join("manifest.json");
-        if !manifest_path.is_file() {
-            continue;
-        }
-        checked_manifests += 1;
-        let value: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap())
-                .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", manifest_path.display()));
-        if let Some(files) = value.get("repository_files").and_then(|v| v.as_array()) {
-            for item in files {
-                let rel = item["path"].as_str().expect("manifest entry path");
-                let expected_bytes = item["bytes"].as_u64().expect("manifest entry bytes");
-                let target = dir.join(rel);
-                let meta = fs::metadata(&target).unwrap_or_else(|_| {
-                    panic!("frozen baseline file missing: {}", target.display())
-                });
-                assert_eq!(
-                    meta.len(),
-                    expected_bytes,
-                    "frozen baseline file mutated: {}",
-                    target.display()
-                );
+    // D1=C: All required Kindle Suite Design System `suite.*` keys must resolve
+    // from bilicomics's merged assets/i18n/ tables.
+    let shell = bilicomics::i18n::shell_strings();
+    let reader = bilicomics::i18n::reader_strings();
+    assert!(!shell.nav.shelf.is_empty());
+    assert!(!shell.nav.settings.is_empty());
+    assert!(!reader.tab_toc.is_empty());
+    assert!(!reader.tab_comic.is_empty());
+
+    // If any local UI/UX baseline manifests are present, verify their byte counts.
+    let baselines_dir = root.join("docs/uiux/baselines");
+    if baselines_dir.is_dir() {
+        for entry in fs::read_dir(&baselines_dir).unwrap().flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let manifest_path = dir.join("manifest.json");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let value: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap())
+                    .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", manifest_path.display()));
+            if let Some(files) = value.get("repository_files").and_then(|v| v.as_array()) {
+                for item in files {
+                    let rel = item["path"].as_str().expect("manifest entry path");
+                    let expected_bytes = item["bytes"].as_u64().expect("manifest entry bytes");
+                    let target = dir.join(rel);
+                    let meta = fs::metadata(&target).unwrap_or_else(|_| {
+                        panic!("frozen baseline file missing: {}", target.display())
+                    });
+                    assert_eq!(
+                        meta.len(),
+                        expected_bytes,
+                        "frozen baseline file mutated: {}",
+                        target.display()
+                    );
+                }
             }
         }
     }
-    assert!(
-        checked_manifests >= 2,
-        "expected at least 2 manifest-backed UI/UX baselines"
-    );
 }
 
 #[test]

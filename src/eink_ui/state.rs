@@ -6,9 +6,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use kindle_app_shell::ShelfSort;
 use kindle_comic_kit::ReadingMode as ComicReadingMode;
 use kindle_eink_ui::app_runner::resolve_frontlight_capabilities;
 use kindle_eink_ui::{FrontlightControl, SurfaceGeometry};
+use kindle_hw::gestures::TapZonePreset;
 use kindle_hw::profile::DeviceProfile as HwProfile;
 use kindle_hw::refresh_policy::{RefreshPolicyConfig, RefreshPreset};
 use serde::{Deserialize, Serialize};
@@ -45,11 +47,13 @@ pub enum Screen {
     #[default]
     Shelf,
     Explore,
+    Rank,
     Search,
     Detail,
     Reader,
     Downloads,
-    Account,
+    QrLogin,
+    Settings,
     Sleep,
 }
 
@@ -57,12 +61,14 @@ impl Screen {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "" | "shelf" | "bookshelf" => Some(Self::Shelf),
-            "explore" | "discover" => Some(Self::Explore),
+            "explore" | "recommend" | "discover" => Some(Self::Explore),
+            "rank" | "ranking" => Some(Self::Rank),
             "search" => Some(Self::Search),
             "detail" | "comic" => Some(Self::Detail),
             "reader" | "read" => Some(Self::Reader),
             "downloads" | "download" | "queue" => Some(Self::Downloads),
-            "account" | "settings" | "login" => Some(Self::Account),
+            "login" | "qr" | "qrlogin" | "auth" => Some(Self::QrLogin),
+            "account" | "settings" => Some(Self::Settings),
             "sleep" => Some(Self::Sleep),
             _ => None,
         }
@@ -72,17 +78,19 @@ impl Screen {
         match self {
             Self::Shelf => "shelf",
             Self::Explore => "explore",
+            Self::Rank => "rank",
             Self::Search => "search",
             Self::Detail => "detail",
             Self::Reader => "reader",
             Self::Downloads => "downloads",
-            Self::Account => "account",
+            Self::QrLogin => "login",
+            Self::Settings => "settings",
             Self::Sleep => "sleep",
         }
     }
 }
 
-/// Shelf filter chip selections.
+/// Shelf filter tab selections.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ShelfFilter {
     #[default]
@@ -92,13 +100,13 @@ pub enum ShelfFilter {
     Favorites,
 }
 
-/// Shelf sorting options shown in the sort popover.
+/// Detail episode filter selections.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ShelfSort {
+pub enum DetailFilter {
     #[default]
-    Recent,
-    Title,
-    Progress,
+    All,
+    Unread,
+    Cached,
 }
 
 /// Explore tab selections (categories & rankings).
@@ -172,13 +180,19 @@ pub struct EinkPreferences {
     pub fit: FitMode,
     pub dither: SpatialDither,
     pub smart_crop: bool,
+    pub split_wide: bool,
     pub contrast: i32,
     pub gamma: f32,
     pub sharpen: f32,
     pub refresh_preset: RefreshPreset,
     pub full_refresh_every: u32,
+    pub nav_full_refresh: bool,
     pub dark_mode: bool,
     pub sleep_cover_enabled: bool,
+    pub keep_awake: bool,
+    pub tap_zone_preset: TapZonePreset,
+    pub shelf_show_progress: bool,
+    pub shelf_show_badge: bool,
     pub brightness: u8,
     pub warmth: u8,
 }
@@ -191,13 +205,19 @@ impl Default for EinkPreferences {
             fit: FitMode::Page,
             dither: SpatialDither::Bayer8,
             smart_crop: false,
+            split_wide: false,
             contrast: 0,
             gamma: 1.0,
             sharpen: 0.0,
             refresh_preset: RefreshPreset::Fast,
             full_refresh_every: 6,
+            nav_full_refresh: false,
             dark_mode: false,
             sleep_cover_enabled: true,
+            keep_awake: false,
+            tap_zone_preset: TapZonePreset::StandardThreeZone,
+            shelf_show_progress: true,
+            shelf_show_badge: true,
             brightness: 12,
             warmth: 8,
         }
@@ -515,6 +535,7 @@ impl CoreState {
         let _ = st.set_preference(&self.account_id, "eink_fit", &self.prefs.fit);
         let _ = st.set_preference(&self.account_id, "eink_dither", &self.prefs.dither);
         let _ = st.set_preference(&self.account_id, "eink_smart_crop", &self.prefs.smart_crop);
+        let _ = st.set_preference(&self.account_id, "eink_split_wide", &self.prefs.split_wide);
         let _ = st.set_preference(&self.account_id, "eink_contrast", &self.prefs.contrast);
         let _ = st.set_preference(&self.account_id, "eink_gamma", &self.prefs.gamma);
         let _ = st.set_preference(&self.account_id, "eink_sharpen", &self.prefs.sharpen);
@@ -523,18 +544,43 @@ impl CoreState {
             "eink_full_every",
             &self.prefs.full_refresh_every,
         );
+        let _ = st.set_preference(
+            &self.account_id,
+            "eink_nav_full_refresh",
+            &self.prefs.nav_full_refresh,
+        );
         let _ = st.set_preference(&self.account_id, "eink_dark_mode", &self.prefs.dark_mode);
         let _ = st.set_preference(
             &self.account_id,
             "eink_sleep_cover",
             &self.prefs.sleep_cover_enabled,
         );
+        let _ = st.set_preference(&self.account_id, "eink_keep_awake", &self.prefs.keep_awake);
+        let tap_zone_name = match self.prefs.tap_zone_preset {
+            TapZonePreset::StandardThreeZone => "std_three",
+            TapZonePreset::AsymmetricRightHanded => "right_asym",
+            TapZonePreset::FullScreenAdvance => "full_next",
+            TapZonePreset::LShaped => "l_shaped",
+            TapZonePreset::SwipeOnly => "swipe_only",
+        };
+        let _ = st.set_preference(&self.account_id, "eink_tap_zone", &tap_zone_name);
+        let _ = st.set_preference(
+            &self.account_id,
+            "eink_shelf_show_progress",
+            &self.prefs.shelf_show_progress,
+        );
+        let _ = st.set_preference(
+            &self.account_id,
+            "eink_shelf_show_badge",
+            &self.prefs.shelf_show_badge,
+        );
         let _ = st.set_preference(&self.account_id, "eink_brightness", &self.prefs.brightness);
         let _ = st.set_preference(&self.account_id, "eink_warmth", &self.prefs.warmth);
         let preset_name = match self.prefs.refresh_preset {
             RefreshPreset::HighQuality => "high_quality",
             RefreshPreset::Fast => "fast",
-            RefreshPreset::Normal | RefreshPreset::KindleSwipe => "normal",
+            RefreshPreset::KindleSwipe => "kindle",
+            RefreshPreset::Normal => "normal",
         };
         let _ = st.set_preference(&self.account_id, "eink_refresh_preset", &preset_name);
     }
@@ -676,6 +722,53 @@ impl CoreState {
             .any(|d| d.comic_id == comic_id && d.status == DownloadStatus::Completed)
     }
 
+    pub fn is_episode_downloaded(&self, comic_id: &str, episode_id: &str) -> bool {
+        self.downloads.iter().any(|d| {
+            d.comic_id == comic_id
+                && d.episode_id == episode_id
+                && d.status == DownloadStatus::Completed
+        })
+    }
+
+    pub fn episode_download_progress(&self, comic_id: &str, episode_id: &str) -> Option<f32> {
+        self.downloads.iter().find_map(|d| {
+            if d.comic_id == comic_id
+                && d.episode_id == episode_id
+                && matches!(d.status, DownloadStatus::Running | DownloadStatus::Queued)
+                && d.total_pages > 0
+            {
+                Some((d.completed_pages as f32 / d.total_pages as f32).clamp(0.0, 1.0))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn remove_episode_download(&mut self, comic_id: &str, episode_id: &str) -> bool {
+        let mut removed = false;
+        let now = unix_now();
+        for rec in &mut self.downloads {
+            if rec.comic_id == comic_id
+                && rec.episode_id == episode_id
+                && rec.status != DownloadStatus::Cancelled
+            {
+                rec.status = DownloadStatus::Cancelled;
+                rec.updated_at = now;
+                removed = true;
+                if let Some(st) = self.store.as_ref() {
+                    let _ = st.update_download_state(
+                        &self.account_id,
+                        &rec.id,
+                        DownloadStatus::Cancelled,
+                        None,
+                        now,
+                    );
+                }
+            }
+        }
+        removed
+    }
+
     pub fn toggle_download_pause(&mut self, task_id: &str) -> Option<bool> {
         let mut paused_now = None;
         if let Some(rec) = self.downloads.iter_mut().find(|d| d.id == task_id) {
@@ -764,6 +857,13 @@ impl CoreState {
                 items.sort_by(|a, b| {
                     b.progress
                         .cmp(&a.progress)
+                        .then_with(|| a.title.cmp(&b.title))
+                });
+            }
+            ShelfSort::Updated => {
+                items.sort_by(|a, b| {
+                    b.updated_at
+                        .cmp(&a.updated_at)
                         .then_with(|| a.title.cmp(&b.title))
                 });
             }
@@ -974,6 +1074,9 @@ fn load_preferences(store: Option<&Store>, account: &str) -> EinkPreferences {
     if let Ok(Some(smart_crop)) = st.preference::<bool>(account, "eink_smart_crop") {
         prefs.smart_crop = smart_crop;
     }
+    if let Ok(Some(split_wide)) = st.preference::<bool>(account, "eink_split_wide") {
+        prefs.split_wide = split_wide;
+    }
     if let Ok(Some(contrast)) = st.preference::<i32>(account, "eink_contrast") {
         prefs.contrast = contrast.clamp(-100, 100);
     }
@@ -990,11 +1093,32 @@ fn load_preferences(store: Option<&Store>, account: &str) -> EinkPreferences {
     if let Ok(Some(every)) = st.preference::<u32>(account, "eink_full_every") {
         prefs.full_refresh_every = every.min(20);
     }
+    if let Ok(Some(nav_full)) = st.preference::<bool>(account, "eink_nav_full_refresh") {
+        prefs.nav_full_refresh = nav_full;
+    }
     if let Ok(Some(dark)) = st.preference::<bool>(account, "eink_dark_mode") {
         prefs.dark_mode = dark;
     }
     if let Ok(Some(cover)) = st.preference::<bool>(account, "eink_sleep_cover") {
         prefs.sleep_cover_enabled = cover;
+    }
+    if let Ok(Some(awake)) = st.preference::<bool>(account, "eink_keep_awake") {
+        prefs.keep_awake = awake;
+    }
+    if let Ok(Some(tz)) = st.preference::<String>(account, "eink_tap_zone") {
+        prefs.tap_zone_preset = match tz.as_str() {
+            "right_asym" => TapZonePreset::AsymmetricRightHanded,
+            "full_next" => TapZonePreset::FullScreenAdvance,
+            "l_shaped" => TapZonePreset::LShaped,
+            "swipe_only" => TapZonePreset::SwipeOnly,
+            _ => TapZonePreset::StandardThreeZone,
+        };
+    }
+    if let Ok(Some(show_prog)) = st.preference::<bool>(account, "eink_shelf_show_progress") {
+        prefs.shelf_show_progress = show_prog;
+    }
+    if let Ok(Some(show_badge)) = st.preference::<bool>(account, "eink_shelf_show_badge") {
+        prefs.shelf_show_badge = show_badge;
     }
     if let Ok(Some(b)) = st.preference::<u8>(account, "eink_brightness") {
         prefs.brightness = b.min(24);
@@ -1006,6 +1130,7 @@ fn load_preferences(store: Option<&Store>, account: &str) -> EinkPreferences {
         prefs.refresh_preset = match preset.as_str() {
             "high_quality" => RefreshPreset::HighQuality,
             "fast" => RefreshPreset::Fast,
+            "kindle" => RefreshPreset::KindleSwipe,
             _ => RefreshPreset::Normal,
         };
     }

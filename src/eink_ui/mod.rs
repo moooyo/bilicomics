@@ -24,6 +24,7 @@ pub use imaging::{
     ComicImageOptions, MangaImagePipeline, decode_image_to_gray8, encode_preencoded_canvas,
     prepare_manga_page, render_qr_image,
 };
+pub use kindle_app_shell::ShelfSort;
 pub use state::{
-    AppConfig, ExploreTab, ReaderOverlay, Screen, ShelfFilter, ShelfSort, UnlockQuoteState,
+    AppConfig, DetailFilter, ExploreTab, ReaderOverlay, Screen, ShelfFilter, UnlockQuoteState,
 };
