@@ -905,10 +905,12 @@ fn unified_kindle_reader_kit_view_comic_controls_and_drawer_on_ksc_and_kpw6() {
             PageScene::FullBleedRaster(ref img) if img.class == SurfaceClass::PhotoRaw && img.preencoded_spec.is_some()
         ));
 
-        // 3-tab comic reader configuration (TOC, Display, Comic; zero App tabs).
+        // 4-tab comic reader configuration (TOC, Display, Comic + Download App Tab).
         assert!(!rt.app().unified_reader.panel.app_config.search);
         assert!(!rt.app().unified_reader.panel.app_config.script);
-        assert!(rt.app().unified_reader.panel.app_config.tabs.is_empty());
+        assert_eq!(rt.app().unified_reader.panel.app_config.tabs.len(), 1);
+        assert_eq!(rt.app().unified_reader.panel.app_config.tabs[0].id, "download");
+        assert!(rt.app().unified_reader.panel.app_config.validate().is_ok());
 
         // Direct invocation of shared `kindle_reader_kit::render_reader_view` succeeds on KSC & KPW6.
         {
@@ -918,7 +920,7 @@ fn unified_kindle_reader_kit_view_comic_controls_and_drawer_on_ksc_and_kpw6() {
             assert!(sub_arena.node_count() > 0);
         }
 
-        // Exercise left drawer (TOC + Bookmarks) and bottom panels (Display + ModeSettings).
+        // Exercise left drawer (TOC + Bookmarks) and bottom panels (Display + ModeSettings + Download App tab).
         for action in [
             ReaderAction::ToggleChrome,
             ReaderAction::ScrubComicPage(3),
@@ -927,6 +929,9 @@ fn unified_kindle_reader_kit_view_comic_controls_and_drawer_on_ksc_and_kpw6() {
             ReaderAction::OpenDrawer(ReaderDrawerTab::Bookmarks),
             ReaderAction::SelectTab(ReaderPanelTab::Display),
             ReaderAction::SelectTab(ReaderPanelTab::ModeSettings),
+            ReaderAction::SelectTab(ReaderPanelTab::App(0)),
+            ReaderAction::AppAction("download".to_owned()),
+            ReaderAction::AppAction("download_next_10".to_owned()),
         ] {
             let _ = rt.dispatch(BiliAction::Reader(action)).unwrap();
             rt.backend().assert_min_touch_targets(rt.arena());
@@ -1437,4 +1442,105 @@ fn interactive_cold_page_turn_is_non_blocking_renders_loading_and_polls_to_ready
     let _ = rt.dispatch(BiliAction::Navigate(Screen::Shelf)).unwrap();
     assert!(rt.app().pending_reader_page.is_none());
 }
+
+#[test]
+fn round1_walkthrough_regressions_nav_tap_zone_rotate_and_clear_cache() {
+    use kindle_hw::gestures::TapZonePreset;
+    use kindle_reader_kit::ReaderAction;
+
+    let tmp = TempDir::new().unwrap();
+    let mut rt = make_runtime(DeviceProfile::Scribe, tmp.path());
+    let first_comic = rt.app().core.comics[0].id.clone();
+
+    // 1. Back navigation across Explore/Rank/Search -> Detail -> Reader and Shelf/Settings -> subpages.
+    for root in [Screen::Explore, Screen::Rank] {
+        let _ = rt.dispatch(BiliAction::Navigate(root)).unwrap();
+        let _ = rt.dispatch(BiliAction::OpenDetail(first_comic.clone())).unwrap();
+        assert_eq!(rt.app().screen, Screen::Detail);
+        let _ = rt.dispatch(BiliAction::NavigateBack).unwrap();
+        assert_eq!(rt.app().screen, root);
+    }
+
+    let _ = rt.dispatch(BiliAction::Navigate(Screen::Explore)).unwrap();
+    let _ = rt.dispatch(BiliAction::Navigate(Screen::Search)).unwrap();
+    let _ = rt.dispatch(BiliAction::OpenDetail(first_comic.clone())).unwrap();
+    let _ = rt
+        .dispatch(BiliAction::OpenReader {
+            comic_id: first_comic.clone(),
+            episode_index: Some(0),
+        })
+        .unwrap();
+    assert_eq!(rt.app().screen, Screen::Reader);
+    let _ = rt.dispatch(BiliAction::Reader(ReaderAction::Back)).unwrap();
+    assert_eq!(rt.app().screen, Screen::Detail);
+    let _ = rt.dispatch(BiliAction::NavigateBack).unwrap();
+    assert_eq!(rt.app().screen, Screen::Search);
+    let _ = rt.dispatch(BiliAction::NavigateBack).unwrap();
+    assert_eq!(rt.app().screen, Screen::Explore);
+
+    // Shelf -> Reader -> Back returns to Shelf.
+    let _ = rt.dispatch(BiliAction::Navigate(Screen::Shelf)).unwrap();
+    let _ = rt
+        .dispatch(BiliAction::OpenReader {
+            comic_id: first_comic.clone(),
+            episode_index: Some(0),
+        })
+        .unwrap();
+    let _ = rt.dispatch(BiliAction::Reader(ReaderAction::Back)).unwrap();
+    assert_eq!(rt.app().screen, Screen::Shelf);
+
+    // Shelf -> Downloads/QrLogin -> Back returns to Shelf; Settings -> Downloads/QrLogin -> Back returns to Settings.
+    for (origin, sub) in [
+        (Screen::Shelf, Screen::Downloads),
+        (Screen::Shelf, Screen::QrLogin),
+        (Screen::Settings, Screen::Downloads),
+        (Screen::Settings, Screen::QrLogin),
+    ] {
+        let _ = rt.dispatch(BiliAction::Navigate(origin)).unwrap();
+        let _ = rt.dispatch(BiliAction::Navigate(sub)).unwrap();
+        assert_eq!(rt.app().screen, sub);
+        let _ = rt.dispatch(BiliAction::NavigateBack).unwrap();
+        assert_eq!(rt.app().screen, origin);
+    }
+
+    // 2. Portrait 180 flip persists across sync and reader actions.
+    let _ = rt
+        .dispatch(BiliAction::OpenReader {
+            comic_id: first_comic.clone(),
+            episode_index: Some(0),
+        })
+        .unwrap();
+    assert!(!rt.app().core.prefs.portrait_rotated_180);
+    assert!(!rt.app().unified_reader.panel.display.is_rotated_180());
+    let _ = rt
+        .dispatch(BiliAction::Reader(ReaderAction::ToggleRotate180))
+        .unwrap();
+    assert!(rt.app().core.prefs.portrait_rotated_180);
+    assert!(rt.app().unified_reader.panel.display.is_rotated_180());
+    let _ = rt.dispatch(BiliAction::TogglePortrait180).unwrap();
+    assert!(!rt.app().core.prefs.portrait_rotated_180);
+    assert!(!rt.app().unified_reader.panel.display.is_rotated_180());
+
+    // 3. TapZonePreset propagates to ComicReaderController (`SwipeOnly` suppresses side-edge tap page turns).
+    let _ = rt
+        .dispatch(BiliAction::SelectTapZonePreset(TapZonePreset::SwipeOnly))
+        .unwrap();
+    let page_before = rt.app().reader.as_ref().unwrap().page_index;
+    let action = rt
+        .app_mut()
+        .reader_ctrl
+        .handle_gesture(kindle_eink_ui::Gesture::Tap { x: 40, y: 600 }, 930.0, 1240.0);
+    assert_eq!(action, kindle_comic_kit::ComicAction::None);
+    assert_eq!(rt.app().reader.as_ref().unwrap().page_index, page_before);
+
+    // 4. ConfirmClearCache clears on-disk transient caches and resets usage to 0.
+    let online_file = tmp.path().join("online-pages").join("ep1").join("0.jpg");
+    std::fs::create_dir_all(online_file.parent().unwrap()).unwrap();
+    std::fs::write(&online_file, vec![0xABu8; 2048]).unwrap();
+    assert!(rt.app().core.compute_cache_usage_bytes() >= 2048);
+    let _ = rt.dispatch(BiliAction::ConfirmClearCache).unwrap();
+    assert!(!online_file.exists());
+    assert_eq!(rt.app().core.storage_usage_bytes, 0);
+}
+
 

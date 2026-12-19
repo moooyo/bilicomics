@@ -30,8 +30,8 @@ use kindle_eink_ui::{
     AdmissionPolicy, Align, AppContext, AppProxy, BoxStyle, ChapterRowModel, ChapterTrailing,
     Edges, EinkApp, EpisodeCellModel, Gesture, GrayImageRef, HeaderAction, IconId, JumpPageEntry,
     Justify, KeyboardAction, KeyboardOutcome, LayoutStyle, NodeId, PopoverItem, RefreshIntent,
-    SelectionBarModel, Size, SurfaceClass, SurfaceGeometry, TextAlign, TextInputState, TextStyle,
-    Ui, chapter_row, empty_state, pager, tab_strip_styled, touch_keyboard,
+    Rotation, SelectionBarModel, Size, SurfaceClass, SurfaceGeometry, TextAlign, TextInputState,
+    TextStyle, Ui, chapter_row, empty_state, pager, tab_strip_styled, touch_keyboard,
 };
 use kindle_hw::gestures::TapZonePreset;
 use kindle_hw::refresh_policy::RefreshPreset;
@@ -39,9 +39,9 @@ use kindle_hw::status::{SystemStatusProvider, SystemStatusSnapshot};
 use kindle_ime::ImeController;
 use kindle_reader_kit::{
     ComicControlState, ComicDirection, ComicLayoutMode, ControlProfile, NavigationRequest,
-    PageScene, ReaderAction, ReaderAppConfig, ReaderController, ReaderDrawerState, ReaderDrawerTab,
-    ReaderPanelTab, ReaderRenderExtras, TocItem, is_toc_tab_active, render_reader_view,
-    render_reader_view_mapped,
+    PageScene, PanelActionButton, PanelRow, ReaderAction, ReaderAppConfig, ReaderAppTab,
+    ReaderController, ReaderDrawerState, ReaderDrawerTab, ReaderPanelTab, ReaderRenderExtras,
+    TocItem, is_toc_tab_active, render_reader_view, render_reader_view_mapped,
 };
 
 use crate::domain::{Comic, EpisodeAccess};
@@ -73,6 +73,7 @@ pub enum SearchFieldTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BiliAction {
     Navigate(Screen),
+    NavigateBack,
     // Shelf
     SetShelfFilter(ShelfFilter),
     ToggleSortPopover,
@@ -189,6 +190,7 @@ pub struct BiliEinkApp {
     pub unified_reader: ReaderController,
     pub screen: Screen,
     pub return_screen: Screen,
+    pub nav_back_stack: Vec<Screen>,
 
     // Cached B1 status bar provider & snapshot.
     pub status_provider: SystemStatusProvider,
@@ -293,7 +295,8 @@ impl BiliEinkApp {
             is_scribe,
         );
         let (log_w, log_h) = surface_geom.logical_size();
-        let reader_ctrl = ComicReaderController::new(core.prefs.reading_mode, log_w, log_h);
+        let mut reader_ctrl = ComicReaderController::new(core.prefs.reading_mode, log_w, log_h);
+        reader_ctrl.set_tap_zone_preset(core.prefs.tap_zone_preset);
         let unified_reader = Self::build_unified_reader("", "", &core);
         let backend = BackendWorkerHandle::new(data_dir, offline);
 
@@ -308,6 +311,7 @@ impl BiliEinkApp {
             unified_reader,
             screen: Screen::Shelf,
             return_screen: Screen::Shelf,
+            nav_back_stack: Vec::new(),
             status_provider,
             status_snapshot,
             shelf_filter: ShelfFilter::All,
@@ -419,6 +423,16 @@ impl BiliEinkApp {
         }
     }
 
+    fn effective_display_rotation(core: &CoreState) -> Rotation {
+        if core.prefs.portrait_rotated_180 {
+            Rotation::Deg180
+        } else if matches!(core.surface_geom.rotation, Rotation::Deg180) {
+            Rotation::Deg0
+        } else {
+            core.surface_geom.rotation
+        }
+    }
+
     fn build_unified_reader(book_id: &str, title: &str, core: &CoreState) -> ReaderController {
         let mut ctrl = ReaderController::new(
             book_id,
@@ -426,10 +440,28 @@ impl BiliEinkApp {
             ControlProfile::Comic(Self::comic_control_from_prefs(core)),
             Instant::now(),
         );
+        let dl_label = i18n::text("eink_reader_tab_download");
         ctrl.panel.app_config = ReaderAppConfig {
             search: false,
             script: false,
-            tabs: Vec::new(),
+            tabs: vec![ReaderAppTab {
+                id: "download".to_owned(),
+                label: dl_label.clone(),
+                icon: IconId::Download,
+                rows: vec![PanelRow::Actions {
+                    label: dl_label,
+                    buttons: vec![
+                        PanelActionButton::new(
+                            i18n::text("eink_reader_dl_current"),
+                            "download",
+                        ),
+                        PanelActionButton::new(
+                            i18n::text("eink_reader_dl_next_10"),
+                            "download_next_10",
+                        ),
+                    ],
+                }],
+            }],
         };
         ctrl.set_tap_zone_preset(core.prefs.tap_zone_preset);
         ctrl.panel.display.dark_mode = core.prefs.dark_mode;
@@ -439,7 +471,7 @@ impl BiliEinkApp {
         ctrl.panel.display.supports_warmth = core.frontlight.capabilities().warmth;
         ctrl.panel.display.refresh_preset = core.prefs.refresh_preset;
         ctrl.panel.display.full_refresh_every = core.prefs.full_refresh_every;
-        ctrl.panel.display.rotation = core.surface_geom.rotation;
+        ctrl.panel.display.rotation = Self::effective_display_rotation(core);
         ctrl
     }
 
@@ -467,6 +499,8 @@ impl BiliEinkApp {
             session.page_index,
             session.total_pages,
         );
+        self.reader_ctrl
+            .set_tap_zone_preset(self.core.prefs.tap_zone_preset);
         self.unified_reader
             .set_tap_zone_preset(self.core.prefs.tap_zone_preset);
         self.unified_reader.panel.profile =
@@ -483,7 +517,7 @@ impl BiliEinkApp {
             self.core.frontlight.capabilities().warmth;
         self.unified_reader.panel.display.refresh_preset = self.core.prefs.refresh_preset;
         self.unified_reader.panel.display.full_refresh_every = self.core.prefs.full_refresh_every;
-        self.unified_reader.panel.display.rotation = self.core.surface_geom.rotation;
+        self.unified_reader.panel.display.rotation = Self::effective_display_rotation(&self.core);
     }
 
     /// Table of contents items for the unified `kindle_reader_kit` left drawer.
@@ -699,6 +733,7 @@ impl BiliEinkApp {
                 opts,
                 current,
             );
+            self.core.prefs.portrait_rotated_180 = matches!(geom.rotation, Rotation::Deg180);
             self.unified_reader.panel.display.rotation = geom.rotation;
             self.refresh_current_reader_page();
         }
@@ -775,6 +810,8 @@ impl BiliEinkApp {
                 wide_aspect_threshold: 1.15,
             };
             self.reader_ctrl.set_mode(self.core.prefs.reading_mode);
+            self.reader_ctrl
+                .set_tap_zone_preset(self.core.prefs.tap_zone_preset);
             self.reader_ctrl.set_spread_options(spread_opts, &dims);
             self.reader_ctrl.set_page_index(session.page_index);
 
@@ -906,6 +943,7 @@ impl BiliEinkApp {
             page_idx,
             total,
             rtl,
+            self.core.prefs.split_wide,
             wait_budget,
         );
         match outcome {
@@ -1067,10 +1105,20 @@ impl BiliEinkApp {
         ) {
             self.refresh_status_snapshot();
         }
+        let is_rotate_action = matches!(
+            action,
+            ReaderAction::ToggleRotate180 | ReaderAction::SetRotation(_)
+        );
         let scene_snapshot = self.current_scene.clone();
         let res = self
             .unified_reader
             .apply_action(action, scene_snapshot.as_ref(), Instant::now());
+
+        if is_rotate_action {
+            self.core.prefs.portrait_rotated_180 =
+                self.unified_reader.panel.display.is_rotated_180();
+            self.core.save_preferences();
+        }
 
         self.sync_overlay_from_unified_reader();
 
@@ -1188,7 +1236,9 @@ impl BiliEinkApp {
                 NavigationRequest::ExitReader => {
                     self.flush_reading_progress();
                     self.clear_pending_reader_page();
-                    self.screen = Screen::Shelf;
+                    let target = self.nav_back_stack.pop().unwrap_or(Screen::Shelf);
+                    self.refresh_status_snapshot();
+                    self.screen = target;
                 }
                 NavigationRequest::LoadChapter {
                     chapter_index,
@@ -1286,6 +1336,33 @@ impl BiliEinkApp {
                         });
                     }
                     let msg = i18n::format("eink_dl_queued_toast", &[("title", ep.title.clone())]);
+                    self.show_toast(msg, ctx);
+                }
+            }
+            "download_next_10" => {
+                if let Some(detail) = self.core.detail_for(&session.comic_id) {
+                    let start = session.episode_index.saturating_add(1);
+                    let mut queued = 0usize;
+                    for ep in detail.episodes.iter().skip(start).take(10) {
+                        if !self.core.is_episode_downloaded(&detail.comic.id, &ep.id) {
+                            let _ = self.core.queue_episode_download(&detail.comic, ep);
+                            if self.backend.is_online_capable() && self.core.signed_in {
+                                let _ = self.backend.send(BackendCommand::EnqueueDownload {
+                                    comic: detail.comic.clone(),
+                                    episode: ep.clone(),
+                                });
+                            }
+                            queued += 1;
+                        }
+                    }
+                    let msg = if queued > 0 {
+                        i18n::format(
+                            "eink_detail_batch_queued",
+                            &[("count", queued.to_string())],
+                        )
+                    } else {
+                        i18n::text("eink_reader_dl_all_cached")
+                    };
                     self.show_toast(msg, ctx);
                 }
             }
@@ -1749,9 +1826,9 @@ impl BiliEinkApp {
                                         title: &comic.title,
                                         sub_line: (!subs[idx].is_empty())
                                             .then_some(subs[idx].as_str()),
-                                        is_current: start + idx == 0,
+                                        is_current: false,
                                         is_read: false,
-                                        has_bookmark: comic.favorite,
+                                        has_bookmark: false,
                                         trailing: ChapterTrailing::Text(trailings[idx].as_str()),
                                         batch_selected: None,
                                         enabled: true,
@@ -1875,7 +1952,7 @@ impl BiliEinkApp {
             .then_some(self.ime.input.composition.as_str());
         let model = SearchPageModel {
             status: &self.status_snapshot,
-            on_back: BiliAction::Navigate(Screen::Shelf),
+            on_back: BiliAction::NavigateBack,
             input: &self.search_input,
             composition: comp,
             on_focus_input: BiliAction::FocusSearch,
@@ -2101,7 +2178,7 @@ impl BiliEinkApp {
         let model = WorkDetailModel {
             kind: AppKind::Comic,
             status: &self.status_snapshot,
-            on_back: BiliAction::Navigate(Screen::Shelf),
+            on_back: BiliAction::NavigateBack,
             on_open_more: None,
             more_open: false,
             cover: self.cover_for(&comic.id),
@@ -2236,7 +2313,7 @@ impl BiliEinkApp {
                         .with_padding(Edges::vh(t.gap_md, t.margin))
                         .with_gap(t.gap_sm)
                         .with_align(Align::Center),
-                    BoxStyle::bordered(Some(t.palette.paper), t.palette.line, t.control_border)
+                    BoxStyle::dashed(Some(t.palette.paper), t.palette.ink, t.control_border)
                         .with_surface_class(SurfaceClass::Binary),
                     |ui| {
                         ui.icon(IconId::Book, t.icon_size + 4, t.palette.ink, false);
@@ -2272,7 +2349,7 @@ impl BiliEinkApp {
             Some(&self.status_snapshot),
             Some(ShellHeader::simple(
                 i18n::text_ref("dl_title"),
-                Some((IconId::Back, BiliAction::Navigate(Screen::Settings))),
+                Some((IconId::Back, BiliAction::NavigateBack)),
                 Some((IconId::Trash, BiliAction::ClearImageCache)),
             )),
             None,
@@ -2412,7 +2489,7 @@ impl BiliEinkApp {
             Some(&self.status_snapshot),
             Some(ShellHeader {
                 title: i18n::text_ref("eink_qr_title"),
-                left: Some((IconId::Back, BiliAction::Navigate(Screen::Settings))),
+                left: Some((IconId::Back, BiliAction::NavigateBack)),
                 right: vec![HeaderAction::Icon {
                     icon: IconId::Refresh,
                     active: false,
@@ -2519,7 +2596,7 @@ impl BiliEinkApp {
             t.logical_height
         );
         let shared_fonts_label = if self.font_source_label.is_empty() {
-            i18n::text("eink_shared_fonts_system")
+            crate::eink_ui::fonts::fallback_shared_fonts_summary(&self.core.config.data_dir)
         } else {
             self.font_source_label.clone()
         };
@@ -2542,7 +2619,7 @@ impl BiliEinkApp {
             on_select_full_refresh: BiliAction::SelectFullRefreshIndex,
             nav_full_refresh: self.core.prefs.nav_full_refresh,
             on_toggle_nav_full_refresh: BiliAction::ToggleNavFullRefresh,
-            rotated_180: self.unified_reader.panel.display.is_rotated_180(),
+            rotated_180: self.core.prefs.portrait_rotated_180,
             on_toggle_rotate_180: BiliAction::TogglePortrait180,
             tap_zone_label: tap_zone_label_for(self.core.prefs.tap_zone_preset, strings),
             on_open_tap_zones: BiliAction::OpenTapZonesDialog,
@@ -2642,7 +2719,7 @@ impl BiliEinkApp {
                         title: &strings.settings.exit_title,
                         body: &strings.settings.exit_body,
                         cancel_label: Some(&strings.common.cancel),
-                        confirm_label: &strings.common.confirm,
+                        confirm_label: &strings.common.exit,
                         on_cancel: Some(BiliAction::CloseSettingsDialogs),
                         on_confirm: BiliAction::Quit,
                         on_backdrop: BiliAction::CloseSettingsDialogs,
@@ -2682,6 +2759,119 @@ impl BiliEinkApp {
         self.recent_queries.insert(0, q.to_owned());
         self.recent_queries.truncate(8);
     }
+
+    fn push_nav_back(&mut self, from: Screen) {
+        if from != Screen::Sleep && self.nav_back_stack.last().copied() != Some(from) {
+            self.nav_back_stack.push(from);
+        }
+    }
+
+    const fn default_back_screen(screen: Screen) -> Screen {
+        match screen {
+            Screen::Downloads | Screen::QrLogin => Screen::Settings,
+            _ => Screen::Shelf,
+        }
+    }
+
+    fn transition_to_screen(
+        &mut self,
+        target: Screen,
+        is_back: bool,
+        ctx: &mut AppContext<BiliAction>,
+    ) {
+        if self.screen == Screen::Reader && target != Screen::Reader {
+            self.flush_reading_progress();
+            self.clear_pending_reader_page();
+            ctx.cancel_timer(PAGE_LOAD_POLL_TIMER_ID);
+        }
+        self.refresh_status_snapshot();
+        self.sort_popover_open = false;
+        self.shelf_filter_overflow_open = false;
+        self.shelf_jump_open = false;
+        self.search_jump_open = false;
+        self.detail_jump_open = false;
+        self.detail_synopsis_open = false;
+        self.detail_batch_mode = false;
+        self.detail_batch_selected.clear();
+        self.close_all_settings_dialogs();
+        self.toast_message = None;
+        let prev = self.screen;
+        if !is_back {
+            if matches!(
+                target,
+                Screen::Shelf | Screen::Explore | Screen::Rank | Screen::Settings
+            ) {
+                self.nav_back_stack.clear();
+            } else if prev != target {
+                self.push_nav_back(prev);
+            }
+        }
+        self.screen = target;
+        if matches!(
+            target,
+            Screen::Downloads | Screen::Settings | Screen::QrLogin | Screen::Detail
+        ) {
+            self.core.finish_deferred_startup();
+        }
+        if target == Screen::QrLogin {
+            self.ensure_qr_ready();
+            if self.backend.is_online_capable() && self.core.signed_in {
+                let _ = self.backend.send(BackendCommand::LoadWallet);
+            }
+        }
+        if target == Screen::Settings {
+            self.core.storage_usage_bytes = self.core.compute_cache_usage_bytes();
+            if !is_back && prev != Screen::Settings {
+                self.settings_active_group = None;
+            }
+            if self.backend.is_online_capable() && self.core.signed_in {
+                let _ = self.backend.send(BackendCommand::LoadWallet);
+            }
+        }
+        if target == Screen::Explore
+            && !self
+                .core
+                .online_explore_by_tab
+                .contains_key(&self.explore_tab)
+            && self.backend.is_online_capable()
+        {
+            let _ = self.backend.send(BackendCommand::LoadExplore {
+                tab: self.explore_tab,
+            });
+        }
+        if target == Screen::Rank
+            && !self.core.online_explore_by_tab.contains_key(&self.rank_tab)
+            && self.backend.is_online_capable()
+        {
+            let _ = self
+                .backend
+                .send(BackendCommand::LoadExplore { tab: self.rank_tab });
+        }
+        if target == Screen::Search {
+            self.ensure_search_placeholder();
+            if !is_back || self.search_input.text().trim().is_empty() {
+                let title = i18n::text("eink_search_title");
+                self.search_input.open_ime(
+                    &mut self.ime,
+                    SearchFieldTarget::Catalog,
+                    &title,
+                    false,
+                );
+            } else {
+                self.ime.close();
+                self.search_input.set_focused(false);
+            }
+        } else {
+            self.ime.close();
+            self.search_input.set_focused(false);
+        }
+        let intent = if self.core.prefs.nav_full_refresh && prev != target {
+            RefreshIntent::CleanFlash
+        } else {
+            RefreshIntent::UiNormal
+        };
+        ctx.request_refresh(intent);
+    }
 }
 
 impl EinkApp for BiliEinkApp {
@@ -2690,80 +2880,14 @@ impl EinkApp for BiliEinkApp {
     fn update(&mut self, action: BiliAction, ctx: &mut AppContext<BiliAction>) {
         match action {
             BiliAction::Navigate(target) => {
-                if self.screen == Screen::Reader && target != Screen::Reader {
-                    self.flush_reading_progress();
-                    self.clear_pending_reader_page();
-                    ctx.cancel_timer(PAGE_LOAD_POLL_TIMER_ID);
-                }
-                self.refresh_status_snapshot();
-                self.sort_popover_open = false;
-                self.shelf_filter_overflow_open = false;
-                self.shelf_jump_open = false;
-                self.search_jump_open = false;
-                self.detail_jump_open = false;
-                self.detail_synopsis_open = false;
-                self.detail_batch_mode = false;
-                self.detail_batch_selected.clear();
-                self.close_all_settings_dialogs();
-                self.toast_message = None;
-                let prev = self.screen;
-                self.screen = target;
-                if matches!(
-                    target,
-                    Screen::Downloads | Screen::Settings | Screen::QrLogin | Screen::Detail
-                ) {
-                    self.core.finish_deferred_startup();
-                }
-                if target == Screen::QrLogin {
-                    self.ensure_qr_ready();
-                    if self.backend.is_online_capable() && self.core.signed_in {
-                        let _ = self.backend.send(BackendCommand::LoadWallet);
-                    }
-                }
-                if target == Screen::Settings {
-                    if prev != Screen::Settings {
-                        self.settings_active_group = None;
-                    }
-                    if self.backend.is_online_capable() && self.core.signed_in {
-                        let _ = self.backend.send(BackendCommand::LoadWallet);
-                    }
-                }
-                if target == Screen::Explore
-                    && !self
-                        .core
-                        .online_explore_by_tab
-                        .contains_key(&self.explore_tab)
-                    && self.backend.is_online_capable()
-                {
-                    let _ = self
-                        .backend
-                        .send(BackendCommand::LoadExplore {
-                            tab: self.explore_tab,
-                        });
-                }
-                if target == Screen::Rank
-                    && !self.core.online_explore_by_tab.contains_key(&self.rank_tab)
-                    && self.backend.is_online_capable()
-                {
-                    let _ = self
-                        .backend
-                        .send(BackendCommand::LoadExplore { tab: self.rank_tab });
-                }
-                if target == Screen::Search {
-                    self.ensure_search_placeholder();
-                    let title = i18n::text("eink_search_title");
-                    self.search_input
-                        .open_ime(&mut self.ime, SearchFieldTarget::Catalog, &title, false);
-                } else {
-                    self.ime.close();
-                    self.search_input.set_focused(false);
-                }
-                let intent = if self.core.prefs.nav_full_refresh && prev != target {
-                    RefreshIntent::CleanFlash
-                } else {
-                    RefreshIntent::UiNormal
-                };
-                ctx.request_refresh(intent);
+                self.transition_to_screen(target, false, ctx);
+            }
+            BiliAction::NavigateBack => {
+                let target = self
+                    .nav_back_stack
+                    .pop()
+                    .unwrap_or_else(|| Self::default_back_screen(self.screen));
+                self.transition_to_screen(target, true, ctx);
             }
             BiliAction::SetShelfFilter(filter) => {
                 self.shelf_filter = filter;
@@ -2941,6 +3065,10 @@ impl EinkApp for BiliEinkApp {
                 self.detail_synopsis_open = false;
                 self.detail_batch_mode = false;
                 self.detail_batch_selected.clear();
+                let prev = self.screen;
+                if prev != Screen::Detail {
+                    self.push_nav_back(prev);
+                }
                 self.screen = Screen::Detail;
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
@@ -3107,7 +3235,11 @@ impl EinkApp for BiliEinkApp {
             } => {
                 self.sort_popover_open = false;
                 self.shelf_jump_open = false;
+                let prev = self.screen;
                 self.open_reader_session(&comic_id, episode_index);
+                if self.screen == Screen::Reader && prev != Screen::Reader {
+                    self.push_nav_back(prev);
+                }
                 self.sync_page_load_timer(ctx);
                 let intent = if self.pending_reader_page.is_some() {
                     RefreshIntent::FastUi
@@ -3271,6 +3403,7 @@ impl EinkApp for BiliEinkApp {
                 self.core.prefs.split_wide = !self.core.prefs.split_wide;
                 self.core.save_preferences();
                 self.sync_unified_reader_from_session();
+                self.refresh_current_reader_page();
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             BiliAction::SetZoom(pct) => {
@@ -3311,7 +3444,10 @@ impl EinkApp for BiliEinkApp {
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             BiliAction::TogglePortrait180 => {
-                self.unified_reader.panel.display.toggle_portrait_180();
+                self.core.prefs.portrait_rotated_180 = !self.core.prefs.portrait_rotated_180;
+                self.unified_reader.panel.display.rotation =
+                    Self::effective_display_rotation(&self.core);
+                self.core.save_preferences();
                 ctx.request_refresh(RefreshIntent::CleanFlash);
             }
             BiliAction::ToggleKeepAwake => {
@@ -3326,6 +3462,7 @@ impl EinkApp for BiliEinkApp {
             }
             BiliAction::SelectTapZonePreset(preset) => {
                 self.core.prefs.tap_zone_preset = preset;
+                self.reader_ctrl.set_tap_zone_preset(preset);
                 self.unified_reader.set_tap_zone_preset(preset);
                 self.core.save_preferences();
                 self.show_tap_zones_dialog = false;
@@ -3343,7 +3480,7 @@ impl EinkApp for BiliEinkApp {
             BiliAction::ConfirmClearCache => {
                 self.show_clear_cache_dialog = false;
                 self.pipeline.clear_all();
-                self.core.storage_usage_bytes = 0;
+                self.core.clear_persisted_cache();
                 self.show_toast(i18n::text("eink_acct_cache_cleared"), ctx);
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
@@ -3501,7 +3638,7 @@ impl EinkApp for BiliEinkApp {
             }
             BiliAction::ClearImageCache => {
                 self.pipeline.clear_all();
-                self.core.storage_usage_bytes = 0;
+                self.core.clear_persisted_cache();
                 self.show_toast(i18n::text("eink_acct_cache_cleared"), ctx);
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }

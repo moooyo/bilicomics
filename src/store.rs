@@ -746,6 +746,38 @@ impl Store {
         by_digest.values().try_fold(0_u64, |sum, bytes| sum.checked_add(*bytes).context("Storage byte count overflow"))
     }
 
+    /// Bytes occupied by non-retained (transient auto-cached) page receipts for `account`.
+    pub fn cached_storage_usage(&self, account: &str) -> Result<u64> {
+        validate_key(account)?;
+        let mut statement = self.connection.prepare(
+            "SELECT payload FROM page_receipts WHERE account_key=?1 AND COALESCE(json_extract(payload,'$.retained'),0)=0")?;
+        let values = statement.query_map([account], |row| row.get::<_, String>(0))?;
+        let mut by_digest = std::collections::BTreeMap::new();
+        for value in values {
+            let receipt: PageReceipt = from_json(&value?)?;
+            by_digest.entry(receipt.sha256).or_insert(receipt.bytes);
+        }
+        by_digest.values().try_fold(0_u64, |sum, bytes| sum.checked_add(*bytes).context("Storage byte count overflow"))
+    }
+
+    /// Delete all non-retained (cached) page receipts for `account`, keeping explicit
+    /// retained downloads intact, and return the removed receipts for disk cleanup.
+    pub fn clear_cached_page_receipts(&mut self, account: &str) -> Result<Vec<PageReceipt>> {
+        validate_key(account)?;
+        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let receipts = {
+            let mut statement = transaction.prepare(
+                "SELECT payload FROM page_receipts WHERE account_key=?1 AND COALESCE(json_extract(payload,'$.retained'),0)=0")?;
+            let rows = statement.query_map([account], |row| row.get::<_, String>(0))?;
+            rows.map(|row| from_json(&row?)).collect::<Result<Vec<PageReceipt>>>()?
+        };
+        transaction.execute(
+            "DELETE FROM page_receipts WHERE account_key=?1 AND COALESCE(json_extract(payload,'$.retained'),0)=0",
+            [account])?;
+        transaction.commit()?;
+        Ok(receipts)
+    }
+
     /// Pending publications also keep an object alive until their journal is resolved.
     pub fn page_object_referenced(&self, account: &str, file_name: &str) -> Result<bool> {
         validate_key(account)?;

@@ -321,11 +321,7 @@ fn run(process_start: Instant) -> Result<ExitCode> {
         option_env!("GIT_SHA").unwrap_or("dev"),
     );
     let (fonts, font_report) = load_shared_fonts(&data_dir, None);
-    let font_source_label = if font_report.using_fallback {
-        bilicomics::i18n::text("eink_shared_fonts_embedded")
-    } else {
-        bilicomics::i18n::text("eink_shared_fonts_system")
-    };
+    let font_source_label = font_report.summary_label();
 
     if let Some(bind_addr) = cli.preview_addr.clone() {
         let hw_profile = cli.device.to_hw();

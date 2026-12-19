@@ -26,6 +26,67 @@ pub struct SharedFontReport {
     pub using_fallback: bool,
 }
 
+impl SharedFontReport {
+    /// Human-readable font path & count summary for Settings -> About -> Shared Fonts.
+    pub fn summary_label(&self) -> String {
+        if self.using_fallback {
+            return crate::i18n::text("eink_shared_fonts_embedded");
+        }
+        let mapped = usize::from(self.sans_path.is_some()) + usize::from(self.serif_path.is_some());
+        let dir_count = count_font_files(&self.store_root.join(FONTS_SUBDIR));
+        let count = dir_count.max(mapped).max(1);
+        crate::i18n::format(
+            "eink_shared_fonts_summary",
+            &[
+                ("path", self.store_root.display().to_string()),
+                ("count", count.to_string()),
+            ],
+        )
+    }
+}
+
+fn count_font_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let path = entry.path();
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("otf")
+                            || ext.eq_ignore_ascii_case("ttf")
+                            || ext.eq_ignore_ascii_case("ttc")
+                    })
+        })
+        .count()
+}
+
+/// Lazy fallback summary when `set_font_source_label` was not called by the host binary.
+pub fn fallback_shared_fonts_summary(data_dir: &Path) -> String {
+    let candidates = [
+        PathBuf::from(DEFAULT_SHARED_ROOT),
+        data_dir.join("shared-fonts"),
+    ];
+    for root in &candidates {
+        let count = count_font_files(&root.join(FONTS_SUBDIR));
+        if count > 0 {
+            return crate::i18n::format(
+                "eink_shared_fonts_summary",
+                &[
+                    ("path", root.display().to_string()),
+                    ("count", count.to_string()),
+                ],
+            );
+        }
+    }
+    crate::i18n::text("eink_shared_fonts_embedded")
+}
+
 /// Load Sans (and optional Serif) fonts via `kindle_eink_ui::SharedFontBundle`
 /// with zero OTF repacking on warm boots and single `MAP_SHARED` + `MADV_RANDOM`
 /// mapping.

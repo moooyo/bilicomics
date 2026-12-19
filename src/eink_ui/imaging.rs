@@ -1224,13 +1224,14 @@ impl MangaImagePipeline {
         page_index: usize,
         total_pages: usize,
         rtl: bool,
+        split_wide_single: bool,
         wait_budget: Duration,
     ) -> (ComicViewportOutcome, bool) {
         let fb_spec = self.fb_spec();
         let viewport_opts = ComicViewportOptions {
             render: self.render_options(),
             prepared_includes_adjustments: true,
-            split_wide_single: false,
+            split_wide_single,
         };
         let generation = next_image_generation();
         let deadline = Instant::now() + wait_budget;

@@ -157,6 +157,11 @@
   "eink_shelf_manage_login": "扫码登录",
   "eink_shelf_manage_sleep": "预览休眠封面",
   "eink_shelf_manage_sync": "同步书架",
-  "eink_shared_fonts_system": "共享字体",
-  "eink_shared_fonts_embedded": "内置启动字体"
+  "eink_shared_fonts_system": "/var/local/kindle-shared",
+  "eink_shared_fonts_summary": "{path} · {count} 款",
+  "eink_shared_fonts_embedded": "内置启动字体",
+  "eink_reader_tab_download": "下载",
+  "eink_reader_dl_current": "本话",
+  "eink_reader_dl_next_10": "后续 10 话",
+  "eink_reader_dl_all_cached": "后续章节均已缓存"
 }

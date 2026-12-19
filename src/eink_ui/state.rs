@@ -187,6 +187,7 @@ pub struct EinkPreferences {
     pub refresh_preset: RefreshPreset,
     pub full_refresh_every: u32,
     pub nav_full_refresh: bool,
+    pub portrait_rotated_180: bool,
     pub dark_mode: bool,
     pub sleep_cover_enabled: bool,
     pub keep_awake: bool,
@@ -212,6 +213,7 @@ impl Default for EinkPreferences {
             refresh_preset: RefreshPreset::Fast,
             full_refresh_every: 6,
             nav_full_refresh: false,
+            portrait_rotated_180: false,
             dark_mode: false,
             sleep_cover_enabled: true,
             keep_awake: false,
@@ -404,10 +406,13 @@ impl CoreState {
         let storage_usage_bytes = if defer_non_shelf {
             0
         } else {
-            store
+            let db_bytes = store
                 .as_ref()
-                .and_then(|st| st.storage_usage(&account_id).ok())
-                .unwrap_or(0)
+                .and_then(|st| st.cached_storage_usage(&account_id).ok())
+                .unwrap_or(0);
+            db_bytes
+                .saturating_add(dir_size_bytes(&config.data_dir.join("online-pages")))
+                .saturating_add(dir_size_bytes(&config.data_dir.join("cover-thumbs")))
         };
 
         let prefs = load_preferences(store.as_ref(), &account_id);
@@ -512,11 +517,54 @@ impl CoreState {
             if let Ok(dl) = st.downloads(&self.account_id) {
                 self.downloads = dl;
             }
-            if let Ok(usage) = st.storage_usage(&self.account_id) {
-                self.storage_usage_bytes = usage;
-            }
         }
+        self.storage_usage_bytes = self.compute_cache_usage_bytes();
         self.seed_demo_download_if_empty();
+    }
+
+    /// Total bytes used by clearable image caches (non-retained SQLite page receipts
+    /// plus on-disk `online-pages/` and `cover-thumbs/` caches).
+    pub fn compute_cache_usage_bytes(&self) -> u64 {
+        let db_bytes = self
+            .store
+            .as_ref()
+            .and_then(|st| st.cached_storage_usage(&self.account_id).ok())
+            .unwrap_or(0);
+        db_bytes
+            .saturating_add(dir_size_bytes(&self.config.data_dir.join("online-pages")))
+            .saturating_add(dir_size_bytes(&self.config.data_dir.join("cover-thumbs")))
+    }
+
+    /// Clear persisted non-retained `page_receipts`, unreferenced cached page objects,
+    /// and on-disk transient image/thumbnail caches while keeping explicit downloads intact.
+    pub fn clear_persisted_cache(&mut self) {
+        if let Some(st) = self.store.as_mut() {
+            if let Ok(removed) = st.clear_cached_page_receipts(&self.account_id) {
+                let pages_dir = self
+                    .config
+                    .data_dir
+                    .join("accounts")
+                    .join(crate::image_integrity::sha256_hex(
+                        self.account_id.as_bytes(),
+                    ))
+                    .join("pages");
+                for receipt in removed {
+                    if !receipt.file_name.is_empty()
+                        && !receipt.file_name.contains('/')
+                        && !receipt.file_name.contains('\\')
+                        && !st
+                            .page_object_referenced(&self.account_id, &receipt.file_name)
+                            .unwrap_or(true)
+                    {
+                        let _ = fs::remove_file(pages_dir.join(&receipt.file_name));
+                    }
+                }
+            }
+            let _ = st.prune_reader_downloads(&self.account_id, &[]);
+        }
+        remove_dir_contents(&self.config.data_dir.join("online-pages"));
+        remove_dir_contents(&self.config.data_dir.join("cover-thumbs"));
+        self.storage_usage_bytes = self.compute_cache_usage_bytes();
     }
 
     pub fn save_preferences(&self) {
@@ -548,6 +596,11 @@ impl CoreState {
             &self.account_id,
             "eink_nav_full_refresh",
             &self.prefs.nav_full_refresh,
+        );
+        let _ = st.set_preference(
+            &self.account_id,
+            "eink_portrait_rotated_180",
+            &self.prefs.portrait_rotated_180,
         );
         let _ = st.set_preference(&self.account_id, "eink_dark_mode", &self.prefs.dark_mode);
         let _ = st.set_preference(
@@ -1096,6 +1149,9 @@ fn load_preferences(store: Option<&Store>, account: &str) -> EinkPreferences {
     if let Ok(Some(nav_full)) = st.preference::<bool>(account, "eink_nav_full_refresh") {
         prefs.nav_full_refresh = nav_full;
     }
+    if let Ok(Some(rot180)) = st.preference::<bool>(account, "eink_portrait_rotated_180") {
+        prefs.portrait_rotated_180 = rot180;
+    }
     if let Ok(Some(dark)) = st.preference::<bool>(account, "eink_dark_mode") {
         prefs.dark_mode = dark;
     }
@@ -1141,6 +1197,41 @@ fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn remove_dir_contents(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(path);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn build_builtin_offline_catalog() -> (Vec<Comic>, BTreeMap<String, ComicDetail>) {
