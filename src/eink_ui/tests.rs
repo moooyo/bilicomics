@@ -1059,23 +1059,39 @@ fn kpw6_636x848_ergonomics_chrome_dirty_ratio_warmth_modal_and_qr_login() {
         (636, 848)
     );
 
-    // 2. Shelf `...` menu uses modal_backdrop so underlying comic cards are blocked while open.
-    //    Also verify tap cover -> OpenReader and long-press cover -> OpenDetail (D3=A).
+    // 2. Shelf cover tap opens comic detail by default; toggling `tap_cover_open_reader`
+    //    in Settings switches tap to open reader directly and long-press to open detail.
     let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
     assert!(
         rt.arena()
             .hit_boxes()
             .iter()
+            .any(|hb| matches!(hb.action, BiliAction::OpenDetail(_))),
+        "shelf cover tap must open comic detail by default"
+    );
+    assert!(
+        rt.arena()
+            .long_press_hit_boxes
+            .iter()
             .any(|hb| matches!(hb.action, BiliAction::OpenReader { .. })),
-        "shelf cover tap must open reader directly (D3=A)"
+        "shelf cover long-press must open reader directly by default"
+    );
+    let _ = rt.dispatch(BiliAction::ToggleTapCoverOpenReader).unwrap();
+    assert!(
+        rt.arena()
+            .hit_boxes()
+            .iter()
+            .any(|hb| matches!(hb.action, BiliAction::OpenReader { .. })),
+        "shelf cover tap must open reader directly when setting is enabled"
     );
     assert!(
         rt.arena()
             .long_press_hit_boxes
             .iter()
             .any(|hb| matches!(hb.action, BiliAction::OpenDetail(_))),
-        "shelf cover long-press must open comic detail (D3=A)"
+        "shelf cover long-press must open comic detail when setting is enabled"
     );
+    let _ = rt.dispatch(BiliAction::ToggleTapCoverOpenReader).unwrap();
 
     let _ = rt.dispatch(BiliAction::ToggleSortPopover).unwrap();
     rt.backend().assert_min_touch_targets(rt.arena());

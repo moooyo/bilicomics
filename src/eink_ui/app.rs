@@ -168,6 +168,7 @@ pub enum BiliAction {
     SyncShelf,
     SignOut,
     ToggleSleepCover,
+    ToggleTapCoverOpenReader,
     ClearImageCache,
     WarmVisibleCovers,
     FlushReadingProgress,
@@ -1507,17 +1508,31 @@ impl BiliEinkApp {
                 } else {
                     None
                 };
+                let (on_tap, on_long_press) = if self.core.prefs.tap_cover_open_reader {
+                    (
+                        BiliAction::OpenReader {
+                            comic_id: comic.id.clone(),
+                            episode_index: None,
+                        },
+                        Some(BiliAction::OpenDetail(comic.id.clone())),
+                    )
+                } else {
+                    (
+                        BiliAction::OpenDetail(comic.id.clone()),
+                        Some(BiliAction::OpenReader {
+                            comic_id: comic.id.clone(),
+                            episode_index: None,
+                        }),
+                    )
+                };
                 ShelfCardItem {
                     title: &comic.title,
                     subtitle_with_progress: Some(subs_with_prog[idx].as_str()),
                     subtitle_plain: (!comic.author.is_empty()).then_some(comic.author.as_str()),
                     badge,
                     cover: self.cover_for(&comic.id),
-                    on_tap: BiliAction::OpenReader {
-                        comic_id: comic.id.clone(),
-                        episode_index: None,
-                    },
-                    on_long_press: Some(BiliAction::OpenDetail(comic.id.clone())),
+                    on_tap,
+                    on_long_press,
                 }
             })
             .collect();
@@ -1693,19 +1708,36 @@ impl BiliEinkApp {
                             let cards: Vec<ShelfCardItem<'_, BiliAction>> = visible
                                 .iter()
                                 .enumerate()
-                                .map(|(idx, comic)| ShelfCardItem {
-                                    title: &comic.title,
-                                    subtitle_with_progress: (!comic.genre.is_empty())
-                                        .then_some(comic.genre.as_str()),
-                                    subtitle_plain: (!comic.author.is_empty())
-                                        .then_some(comic.author.as_str()),
-                                    badge: Some(badges[idx].as_str()),
-                                    cover: self.cover_for(&comic.id),
-                                    on_tap: BiliAction::OpenDetail(comic.id.clone()),
-                                    on_long_press: Some(BiliAction::OpenReader {
-                                        comic_id: comic.id.clone(),
-                                        episode_index: None,
-                                    }),
+                                .map(|(idx, comic)| {
+                                    let (on_tap, on_long_press) =
+                                        if self.core.prefs.tap_cover_open_reader {
+                                            (
+                                                BiliAction::OpenReader {
+                                                    comic_id: comic.id.clone(),
+                                                    episode_index: None,
+                                                },
+                                                Some(BiliAction::OpenDetail(comic.id.clone())),
+                                            )
+                                        } else {
+                                            (
+                                                BiliAction::OpenDetail(comic.id.clone()),
+                                                Some(BiliAction::OpenReader {
+                                                    comic_id: comic.id.clone(),
+                                                    episode_index: None,
+                                                }),
+                                            )
+                                        };
+                                    ShelfCardItem {
+                                        title: &comic.title,
+                                        subtitle_with_progress: (!comic.genre.is_empty())
+                                            .then_some(comic.genre.as_str()),
+                                        subtitle_plain: (!comic.author.is_empty())
+                                            .then_some(comic.author.as_str()),
+                                        badge: Some(badges[idx].as_str()),
+                                        cover: self.cover_for(&comic.id),
+                                        on_tap,
+                                        on_long_press,
+                                    }
                                 })
                                 .collect();
                             render_cover_grid(ui, cols, &cards, true, true);
@@ -2623,6 +2655,8 @@ impl BiliEinkApp {
             on_toggle_rotate_180: BiliAction::TogglePortrait180,
             tap_zone_label: tap_zone_label_for(self.core.prefs.tap_zone_preset, strings),
             on_open_tap_zones: BiliAction::OpenTapZonesDialog,
+            tap_cover_open_reader: self.core.prefs.tap_cover_open_reader,
+            on_toggle_tap_cover_open_reader: BiliAction::ToggleTapCoverOpenReader,
             font_dir_summary: None,
             comic_smart_crop: self.core.prefs.smart_crop,
             on_toggle_comic_smart_crop: BiliAction::ToggleSmartCrop,
@@ -3633,6 +3667,11 @@ impl EinkApp for BiliEinkApp {
             }
             BiliAction::ToggleSleepCover => {
                 self.core.prefs.sleep_cover_enabled = !self.core.prefs.sleep_cover_enabled;
+                self.core.save_preferences();
+                ctx.request_refresh(RefreshIntent::UiNormal);
+            }
+            BiliAction::ToggleTapCoverOpenReader => {
+                self.core.prefs.tap_cover_open_reader = !self.core.prefs.tap_cover_open_reader;
                 self.core.save_preferences();
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }

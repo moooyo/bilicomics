@@ -191,6 +191,7 @@ pub struct EinkPreferences {
     pub dark_mode: bool,
     pub sleep_cover_enabled: bool,
     pub keep_awake: bool,
+    pub tap_cover_open_reader: bool,
     pub tap_zone_preset: TapZonePreset,
     pub shelf_show_progress: bool,
     pub shelf_show_badge: bool,
@@ -217,6 +218,7 @@ impl Default for EinkPreferences {
             dark_mode: false,
             sleep_cover_enabled: true,
             keep_awake: false,
+            tap_cover_open_reader: false,
             tap_zone_preset: TapZonePreset::StandardThreeZone,
             shelf_show_progress: true,
             shelf_show_badge: true,
@@ -609,6 +611,11 @@ impl CoreState {
             &self.prefs.sleep_cover_enabled,
         );
         let _ = st.set_preference(&self.account_id, "eink_keep_awake", &self.prefs.keep_awake);
+        let _ = st.set_preference(
+            &self.account_id,
+            "eink_tap_cover_open_reader",
+            &self.prefs.tap_cover_open_reader,
+        );
         let tap_zone_name = match self.prefs.tap_zone_preset {
             TapZonePreset::StandardThreeZone => "std_three",
             TapZonePreset::AsymmetricRightHanded => "right_asym",
@@ -1160,6 +1167,9 @@ fn load_preferences(store: Option<&Store>, account: &str) -> EinkPreferences {
     }
     if let Ok(Some(awake)) = st.preference::<bool>(account, "eink_keep_awake") {
         prefs.keep_awake = awake;
+    }
+    if let Ok(Some(tap_read)) = st.preference::<bool>(account, "eink_tap_cover_open_reader") {
+        prefs.tap_cover_open_reader = tap_read;
     }
     if let Ok(Some(tz)) = st.preference::<String>(account, "eink_tap_zone") {
         prefs.tap_zone_preset = match tz.as_str() {

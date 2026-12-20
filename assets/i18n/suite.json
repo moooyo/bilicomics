@@ -88,6 +88,8 @@
   "suite.settings.rotate_180": "屏幕翻转 180°",
 
   "suite.settings.tap_zones": "点击翻页热区",
+  "suite.settings.tap_cover_open_reader": "点击封面直接阅读",
+  "suite.settings.tap_cover_open_reader_sub": "关闭时点击封面进入详情页",
   "suite.settings.font_dir": "字体目录",
   "suite.settings.comic_smart_crop": "默认智能裁边",
   "suite.settings.comic_smart_crop_sub": "新打开的漫画默认裁掉白边",
