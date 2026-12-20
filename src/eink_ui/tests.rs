@@ -1559,4 +1559,74 @@ fn round1_walkthrough_regressions_nav_tap_zone_rotate_and_clear_cache() {
     assert_eq!(rt.app().core.storage_usage_bytes, 0);
 }
 
+#[test]
+fn detail_loaded_replaces_synthetic_reader_placeholder_episode() {
+    use crate::domain::{Comic, ComicDetail, Episode, EpisodeAccess};
+    use crate::eink_ui::backend_worker::BackendEvent;
+
+    let tmp = TempDir::new().unwrap();
+    let backend = HeadlessBackend::new_ksc();
+    let geom = backend.geometry();
+    let config = AppConfig {
+        data_dir: tmp.path().to_path_buf(),
+        device: DeviceProfile::Scribe,
+        demo: false,
+        offline: true,
+        initial_screen: Screen::Shelf,
+    };
+    let mut app = BiliEinkApp::new(config, geom);
+    let comic_id = "mc99999".to_owned();
+    app.core.comics.push(Comic {
+        id: comic_id.clone(),
+        title: "Unsynced Direct Open Comic".into(),
+        ..Default::default()
+    });
+    assert!(!app.core.has_persisted_detail(&comic_id));
+
+    let theme = ThemeMetrics::for_profile(kindle_hw::DeviceProfile::Scribe, false);
+    let mut rt = EinkRuntime::new(app, backend, theme);
+    let _ = rt
+        .dispatch(BiliAction::OpenReader {
+            comic_id: comic_id.clone(),
+            episode_index: None,
+        })
+        .unwrap();
+    assert_eq!(rt.app().screen, Screen::Reader);
+    assert_eq!(
+        rt.app().reader.as_ref().unwrap().episode_id,
+        format!("{comic_id}-ep1")
+    );
+
+    let real_detail = ComicDetail {
+        comic: Comic {
+            id: comic_id.clone(),
+            title: "Unsynced Direct Open Comic".into(),
+            ..Default::default()
+        },
+        episodes: vec![Episode {
+            id: "real-ep-88123".into(),
+            comic_id: comic_id.clone(),
+            title: "Chapter 1".into(),
+            short_title: "1".into(),
+            order: 1.0,
+            access: EpisodeAccess::Free,
+            expires_at: None,
+            pay_gold: None,
+            read: false,
+            extra: serde_json::Value::Null,
+        }],
+        extra: serde_json::Value::Null,
+    };
+    let _ = rt
+        .dispatch(BiliAction::Backend(BackendEvent::DetailLoaded {
+            detail: real_detail,
+        }))
+        .unwrap();
+    assert!(rt.app().core.has_persisted_detail(&comic_id));
+    assert_eq!(
+        rt.app().reader.as_ref().unwrap().episode_id,
+        "real-ep-88123"
+    );
+}
+
 

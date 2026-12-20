@@ -801,6 +801,8 @@ impl BiliEinkApp {
 
     pub fn open_reader_session(&mut self, comic_id: &str, episode_index: Option<usize>) {
         self.core.finish_deferred_startup();
+        let needs_real_detail =
+            self.backend.is_online_capable() && !self.core.has_persisted_detail(comic_id);
         if let Some(session) = self.core.build_reader_session(comic_id, episode_index) {
             self.selected_comic_id = Some(comic_id.to_owned());
             let (cw, ch) = self.core.surface_geom.canvas_size();
@@ -826,25 +828,34 @@ impl BiliEinkApp {
                 !online_streaming,
             );
 
-            // If online and this episode has uncached pages, kick off batched decryption/fetch.
-            if self.backend.is_online_capable()
-                && session
-                    .page_paths
-                    .get(session.page_index)
-                    .is_none_or(Option::is_none)
-            {
-                let _ = self.backend.send(BackendCommand::FetchEpisodePages {
-                    comic_id: session.comic_id.clone(),
-                    episode_id: session.episode_id.clone(),
-                    start_page: session.page_index,
+            if needs_real_detail {
+                // Local detail/episode list is missing (e.g. opened reader directly
+                // before visiting comic detail). Fetch real episodes first instead of
+                // requesting pages with the synthetic `{comic_id}-ep1` placeholder.
+                let _ = self.backend.send(BackendCommand::LoadDetail {
+                    comic_id: comic_id.to_owned(),
                 });
-            }
+            } else {
+                // If online and this episode has uncached pages, kick off batched decryption/fetch.
+                if self.backend.is_online_capable()
+                    && session
+                        .page_paths
+                        .get(session.page_index)
+                        .is_none_or(Option::is_none)
+                {
+                    let _ = self.backend.send(BackendCommand::FetchEpisodePages {
+                        comic_id: session.comic_id.clone(),
+                        episode_id: session.episode_id.clone(),
+                        start_page: session.page_index,
+                    });
+                }
 
-            if self.backend.is_online_capable() && self.core.signed_in {
-                let _ = self.backend.send(BackendCommand::RecordHistory {
-                    comic_id: session.comic_id.clone(),
-                    episode_id: session.episode_id.clone(),
-                });
+                if self.backend.is_online_capable() && self.core.signed_in {
+                    let _ = self.backend.send(BackendCommand::RecordHistory {
+                        comic_id: session.comic_id.clone(),
+                        episode_id: session.episode_id.clone(),
+                    });
+                }
             }
 
             self.unified_reader =
@@ -3885,7 +3896,17 @@ impl BiliEinkApp {
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             BackendEvent::DetailLoaded { detail } => {
+                let comic_id = detail.comic.id.clone();
+                let placeholder_ep = format!("{comic_id}-ep1");
+                let waiting_in_reader = self.screen == Screen::Reader
+                    && self
+                        .reader
+                        .as_ref()
+                        .is_some_and(|s| s.comic_id == comic_id && s.episode_id == placeholder_ep);
                 self.core.apply_detail(detail);
+                if waiting_in_reader {
+                    self.open_reader_session(&comic_id, None);
+                }
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             BackendEvent::EpisodeIndexReady {

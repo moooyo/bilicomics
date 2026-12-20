@@ -982,6 +982,16 @@ impl CoreState {
             .collect()
     }
 
+    pub fn has_persisted_detail(&self, comic_id: &str) -> bool {
+        if self.details.contains_key(comic_id) {
+            return true;
+        }
+        self.store
+            .as_ref()
+            .and_then(|st| st.load_detail(&self.account_id, comic_id).ok().flatten())
+            .is_some()
+    }
+
     pub fn detail_for(&self, comic_id: &str) -> Option<ComicDetail> {
         if let Some(detail) = self.details.get(comic_id) {
             return Some(detail.clone());
