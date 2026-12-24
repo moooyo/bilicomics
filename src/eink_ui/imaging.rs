@@ -857,7 +857,9 @@ impl MangaImagePipeline {
         thumb_cfg.ram_budget_bytes = thumb_cfg
             .ram_budget_bytes
             .min(gov.domain_cap_bytes(MemoryDomain::CoverCache));
-        let thumb_size = if is_scribe { (360, 480) } else { (280, 360) };
+        // Exact physical size of shelf cover cards (`150 x 200` logical at `scale = 2`
+        // on both KSC and KPW6) so `surface.blit_image` hits the 1:1 row `memcpy` fast path.
+        let thumb_size = (300, 400);
         let (cw, ch) = upright_canvas_size(geom_fb_spec(geom));
         let decoder = Arc::new(BiliPageDecoder::new(cw, ch, fit, comic_opts));
         Self {

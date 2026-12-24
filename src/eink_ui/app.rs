@@ -61,6 +61,7 @@ use crate::store::DownloadStatus;
 
 const TOAST_TIMER_ID: u64 = 100;
 const PAGE_LOAD_POLL_TIMER_ID: u64 = 101;
+const COVER_REFRESH_TIMER_ID: u64 = 102;
 const PAGE_LOAD_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_PENDING_PAGE_POLLS: u16 = 60;
 
@@ -83,6 +84,7 @@ pub enum BiliAction {
     ToggleShelfFilterOverflow,
     ShelfPage(i32),
     SetShelfPage(usize),
+    FlushCoverRefresh,
     ToggleShelfJump,
     SetShelfJumpGroup(usize),
     // Recommend & Rank
@@ -759,21 +761,54 @@ impl BiliEinkApp {
         }
     }
 
-    pub fn prewarm_shelf_covers(&mut self) -> usize {
-        self.covers_warmed = true;
-        let before = self.pipeline.cached_cover_count();
-        let count = if self.core.config.device.is_scribe() {
+    fn shelf_per_page(&self) -> usize {
+        if self.core.config.device.is_scribe() {
             15
         } else {
             6
-        };
-        let ids: Vec<String> = self
+        }
+    }
+
+    fn is_comic_visible_on_current_shelf_page(&self, comic_id: &str) -> bool {
+        let per_page = self.shelf_per_page();
+        let filtered = self
             .core
-            .comics
-            .iter()
-            .take(count)
-            .map(|c| c.id.clone())
-            .collect();
+            .filtered_shelf_comics(self.shelf_filter, self.shelf_sort);
+        let total_pages = filtered.len().div_ceil(per_page).max(1);
+        let cur_page = self.shelf_page.clamp(1, total_pages);
+        let start = (cur_page - 1) * per_page;
+        let end = (start + per_page).min(filtered.len());
+        filtered[start..end].iter().any(|c| c.id == comic_id)
+    }
+
+    pub fn prewarm_shelf_covers(&mut self) -> usize {
+        self.covers_warmed = true;
+        let before = self.pipeline.cached_cover_count();
+        let per_page = self.shelf_per_page();
+        let filtered = self
+            .core
+            .filtered_shelf_comics(self.shelf_filter, self.shelf_sort);
+        let total_pages = filtered.len().div_ceil(per_page).max(1);
+        let cur_page = self.shelf_page.clamp(1, total_pages);
+
+        // Warm current page first, then adjacent pages (`cur_page + 1`, `cur_page - 1`)
+        // so continuous left/right shelf paging hits RAM with zero decode lag.
+        let mut pages_to_warm = Vec::with_capacity(3);
+        pages_to_warm.push(cur_page);
+        if cur_page < total_pages {
+            pages_to_warm.push(cur_page + 1);
+        }
+        if cur_page > 1 {
+            pages_to_warm.push(cur_page - 1);
+        }
+        let mut ids = Vec::with_capacity(per_page * pages_to_warm.len());
+        for p in pages_to_warm {
+            let start = (p - 1) * per_page;
+            let end = (start + per_page).min(filtered.len());
+            for c in &filtered[start..end] {
+                ids.push(c.id.clone());
+            }
+        }
         for id in ids {
             if let Some(path) = self.core.cover_paths.get(&id).cloned() {
                 let _ = self.pipeline.load_or_get_cover(&id, &path);
@@ -2971,15 +3006,41 @@ impl EinkApp for BiliEinkApp {
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             BiliAction::ShelfPage(delta) => {
-                self.shelf_page = (self.shelf_page as i32 + delta).max(1) as usize;
-                self.sort_popover_open = false;
-                self.shelf_jump_open = false;
-                ctx.request_refresh(RefreshIntent::FastUi);
+                ctx.cancel_timer(COVER_REFRESH_TIMER_ID);
+                let per_page = self.shelf_per_page();
+                let total_pages = self
+                    .core
+                    .filtered_shelf_comics(self.shelf_filter, self.shelf_sort)
+                    .len()
+                    .div_ceil(per_page)
+                    .max(1);
+                let next = (self.shelf_page as i32 + delta).clamp(1, total_pages as i32) as usize;
+                if next != self.shelf_page {
+                    self.shelf_page = next;
+                    self.sort_popover_open = false;
+                    self.shelf_jump_open = false;
+                    let _ = self.prewarm_shelf_covers();
+                    ctx.request_refresh(RefreshIntent::FastUi);
+                }
             }
             BiliAction::SetShelfPage(page) => {
-                self.shelf_page = page.max(1);
+                ctx.cancel_timer(COVER_REFRESH_TIMER_ID);
+                let per_page = self.shelf_per_page();
+                let total_pages = self
+                    .core
+                    .filtered_shelf_comics(self.shelf_filter, self.shelf_sort)
+                    .len()
+                    .div_ceil(per_page)
+                    .max(1);
+                self.shelf_page = page.clamp(1, total_pages);
                 self.shelf_jump_open = false;
+                let _ = self.prewarm_shelf_covers();
                 ctx.request_refresh(RefreshIntent::FastUi);
+            }
+            BiliAction::FlushCoverRefresh => {
+                if self.screen == Screen::Shelf {
+                    ctx.request_refresh(RefreshIntent::FastUi);
+                }
             }
             BiliAction::ToggleShelfJump => {
                 self.shelf_jump_open = !self.shelf_jump_open;
@@ -3783,6 +3844,20 @@ impl EinkApp for BiliEinkApp {
             ctx.request_refresh(RefreshIntent::UiNormal);
             return;
         }
+        if self.screen == Screen::Shelf {
+            if let Gesture::Swipe { direction, .. } = gesture {
+                match direction {
+                    kindle_hw::refresh::SwipeDirection::Left => {
+                        ctx.dispatch(BiliAction::ShelfPage(1));
+                    }
+                    kindle_hw::refresh::SwipeDirection::Right => {
+                        ctx.dispatch(BiliAction::ShelfPage(-1));
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         if self.screen == Screen::Sleep && matches!(gesture, Gesture::Tap { .. }) {
             self.screen = self.return_screen;
             self.refresh_status_snapshot();
@@ -3983,7 +4058,26 @@ impl BiliEinkApp {
             BackendEvent::CoverDownloaded { comic_id, path } => {
                 self.core.cover_paths.insert(comic_id.clone(), path.clone());
                 let _ = self.pipeline.load_or_get_cover(&comic_id, &path);
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                match self.screen {
+                    Screen::Shelf => {
+                        if self.is_comic_visible_on_current_shelf_page(&comic_id) {
+                            ctx.schedule_timer(
+                                COVER_REFRESH_TIMER_ID,
+                                std::time::Duration::from_millis(80),
+                                BiliAction::FlushCoverRefresh,
+                            );
+                        }
+                    }
+                    Screen::Detail => {
+                        if self.selected_comic_id.as_deref() == Some(comic_id.as_str()) {
+                            ctx.request_refresh(RefreshIntent::UiNormal);
+                        }
+                    }
+                    Screen::Explore | Screen::Rank | Screen::Search | Screen::Sleep => {
+                        ctx.request_refresh(RefreshIntent::UiNormal);
+                    }
+                    _ => {}
+                }
             }
             BackendEvent::DownloadUpdated { record } => {
                 self.core.persist_download(record);
