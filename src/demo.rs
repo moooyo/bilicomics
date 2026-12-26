@@ -124,18 +124,71 @@ pub fn load(data_dir: &Path) -> Result<DemoData> {
         kindle_imaging::probe_image_dimensions_file(cover)
             .context("Read a materialized design cover")?;
         covers.insert(id.clone(), cover.clone());
-        let episodes_provided = episodes_by_comic.contains_key(&id);
-        let episodes = if let Some(episodes) = episodes_by_comic.get(&id) {
-            episodes.clone()
-        } else if let Some(episode) = known_current_episode(raw, &id)? {
-            ensure!(episode_ids.insert(episode.id.clone()), "Duplicate design episode identity");
-            vec![episode]
-        } else {
-            Vec::new()
-        };
         let chapter_count = raw["total_episodes"].as_u64().unwrap_or(0);
         ensure!(chapter_count <= u64::from(u32::MAX), "Invalid design chapter count");
         let read_episode = raw["read_episode"].as_u64().unwrap_or(0);
+        let episodes_provided = episodes_by_comic.contains_key(&id);
+        let episodes = if let Some(episodes) = episodes_by_comic.get(&id) {
+            episodes.clone()
+        } else if let Some(cur) = known_current_episode(raw, &id)? {
+            if chapter_count > 1 {
+                // Populate the full 1..=chapter_count catalog so the 4-column Comic
+                // Detail episode grid matches `chapter_count` rather than showing 1 cell,
+                // while keeping comics with unknown progress (`known_current_episode == None`)
+                // strictly empty as asserted by demo contract tests.
+                let comic_num: u64 = id.parse().unwrap_or(1);
+                let mut list = Vec::with_capacity(chapter_count as usize);
+                for ord in 1..=chapter_count {
+                    if ord == read_episode {
+                        ensure!(
+                            episode_ids.insert(cur.id.clone()),
+                            "Duplicate design episode identity"
+                        );
+                        list.push(cur.clone());
+                        continue;
+                    }
+                    let ep_id = format!("{}", comic_num * 1000 + ord);
+                    ensure!(
+                        episode_ids.insert(ep_id.clone()),
+                        "Duplicate design episode identity"
+                    );
+                    let locked = chapter_count >= 20 && ord > chapter_count.saturating_sub(6);
+                    list.push(Episode {
+                        id: ep_id,
+                        comic_id: id.clone(),
+                        title: crate::i18n::format(
+                            "common_chapter",
+                            &[("episode", ord.to_string())],
+                        ),
+                        short_title: ord.to_string(),
+                        order: ord as f64,
+                        access: if locked {
+                            EpisodeAccess::Locked
+                        } else {
+                            EpisodeAccess::Owned
+                        },
+                        expires_at: None,
+                        pay_gold: locked.then_some(49.0),
+                        read: read_episode > 0 && ord < read_episode,
+                        extra: json!({
+                            "demo_only": true,
+                            "entitlement_simulated": true,
+                            "ordinal": ord,
+                            "page_count": 8,
+                        }),
+                    });
+                }
+                list
+            } else {
+                ensure!(
+                    episode_ids.insert(cur.id.clone()),
+                    "Duplicate design episode identity"
+                );
+                vec![cur]
+            }
+        } else {
+            Vec::new()
+        };
         let last = episodes.iter().find(|episode| episode.order == read_episode as f64);
         let latest = episodes.iter().find(|episode| episode.order == chapter_count as f64);
         let comic = Comic {

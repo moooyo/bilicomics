@@ -107,6 +107,7 @@ pub enum DetailFilter {
     All,
     Unread,
     Cached,
+    Bookmarks,
 }
 
 /// Explore tab selections (categories & rankings).
